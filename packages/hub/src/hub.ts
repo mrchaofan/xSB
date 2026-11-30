@@ -32,6 +32,7 @@ import { consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config
 import { contextPolicy } from "./context.ts";
 
 import { Delivery } from "./delivery.ts";
+import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
 import { Jobs } from "./jobs.ts";
 import { Kernel } from "./kernel.ts";
@@ -94,6 +95,7 @@ export class Hub {
   readonly backends: BackendPool;
   readonly kernel: Kernel;
   readonly delivery: Delivery;
+  readonly archive: Archive;
   readonly jobs: Jobs;
   readonly permissions: Permissions;
   readonly elicitations: Elicitations;
@@ -132,10 +134,11 @@ export class Hub {
     this.lifecycle = new Lifecycle(hooks);
     this.urlElicitations = new UrlElicitations(this);
     this.delivery = new Delivery(this);
+    this.archive = new Archive(this);
     this.jobs = new Jobs(this);
     auditHook(hooks, this.state.store);
     // UserFeedHook: what the clients are shown of tasks and of the ledger.
-    hooks.on("task.changed", (task) => this.broadcast(Tasks.update, { task }));
+    hooks.on("task.changed", (task) => { this.broadcast(Tasks.update, { task }); this.archive.refreshSoon(); });
     hooks.on("message.ledger", (entry) => this.broadcast(Ledger.update, { entry }));
     // A conversation that was working when its tool servers changed takes them when that work is over.
     hooks.on("acp.turn_ended", ({ agentId }) => {
@@ -145,7 +148,8 @@ export class Hub {
     this.elicitations = new Elicitations(this);
     this.workflows = new Workflows(this);
     this.sessionProviders.set(WORKFLOW_SERVER, this.workflows);
-    hooks.on("acp.turn_changed", ({ sessionId }) => this.workflows.runtimeChanged(sessionId));
+    hooks.on("acp.turn_changed", ({ sessionId }) => { this.workflows.runtimeChanged(sessionId); this.archive.refreshSoon(); });
+    hooks.on("session.background_changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
     for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, this.titled(rec)));
     this.state.store.onFailure = error => { void this.storageFailed(error); };
@@ -206,6 +210,7 @@ export class Hub {
     const pending = this.state.mail.size;
     // What a conversation had taken in when xsb stopped is not given again: its turn was cut short, and it says so.
     for (const [sessionId, items] of this.kernel.resume()) this.live.get(sessionId)?.interrupted(items.length);
+    this.archive.start();
     this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items pending`);
   }
 
@@ -226,6 +231,7 @@ export class Hub {
     // From here no turn starts and no backend is started (LiveSession.pump, BackendPool.for): what waits, waits for
     // the next start.
     this.stopping = true;
+    this.archive.close();
     this.urlElicitations.close();
     this.jobs.close();
     for (const session of this.live.values()) this.elicitations.cancel(session);
@@ -262,7 +268,7 @@ export class Hub {
     return agent;
   }
 
-  agentInfo(agent: AgentSpec): AgentInfo {
+  agentInfo(agent: AgentSpec, blocked?: Set<string>): AgentInfo {
     const rec = this.state.mainSession(agent.id);
     const session = rec && this.live.get(rec.id);
     const asking = this.elicitations.waitingOn(agent.id);
@@ -270,6 +276,7 @@ export class Hub {
     const turn = session?.current;
     return {
       ...agent,
+      ...(!agent.workflowOwner && !agent.archivedAt && (blocked?.has(agent.id) ?? this.archive.blockedHint(agent.id)) && { archiveBlocked: true }),
       ...(rec?.title && !agent.workflowOwner && { name: rec.title }),
       state,
       mainSessionId: rec?.id,
@@ -404,14 +411,15 @@ export class Hub {
     return session;
   }
 
-  agentChanged(agentId: string): void {
+  agentChanged(agentId: string, blocked?: Set<string>): void {
     const agent = this.state.agents.get(agentId);
     if (
       agent?.workflowOwner &&
       this.workflows.read(agent.workflowOwner).instances[agent.workflowNode!]?.agentId !== agent.id
     )
       return;
-    if (agent) this.broadcast(Agents.update, { agent: this.agentInfo(agent) });
+    if (agent) this.broadcast(Agents.update, { agent: this.agentInfo(agent, blocked) });
+    if (!blocked) this.archive.refreshSoon();
   }
 
   /** Notify the clients that opted in to hub-wide events. */

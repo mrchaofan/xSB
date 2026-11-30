@@ -18,7 +18,7 @@ import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
 import { clock, t } from "./i18n.js";
 import { sessionPages, onPage, onPageRemoved, renderSide, selectTab } from "./pages.js";
-import { closeSettings, showSettings } from "./settings.js";
+import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
 import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from "./preferences.js";
 import { confirmDialog, openDialog } from "./form.js";
 import { openNativeContextMenu } from "./menu.js";
@@ -29,6 +29,7 @@ import { showWeb } from "./page-slot.js";
 
 export const state = {
   workspace: null, recent: [],
+  autoArchive: true,
   workflows: {}, agents: [], backends: [], tasks: [], artifacts: [],
   activities: {},        // 智能体的标识 → 它此刻在做什么（有一轮在进行时）
   pages: [],            // 右栏打开的网页；null 表示这个 Electron 显示不了网页
@@ -134,6 +135,15 @@ function applyProviderTheme() {
  * 停下前这一行显示“正在删除”，别处不必等它。
  */
 const deleting = new Set();
+const visibleRoot = (agent) => !agent.workflowOwner && !agent.archivedAt;
+
+async function archiveConversation(agent, workspace) {
+  if (workspace !== state.workspace) return;
+  try { await xsb.setConversationArchived(agent.id, true); }
+  catch (error) {
+    if (workspace === state.workspace) openDialog(t("rail.archive.failed"), [h("p", {}, error.message)], [{ label: t("common.close") }]);
+  }
+}
 async function deleteConversation(agent) {
   if (deleting.has(agent.id)) return;
   if (agent.conversed && !(await confirmDialog(t("rail.delete.title", { name: agent.name }), [h("p", { class: "hint" }, t("rail.delete.body"))], t("rail.delete.confirm")))) return;
@@ -146,16 +156,23 @@ async function deleteConversation(agent) {
 
 function renderRail() {
   applyProviderTheme();
-  const roots = state.agents.filter(a => !a.workflowOwner);
+  const roots = state.agents.filter(visibleRoot);
+  const workspace = state.workspace;
   const menu = (e, a) => openNativeContextMenu(e, [
+    { label: t("rail.archive"), disabled: a.archiveBlocked || a.state !== "idle" || a.asking || deleting.has(a.id), hint: t("rail.archive.blocked"), run: () => archiveConversation(a, workspace) },
     { label: t("rail.delete"), disabled: deleting.has(a.id), hint: t("rail.delete.deleting"), run: () => deleteConversation(a) },
   ]);
   fill($("#agents"), ...roots.map(a =>
-    h("button", { class:"row session-row", "aria-pressed":String(state.open.includes(a.id)),"aria-busy":String(deleting.has(a.id)),title:deleting.has(a.id) ? t("rail.delete.deleting") : a.name,onclick:() => focusLane(a.id),
+    h("div", { class:"row session-item", title:deleting.has(a.id) ? t("rail.delete.deleting") : a.name, onclick:() => focusLane(a.id),
       oncontextmenu: (e) => menu(e, a) },
-      avatarImage(a),
-      h("span",{class:"row-text"},h("strong",{},a.name)), backendMark(a.backend),
-      h("i",{class:"state","data-state":shownState(a),title:STATE_TEXT[shownState(a)]}))));
+      h("button", { type: "button", class:"session-row", "aria-pressed":String(state.open.includes(a.id)), disabled: deleting.has(a.id) },
+        avatarImage(a), h("span",{class:"row-text"},h("strong",{},a.name)), backendMark(a.backend),
+        h("i",{class:"state","data-state":shownState(a),title:STATE_TEXT[shownState(a)]})),
+      h("button", { type: "button", class: "icon-btn session-more", "aria-haspopup": "menu", disabled: deleting.has(a.id),
+        title: t("rail.more", { name: a.name }), "aria-label": t("rail.more", { name: a.name }), html: ICON.more, onclick: e => {
+          e.stopPropagation();
+          menu(e, a);
+        } }))));
   $("#agent-count").textContent = roots.length;
   $("#settings").setAttribute("aria-pressed", String(!!state.settings));
   fill($("#blank"),h("p",{},t("flow.empty")),h("button",{class:"btn primary",onclick:() => newSession()},t("flow.new")));
@@ -185,7 +202,8 @@ function deliveredNote(as) {
     as.scope && t("entry.delivered.scope")].filter(Boolean).join(" · ");
 }
 
-const laneOf = (agentId) => document.querySelector(`.lane[data-agent="${agentId}"]`);
+const laneOf = (agentId) => document.querySelector(`.lane[data-agent="${CSS.escape(agentId)}"]`);
+const transcriptOf = (agentId) => laneOf(agentId) ?? document.querySelector(`dialog[open] .archive-transcript[data-agent="${CSS.escape(agentId)}"]`);
 const pinnedToBottom = scroller => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
 
 /** 主会话的标题：点击就地编辑，失焦或 Enter 保存；同步状态时不覆盖正在编辑的文字。 */
@@ -235,21 +253,16 @@ function conversationTitle(agentId) {
 /** 主会话在中央打开，任务会话在所属工作流的侧栏打开。 */
 export function focusLane(agentId, entry) {
   const agent = agentOf(agentId);
-  if (!agent) return;
+  if (!agent || agent.archivedAt) return;
   if (agent.workflowOwner) {
     const root = state.agents.find(a => a.mainSessionId === agent.workflowOwner);
-    if (!root) return;
+    if (!root || root.archivedAt) return;
     focusLane(root.id);
     revealArtifacts(); selectTab("workflow"); showTask(agentId, entry);
     return;
   }
   closeSettings();
-  if (!state.open.includes(agentId)) {
-    for (const id of [...state.open]) closeLane(id, true);
-    openLane(agentId);
-    restoreSide();
-    remember("xsb.active:" + (state.workspace.id ?? state.workspace.path), agentId);
-  }
+  if (!state.open.includes(agentId)) activateConversation(agentId);
   const lane = laneOf(agentId);
   lane.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (entry) {
@@ -258,6 +271,22 @@ export function focusLane(agentId, entry) {
   }
   const target = state.tab === "workflow" && laneOf(state.referenceAgent);
   if (target || state.referenceAgent === agentId) (target || lane).editor.el.focus();
+}
+
+function activateConversation(agentId) {
+  for (const id of [...state.open]) closeLane(id, true);
+  openLane(agentId);
+  restoreSide();
+  remember("xsb.active:" + (state.workspace.id ?? state.workspace.path), agentId);
+}
+
+// Keep an open settings dialog and the current draft when a conversation leaves the sidebar.
+function leaveConversation(agentId) {
+  const roots = state.agents.filter(a => a.id === agentId || visibleRoot(a));
+  const index = state.open.includes(agentId) ? roots.findIndex(a => a.id === agentId) : -1;
+  const next = index >= 0 && (roots[index + 1] ?? roots[index - 1]);
+  closeLane(agentId, !!next);
+  if (next) activateConversation(next.id);
 }
 
 const pendingEditors = new Map();
@@ -321,7 +350,7 @@ function openLane(agentId, panel, readonly) {
       panel ? h("strong", {}) : conversationTitle(agentId), h("span", { class: "lane-backend" }),
       h("span", { class: "lane-state" }, h("i", { class: "state" }), h("span", {})),
       h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, hidden:!!panel, onclick: () => {closeLane(agentId); renderSide();} })),
-    h("div", { class: "transcript" }, h("button", { class: "btn history-more", hidden: state.history?.[agentId] == null, onclick: () => loadHistory(agentId) }, t("history.more")), h("div", { class: "entries" })),
+    transcriptBody(agentId),
     h("div", { class: "composer" },
       editor.tray, editor.el, editor.error,
       h("div", { class: "composer-row" },
@@ -348,19 +377,39 @@ function openLane(agentId, panel, readonly) {
   }
   (panel ?? $("#lanes")).append(lane);
   if (!panel) state.open.push(agentId);
-  const entries = lane.querySelector(".entries");
-  entries.append(...state.transcripts[agentId].map((entry) => entryNode(agentId, entry)));
-  lane.turnMarkers = transcriptMarkers(entries, () => ({
-    entries: state.transcripts[agentId], agent: agentOf(agentId), partialTurnIds: state.partialTurnIds[agentId],
-  }));
-  lane.turnMarkers.sync();
+  mountTranscript(lane, agentId);
   syncAsk(agentId);
   if (!panel) syncWorkflowRequests();
   syncLane(agentId);
   renderRail();
   const scroller = lane.querySelector(".transcript");
   scroller.scrollTop = scroller.scrollHeight;
+}
+
+function transcriptBody(agentId) {
+  return h("div", { class: "transcript" },
+    h("button", { class: "btn history-more", hidden: state.history?.[agentId] == null, onclick: () => loadHistory(agentId) }, t("history.more")),
+    h("div", { class: "entries" }));
+}
+
+function mountTranscript(view, agentId) {
+  const entries = view.querySelector(".entries");
+  entries.append(...(state.transcripts[agentId] ?? []).map(entry => entryNode(agentId, entry, view)));
+  view.turnMarkers = transcriptMarkers(entries, () => ({
+    entries: state.transcripts[agentId] ?? [], agent: agentOf(agentId), partialTurnIds: state.partialTurnIds[agentId],
+  }));
+  view.turnMarkers.sync();
   if (state.deferredHistory?.[agentId]) void loadHistory(agentId);
+}
+
+/** An archived transcript shares pagination and entry rendering, without constructing a composer or connecting a backend. */
+export function showArchiveTranscript(container, agentId) {
+  const view = h("div", { class: "archive-transcript", "data-agent": agentId, "data-readonly": "true" }, transcriptBody(agentId));
+  view.querySelector(".entries").dataset.empty = t("archive.noMessages");
+  fill(container, view);
+  mountTranscript(view, agentId);
+  const scroller = view.querySelector(".transcript");
+  scroller.scrollTop = scroller.scrollHeight;
 }
 
 /** 对话的图标：点栏头的头像，从内置的图里选一个，立即保存到中枢。 */
@@ -395,7 +444,7 @@ async function requestHistory(agentId, initialOnly) {
 }
 
 async function loadHistory(agentId) {
-  const lane = laneOf(agentId);
+  const lane = transcriptOf(agentId);
   if (!lane) return;
   const button = lane.querySelector(".history-more");
   if (button.disabled) return;
@@ -420,13 +469,13 @@ function showHistory(agentId, page) {
   state.transcripts[agentId] = page.entries;
   state.history[agentId] = page.cursor;
   state.partialTurnIds[agentId] = page.partialTurnIds;
-  const lane = laneOf(agentId);
+  const lane = transcriptOf(agentId);
   if (lane) {
     const scroller = lane.querySelector(".transcript");
     const height = scroller.scrollHeight;
     const top = scroller.scrollTop;
     const followLatest = initial && pinnedToBottom(scroller);
-    lane.querySelector(".entries").replaceChildren(...page.entries.map(entry => entryNode(agentId, entry)));
+    lane.querySelector(".entries").replaceChildren(...page.entries.map(entry => entryNode(agentId, entry, lane)));
     lane.turnMarkers.sync();
     syncAsk(agentId);
     lane.querySelector(".history-more").hidden = !page.deferred && page.cursor == null;
@@ -498,12 +547,12 @@ function syncActivity(lane) {
 setInterval(() => document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity), 1000);
 
 function upsertEntry(agentId, entry) {
-  const lane = laneOf(agentId);
+  const lane = transcriptOf(agentId);
   if (!lane) return;
   const scroller = lane.querySelector(".transcript");
   const pinned = pinnedToBottom(scroller);
   const old = lane.querySelector(`.entry[data-id="${CSS.escape(entry.id)}"]`);
-  const node = entryNode(agentId, entry);
+  const node = entryNode(agentId, entry, lane);
   if (entry.kind === "tool" && old) {
     const prior = old.matches("details") ? old : old.querySelector("details");
     const current = node.matches("details") ? node : node.querySelector("details");
@@ -534,10 +583,10 @@ function syncWorkflowRequests() {
   if (state.tab === "workflow") syncWorkflowAttention(requests);
 }
 
-function entryNode(agentId, entry) {
+function entryNode(agentId, entry, view) {
   const base = { class: `entry ${entry.kind}`, "data-id": entry.id };
-
-  const openLink = (href, container) => followContentLink(href, container, agentId);
+  const readonly = !!view.dataset.readonly;
+  const openLink = view.classList.contains("archive-transcript") ? undefined : (href, container) => followContentLink(href, container, agentId);
   if (entry.kind === "publication") {
     return h("article", { ...base, "data-origin": entry.source.kind, "data-source": entry.source.id },
       h("header", { class: "publication-source", title: entry.source.id }, entry.source.label),
@@ -559,7 +608,7 @@ function entryNode(agentId, entry) {
   }
 
   // 提问的卡片；回答它的那条消息由卡片显示，不另画（没送达的照常显示，好重发）。
-  if (entry.kind === "question") return questionRecord(base, entry);
+  if (entry.kind === "question") return questionRecord(base, entry, readonly);
   if (entry.kind === "input" && entry.reply && !entry.discarded && !entry.unsent) return h("div", { ...base, hidden: true });
   if (entry.kind === "input") {
     const o = entry.origin;
@@ -574,15 +623,15 @@ function entryNode(agentId, entry) {
       h("div", { class: "said" }, contentView(entry.content, openLink)),
       entry.deliveredAs && h("div", { class: "delivered-as" }, deliveredNote(entry.deliveredAs)),
       tag && h("span", { class: "tag" }, tag),
-      entry.pending && entry.canCancel && h("button", { class: "btn sm", onclick: e => {
+      !readonly && entry.pending && entry.canCancel && h("button", { class: "btn sm", onclick: e => {
         e.currentTarget.disabled = true;
         xsb.cancelMessage(agentId, entry.id).catch(error => { e.target.disabled = false; e.target.title = error.message; });
       } }, t("entry.cancel")),
-      entry.pending && entry.isQueueHead && h("button", { class: "btn sm", disabled: !entry.canSendNow, title: entry.sendNowBlockedBy ? t("entry.sendNow." + entry.sendNowBlockedBy) : undefined, onclick: e => {
+      !readonly && entry.pending && entry.isQueueHead && h("button", { class: "btn sm", disabled: !entry.canSendNow, title: entry.sendNowBlockedBy ? t("entry.sendNow." + entry.sendNowBlockedBy) : undefined, onclick: e => {
         e.currentTarget.disabled = true;
         xsb.sendMessageNow(agentId, entry.id).catch(error => { e.target.disabled = false; e.target.title = error.message; });
       } }, t("entry.sendNow")),
-      resendable && h("button", { class: "btn sm resend", onclick: (e) => {
+      !readonly && resendable && h("button", { class: "btn sm resend", onclick: (e) => {
         e.currentTarget.disabled = true;
         xsb.resend(agentId, entry.id).catch((error) => { e.target.disabled = false; e.target.title = error.message; });
       } }, t("entry.resend")));
@@ -609,7 +658,7 @@ function entryNode(agentId, entry) {
     const files = h("div", { class: "changed-files" });
     for (const change of changes) {
       const path = change.oldPath ? `${change.oldPath} → ${change.path}` : change.path;
-      const target = change.operation === "delete"
+      const target = change.operation === "delete" || !openLink
         ? h("span", {}, path)
         : h("button", { type: "button", class: "link", onclick: () => openLink(change.uri, files) }, path);
       files.append(h("div", { class: "changed-file" }, h("small", {}, t(`files.operation.${change.operation}`)), target));
@@ -624,7 +673,7 @@ function entryNode(agentId, entry) {
     h("code", {}, entry.detail),
     entry.outcome
       ? h("span", {}, { allowed: t("permission.allowed"), rejected: t("permission.rejected"), cancelled: t("permission.cancelled") }[entry.outcome])
-      : !laneOf(agentId)?.dataset.readonly && h("div", { class: "actions" },
+      : !readonly && h("div", { class: "actions" },
           h("button", { class: "btn", onclick: () => answer(false) }, t("permission.reject")),
           h("button", { class: "btn primary", onclick: () => answer(true) }, t("permission.allow"))));
 }
@@ -871,7 +920,7 @@ $("#hub").onclick = () => {
  * 已经有一个还没说过话的会话时，直接打开它，不再新建。
  */
 const defaultBackend = () => {
-  const last = [...state.agents].filter((a) => !a.workflowOwner).sort((x, y) => (y.createdAt ?? "").localeCompare(x.createdAt ?? ""))[0];
+  const last = state.agents.filter(visibleRoot).sort((x, y) => (y.createdAt ?? "").localeCompare(x.createdAt ?? ""))[0];
   return last?.backend ?? state.backends.find((b) => b.installed)?.name ?? state.backends[0]?.name;
 };
 let creatingFor;
@@ -881,13 +930,13 @@ async function newSession() {
   creatingFor = workspace;
   try {
     for (const agent of state.agents) {
-      if (agent.workflowOwner || agent.conversed || state.transcripts[agent.id]?.length) continue;
+      if (!visibleRoot(agent) || agent.conversed || state.transcripts[agent.id]?.length) continue;
       if (state.deferredHistory?.[agent.id]) {
         // A session can have pending inputs, errors or publications before its first model turn.
         try { await requestHistory(agent.id, true); } catch { /* Keep an unreadable conversation. */ }
         if (state.workspace !== workspace) return;
         const current = agentOf(agent.id);
-        if (!current || current.conversed || state.deferredHistory[agent.id] || state.transcripts[agent.id]?.length) continue;
+        if (!current || !visibleRoot(current) || current.conversed || state.deferredHistory[agent.id] || state.transcripts[agent.id]?.length) continue;
       }
       // A new agent can appear before its subscription confirms its first cursor.
       if (state.deferredHistory && agent.mainSessionId && state.history[agent.id] !== null) continue;
@@ -989,7 +1038,7 @@ window.onkeydown = (e) => {
   if (document.querySelector("dialog[open]")) return;
   if (e.key === "Escape" && document.body.classList.contains("artifact-focused")) { document.body.classList.remove("artifact-focused"); renderSide(); return; }
   if (e.key === "Escape" && document.body.classList.contains("artifact-expanded")) { document.body.classList.remove("artifact-expanded"); return; }
-  const agent = (e.metaKey || e.ctrlKey) && state.agents.filter(a => !a.workflowOwner)[Number(e.key) - 1];
+  const agent = (e.metaKey || e.ctrlKey) && state.agents.filter(visibleRoot)[Number(e.key) - 1];
   if (!agent) return;
   e.preventDefault();
   focusLane(agent.id);
@@ -1001,6 +1050,7 @@ window.onkeydown = (e) => {
 export function onAgent(agent) {
   const previous = agentOf(agent.id);
   upsert(state.agents, agent);
+  if (agent.archivedAt && state.open.includes(agent.id)) leaveConversation(agent.id);
   const lane = laneOf(agent.id);
   if (lane) lane.updateSession(previous);
   else if (previous && !previous.mainSessionId && agent.mainSessionId) {
@@ -1014,6 +1064,8 @@ export function onAgent(agent) {
     if (pinned) scroller.scrollTop = scroller.scrollHeight;
   }
   renderRail();
+  if (agent.archivedAt !== previous?.archivedAt || agent.archivedAt && agent.name !== previous?.name) refreshArchiveSettings();
+  if (agent.workflowOwner && (!previous || agent.name !== previous.name || agent.mainSessionId !== previous.mainSessionId)) refreshArchiveSettings(agent.workflowOwner);
   syncLane(agent.id);
   if (agent.workflowOwner && agent.workflowOwner === rootSession() &&
       (previous?.mainSessionId !== agent.mainSessionId || previous?.retired !== agent.retired)) {
@@ -1055,16 +1107,17 @@ xsb.on((event) => {
       syncWorkflowRequests();
     }
   } else if (event.agent) onAgent(event.agent);
+  else if (typeof event.autoArchive === "boolean") {
+    state.autoArchive = event.autoArchive;
+    refreshArchiveSettings();
+  }
   else if (event.removedAgent) {
     // 删掉的是正在看的对话：改看列表里占它位置的那条（它是最后一条时看新的最后一条），一条不剩才不选中。
     const removed = agentOf(event.removedAgent);
-    const roots = state.agents.filter((a) => !a.workflowOwner);
-    const index = state.open.includes(event.removedAgent) ? roots.findIndex((a) => a.id === event.removedAgent) : -1;
-    const rest = roots.filter((a) => a.id !== event.removedAgent);
-    const next = index < 0 ? undefined : rest[Math.min(index, rest.length - 1)];
+    leaveConversation(event.removedAgent);
     state.agents = state.agents.filter((a) => a.id !== event.removedAgent);
-    closeLane(event.removedAgent, !!next);
-    if (next) focusLane(next.id);
+    renderRail();
+    if (removed?.archivedAt || removed?.workflowOwner) refreshArchiveSettings(removed.workflowOwner);
     if (removed?.workflowOwner && removed.workflowOwner === rootSession()) {
       if (state.tab === "workflow") renderWorkflow(currentFlow());
       syncWorkflowRequests();
@@ -1108,11 +1161,11 @@ xsb.on((event) => {
   else if (event.transcript) showHistory(event.agentId, event.transcript);
   else if (event.partialTurnIds) {
     state.partialTurnIds[event.agentId] = event.partialTurnIds;
-    laneOf(event.agentId)?.turnMarkers.sync();
+    transcriptOf(event.agentId)?.turnMarkers.sync();
   }
   else if (event.removedEntry) {
     state.transcripts[event.agentId] = state.transcripts[event.agentId].filter((e) => e.id !== event.removedEntry);
-    const lane = laneOf(event.agentId);
+    const lane = transcriptOf(event.agentId);
     lane?.querySelector(`.entry[data-id="${CSS.escape(event.removedEntry)}"]`)?.remove();
     lane?.turnMarkers.sync();
     syncAsk(event.agentId);
@@ -1128,7 +1181,7 @@ xsb.on((event) => {
 /** 读一次快照并画出整个窗口。打开工作区之后再调用一次。 */
 export async function start() {
   rememberSide();
-  Object.assign(state, { activities: {}, workflows:{}, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, workflowTab: false, catalogTab: false, tabOrder: [], artifactTabs: [] });
+  Object.assign(state, { activities: {}, workflows:{}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, workflowTab: false, catalogTab: false, tabOrder: [], artifactTabs: [] });
   catalogScroll = 0;
   $("#artifact-body").scrollTop = 0;
   fileList = null;
@@ -1143,11 +1196,12 @@ export async function start() {
   showHub(true);
   $("#lanes").replaceChildren();
   const activeId = recall("xsb.active:" + (state.workspace.id ?? state.workspace.path));
-  const first = state.agents.find(a => !a.workflowOwner && a.id === activeId) ?? state.agents.find(a => !a.workflowOwner);
+  const roots = state.agents.filter(visibleRoot);
+  const first = roots.find(a => a.id === activeId) ?? roots[0];
   $("#task-conversation").replaceChildren();
   if (first) openLane(first.id);
   // 首次使用：直接给一个可以说话的会话，不用先新建。
-  else void newSession().catch(() => {});
+  else if (!state.agents.some(a => a.archivedAt)) void newSession().catch(() => {});
   restoreSide();
   renderRail();
 }
@@ -1159,5 +1213,5 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncWindow
 // Other workspace windows share global appearance and update immediately.
 onPreferencesChanged(() => {
   refreshRail();
-  if (state.settings) showSettings(state.settings);
+  if (state.settings && state.settings !== "archived") showSettings(state.settings);
 });

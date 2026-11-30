@@ -204,7 +204,9 @@ body.no-workspace .hub { display: none; }
 .row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .row-text > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-text strong { font-weight: 500; }
-.session-row { gap: var(--space-3); padding: var(--space-1h) var(--space-2) var(--space-1h) var(--space-1h); }
+.row.session-item { position: relative; padding: 0; }
+.session-item:has([aria-pressed="true"]) { background: var(--selected); }
+.session-row { width: 100%; display: flex; align-items: center; text-align: left; border-radius: inherit; gap: var(--space-3); padding: var(--space-1h) var(--space-2) var(--space-1h) var(--space-1h); }
 .session-row .avatar { width: 30px; height: 30px; border-radius: var(--radius-md); }
 /* 名字旁的后端标志：只有图标；没有专属图标的后端写名字 */
 /* 名字与后端标志共用 20px 行高、各自在行内居中；图标与字形同高（12px），视觉上对齐 */
@@ -214,8 +216,14 @@ body.no-workspace .hub { display: none; }
 .backend-mark-text { max-width: 88px; height: 18px; padding: 0 var(--space-1h); border-radius: var(--radius-sm); background: var(--wash); color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .session-row { min-height: 44px; }
 /* 删除中：中枢正在停下它的工作，行先淡出 */
-.session-row[aria-busy="true"] { opacity: .5; pointer-events: none; }
-/* 删除按钮悬停时出现在行的最右，盖住状态点 */
+.session-item:has(.session-row:disabled) { opacity: .5; pointer-events: none; }
+.session-item .session-more { position: absolute; right: 0; width: var(--control-sm); height: var(--control-sm); opacity: 0; }
+.session-more svg { fill: currentColor; stroke: none; }
+.session-item:is(:hover, :focus-within) .session-more { opacity: 1; background: var(--hover); }
+.session-item:is(:hover, :focus-within) .state { visibility: hidden; }
+@media (hover: none) {
+  .session-item .session-more { opacity: 1; position: static; flex: none; }
+}
 /* 名字占满中间，后端图标和状态点靠右成两列，各行对齐 */
 .session-row .row-text { flex: 1 1 auto; }
 .task .state { margin: 0 var(--space-2); }
@@ -779,6 +787,20 @@ td code + code, td .gap + code, td code + .gap { margin-left: var(--space-3); }
 .settings-card .field { margin: var(--space-2) 0; }
 .settings-card > .btn { align-self: flex-start; margin: var(--space-2) 0; }
 .settings-saved { display: block; padding-top: var(--space-1); font-size: var(--text-xs); }
+.archive-page, .archive-list, .archive-preview { display: flex; flex-direction: column; gap: var(--space-4); min-height: 0; }
+.archive-page > :empty, .archive-page [hidden] { display: none; }
+.archive-list .setting-row { min-height: 0; padding: var(--space-2) 0; }
+.archive-row .setting-copy { overflow-wrap: anywhere; }
+.archive-page .btn { flex: none; }
+.archive-preview-actions, .archive-preview-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.archive-preview-actions { justify-content: space-between; }
+.archive-preview-title h2 { margin: 0; overflow-wrap: anywhere; }
+.archive-preview-title select { margin-left: auto; max-width: 100%; }
+.settings-body:has(.archive-preview:not([hidden])) { overflow: hidden; }
+.settings-body:has(.archive-preview:not([hidden])) .archive-page, .archive-preview, .archive-history, .archive-transcript { flex: 1; min-height: 0; }
+.archive-history, .archive-transcript { display: flex; flex-direction: column; }
+.archive-history .transcript { border-top: 1px solid var(--line); padding: var(--space-4) var(--space-1); }
+.archive-history .history-more[hidden] + .entries:empty::before { content: attr(data-empty); color: var(--ink-3); font-size: var(--text-sm); }
 .agent-advanced { padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-md); }
 .agent-advanced[open] { display: flex; flex-direction: column; gap: var(--space-3); }
 .hide-tools .entry.tool { display: none; }

@@ -409,7 +409,8 @@ export class LiveSession {
   get foregroundState(): SessionState {
     return this.reportedState;
   }
-  get configurationIdle(): boolean { return !this.busy && !this.currentRun && !this.background.length && !this.binding && !this.userStopping; }
+  get hasExecution(): boolean { return this.busy || !!this.currentRun || !!this.background.length || !!this.userStopping; }
+  get configurationIdle(): boolean { return !this.hasExecution && !this.binding; }
 
   get busy(): boolean {
     return !!this.current || this.queue.length > 0;

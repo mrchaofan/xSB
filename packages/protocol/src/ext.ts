@@ -53,6 +53,10 @@ export type AgentSpec = {
   /** Absolute working directory. */
   workspace: string;
   createdAt: string;
+  /** Workspace archive membership belongs to the main conversation, including its workflow. */
+  archivedAt?: string;
+  /** Restoring starts a fresh inactivity window even if the transcript has no new messages. */
+  restoredAt?: string;
   /** When the user deleted this conversation. It is out of every list; its files stay until `Agents.purge`. */
   deleted?: string;
 };
@@ -61,6 +65,8 @@ export type AgentState = "idle" | "running" | "requires_action";
 
 export type AgentInfo = AgentSpec & {
   state: AgentState;
+  /** This main conversation or one of its tasks is working or awaiting a person. */
+  archiveBlocked?: boolean;
   /** The agent's conversation, once it has one: the one session the user, its peers and xsb talk to it in. */
   mainSessionId?: string;
   /** Snapshot for turn-bound operations. Recheck at execution time. */
@@ -83,6 +89,15 @@ export const SessionControls = {
   capability: `${NS}/session-controls`,
   get: `_${NS}/session-controls/get`,
   update: `_${NS}/session-controls/update`,
+} as const;
+
+/** Workspace-wide preference and reversible archive membership. Agents.list({includeArchived:true}) includes both lists. */
+export const ConversationArchive = {
+  capability: `${NS}/conversation-archive`,
+  get: `_${NS}/conversation-archive/get`,
+  set: `_${NS}/conversation-archive/set`,
+  changed: `_${NS}/conversation-archive/changed`,
+  update: `_${NS}/conversation-archive/update`,
 } as const;
 
 export type ComposerState = {

@@ -25,6 +25,8 @@ const present = (children) => children.filter((c) => c != null && c !== false);
 
 /** 界面用到的几个图标。 */
 export const ICON = {
+  archive: '<svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="3" rx=".7"/><path d="M3 5.5v8h10v-8M6.5 8h3"/></svg>',
+  more: '<svg viewBox="0 0 16 16" fill="currentColor" stroke="none"><circle cx="3" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="13" cy="8" r="1.2"/></svg>',
   info: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 4.5v.5"/></svg>',
   expand: '<svg viewBox="0 0 16 16"><path d="M6 2H2v4M10 2h4v4M2 10v4h4M14 10v4h-4"/></svg>',
   collapse: '<svg viewBox="0 0 16 16"><path d="M2 6h4V2M14 6h-4V2M6 14v-4H2M10 14v-4h4"/></svg>',

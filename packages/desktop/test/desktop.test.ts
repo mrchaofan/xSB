@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PassThrough } from "node:stream";
 import { Paths } from "@xsb/hub";
-import { Workflow, Agents, Connection, ConversationEvent, History, Question, RunExt, Tasks } from "@xsb/protocol";
+import { Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, Tasks } from "@xsb/protocol";
 import { address } from "../src/address.ts";
 import { Driven } from "../src/browser.ts";
 import { holdDebugger, injectedCommand, installInputGuard } from "../src/page-input.ts";
@@ -41,6 +41,7 @@ function workspace(peer: Peer, notify: (notice: Notice) => void = () => {}) {
   );
 }
 function snapshot(peer: Peer, agents = []) {
+  peer.requests.set(ConversationArchive.get, () => ({ autoArchive: true }));
   peer.requests.set(Workflow.list, () => ({ workflows: [] }));
   peer.requests.set(Agents.list, () => ({ agents }));
   peer.requests.set(Tasks.list, () => ({ tasks: [] }));
@@ -283,6 +284,7 @@ test("coalesced RPC responses and later notifications cannot restore busy snapsh
   const responses = [];
   const task = { id: "t", status: "running", to: { agentId: "a" } };
   const lists = {
+    [ConversationArchive.get]: { autoArchive: true },
     [Workflow.list]: { workflows: [] },
     [Agents.list]: { agents: [{ ...agent("a"), state: "running" }, agent("b")] },
     [Tasks.list]: { tasks: [task] },
@@ -294,11 +296,13 @@ test("coalesced RPC responses and later notifications cannot restore busy snapsh
   const ws = workspace(conn);
   const loaded = ws.load();
   input.write([...responses,
+    { jsonrpc: "2.0", method: ConversationArchive.changed, params: { autoArchive: false } },
     { jsonrpc: "2.0", method: Agents.update, params: { agent: agent("a") } },
     { jsonrpc: "2.0", method: Agents.removed, params: { id: "b" } },
     { jsonrpc: "2.0", method: Tasks.update, params: { task: { ...task, status: "completed" } } },
   ].map(message => JSON.stringify(message) + "\n").join(""));
   const snapshot = await loaded;
+  assert.equal(snapshot.autoArchive, false, "the latest workspace preference wins over the snapshot");
   assert.deepEqual(snapshot.agents.map(a => [a.id, a.state]), [["a", "idle"]]);
   assert.equal(snapshot.tasks[0].status, "completed");
   assert.deepEqual(ws.working(), []);

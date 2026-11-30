@@ -7,8 +7,8 @@ const OTHER = "\u0000other";
 const shown = (answer) => [answer ?? ""].flat().join("、");
 
 /** 对话里的问答记录：还没结束的由输入框上方的面板显示，这里不画。 */
-export function questionRecord(base, entry) {
-  if (entry.state === "open" && entry.answerable) return h("div", { ...base, hidden: true });
+export function questionRecord(base, entry, readonly = false) {
+  if (entry.state === "open" && entry.answerable && !readonly) return h("div", { ...base, hidden: true });
   return h("div", { ...base, "data-state": entry.state },
     h("div", { class: "ask-record-head" }, h("span", { class: "ask-record-icon", html: ICON.info }), h("span", {}, t("ask.title")), h("small", {}, t(`ask.state.${entry.state}`))),
     entry.questions.length > 0 && h("ol", { class: "ask-answers" }, ...entry.questions.map((q, n) =>

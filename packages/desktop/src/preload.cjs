@@ -12,6 +12,7 @@ const METHODS = [
   "openPage", "page", "pageWindow", "overlay", "overlayDone",
   "limitSettings", "setLimit", "projectLanguage", "setProjectLanguage",
   "consultationSettings", "setConsultation",
+  "setAutoArchive", "setConversationArchived",
   "plugins", "setPluginEnabled", "approvePlugin", "reloadPlugins", "revealPlugins",
   "pluginApprovals", "revokePluginApproval",
   "readClipboardImages", "copyText", "openArtifact", "revealArtifact", "refreshArtifact", "contextMenu",

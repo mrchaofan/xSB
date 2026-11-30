@@ -19,6 +19,7 @@ export async function openContextMenu(event, items, label) {
 /** 会话行的系统原生菜单；关闭菜单不执行动作。 */
 export async function openNativeContextMenu(event, items) {
   event.preventDefault();
-  const index = await xsb.contextMenu(items.map(item => item ? { label: item.label, disabled: !!item.disabled, hint: item.hint } : null), event.clientX, event.clientY);
+  const anchor = event.type === "click" && event.detail === 0 ? event.currentTarget.getBoundingClientRect() : null;
+  const index = await xsb.contextMenu(items.map(item => item ? { label: item.label, disabled: !!item.disabled, hint: item.disabled ? item.hint : undefined } : null), anchor?.left ?? event.clientX, anchor?.bottom ?? event.clientY);
   if (Number.isInteger(index) && items[index] && !items[index].disabled) items[index].run();
 }
