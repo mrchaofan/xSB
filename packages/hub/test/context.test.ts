@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { boundedText, contentTokens, contextOverflow, contextRef, readContext, textTokens } from "../src/context.ts";
+import { boundedText, contentTokens, contextFile, contextOverflow, contextRef, textTokens } from "../src/context.ts";
 import { Paths } from "../src/paths.ts";
 
-test("large text and JSON retain their original and return valid bounded retrieval envelopes", (t) => {
+test("bounded excerpts point to the exact original in the receiving agent's workspace files", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-context-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const paths = new Paths(dir);
@@ -14,18 +14,12 @@ test("large text and JSON retain their original and return valid bounded retriev
     const excerpt = boundedText(paths, "a", body, 4000);
     const envelope = JSON.parse(excerpt);
     assert.ok(textTokens(excerpt) <= 4000);
-    let offset = 0, actual = "";
-    while (true) {
-      const page = JSON.parse(readContext(paths, "a", envelope.context_ref, offset, 777));
-      actual += page.text;
-      if (page.done) break;
-      assert.ok(page.next_offset > offset);
-      offset = page.next_offset;
-    }
-    assert.equal(actual, body);
-    assert.throws(() => readContext(paths, "b", envelope.context_ref), /ENOENT/);
+    assert.match(envelope.context_ref, /^\.xsb2\/agents\/a\/context\/[0-9a-f]{64}\.txt$/);
+    assert.equal(fs.readFileSync(path.join(dir, envelope.context_ref), "utf8"), body);
+    const ref = path.basename(envelope.context_ref, ".txt");
+    assert.equal(fs.existsSync(path.join(dir, contextFile("b", ref))), false);
   }
-  assert.throws(() => readContext(paths, "a", "../../secret"), /Invalid/);
+  assert.throws(() => contextFile("a", "../../secret"), /Invalid/);
 });
 
 test("small content is unchanged and references are stable", (t) => {

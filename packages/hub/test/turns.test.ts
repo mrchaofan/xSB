@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { text, isAssistantOnly, ConversationEvent, RunExt, TurnExt, TurnFailure, RpcError, OriginExt, CONNECTION_CLOSED } from "@xsb/protocol";
+import { text, isAssistantOnly, Boundaries, ConversationEvent, RunExt, TurnExt, TurnFailure, RpcError, OriginExt, CONNECTION_CLOSED } from "@xsb/protocol";
 import type { Addr, ContentBlock, Task } from "@xsb/protocol";
 import { Store } from "@xsb/store";
 import { Delivery } from "../src/delivery.ts";
@@ -413,16 +413,78 @@ test("user input during context recovery protects and joins that turn before bac
 test("handoff content yields budget to the new instructions without losing its retrieval reference", async (t) => {
   const { session, hub, kernel, A, B, settle, prompts } = setup(t);
   const body = "historical decision\n".repeat(2000);
-  const ref = contextRef(hub.paths, session.agentId, body).ref;
+  const { ref, relativeFile } = contextRef(hub.paths, session.agentId, body);
   session.save({ contextCheckpoint: ref });
   (session as any).handoffPreface = body;
   session.preface(body);
   const task = kernel.dispatch(A, B, { title: "budgeted", topic: "budgeted", instructions: "x".repeat(20000), after: [] });
   assert.ok(!isVeto(task)); await settle();
   assert.equal(session.current?.inserted, true);
-  assert.match(prompts[0], new RegExp(ref));
+  assert.ok(prompts[0].includes(relativeFile));
   assert.ok(textTokens(prompts[0]) + 8192 <= 32000);
   assert.ok(prompts[0].includes(task.instructions), "new instructions are intact");
+});
+
+test("a migrated conversation that saw the old tool learns its file on resume, once inserted", async t => {
+  const { session, hub, idle, prompts, settle } = setup(t);
+  const { ref, relativeFile } = contextRef(hub.paths, session.agentId, "older decision");
+  const backend = await session.ensureBackend();
+  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old" };
+  session.save({ migratedFrom: moved });
+  hub.systemPromptFor = () => "agent instructions";
+  hub.toolsKeyFor = () => "";
+  hub.backendToolServers = () => [];
+  let rejectResume = false;
+  Object.assign(backend, { open() {}, conn: { request(method: string) {
+    if (rejectResume && method === "session/resume") throw Error("unknown backend session");
+    return { sessionId: "next" };
+  } } });
+  await (session as any).bind(backend);
+  const receipt = deferred<string>();
+  const offer = backend.prompt.bind(backend);
+  backend.prompt = async (...args) => { await offer(...args); return receipt.promise; };
+  const first = session.enqueue({ origin: { kind: "user" }, prompt: [text("Look up that decision")] });
+  await settle();
+  assert.ok(prompts[0].includes(relativeFile));
+  assert.ok(prompts[0].includes(path.posix.dirname(relativeFile) + "/<hash>.txt"), "old bare references resolve inside this agent's directory");
+  assert.ok(!prompts[0].includes("older decision"));
+  assert.equal(session.rec.migratedFrom?.pending, undefined);
+  receipt.resolve("received");
+  await first.inserted.promise;
+  assert.equal(session.rec.migratedFrom?.pending, false);
+  idle(); await settle();
+
+  await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue")] }).inserted.promise;
+  assert.ok(!prompts.at(-1)!.includes(relativeFile), "the file notice is not sent on each turn");
+  idle(); await settle();
+
+  await (session as any).bind(backend);
+  await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue after reconnecting")] }).inserted.promise;
+  assert.ok(prompts.at(-1)!.includes(relativeFile), "a new binding can rediscover the file");
+  idle(); await settle();
+
+  rejectResume = true;
+  await (session as any).bind(backend);
+  assert.equal(session.rec.migratedFrom, undefined);
+  await session.enqueue({ origin: { kind: "user" }, prompt: [text("Start fresh")] }).inserted.promise;
+  assert.ok(!prompts.at(-1)!.includes(relativeFile), "failed resume never reintroduces the old history");
+});
+
+test("a clear retires the migrated snapshot, including clears recorded by older Hubs", t => {
+  const { session, hub, state } = setup(t);
+  const { ref } = contextRef(hub.paths, session.agentId, "before the clear");
+  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old" };
+  session.save({ migratedFrom: { ...moved, pending: true } });
+  session.clear();
+  assert.equal(session.rec.migratedFrom, undefined);
+  // Old releases kept the source in the session record even after the transcript boundary.
+  for (const kind of ["cleared", "not_restored"]) {
+    const file = Paths.transcript(session.agentId, session.id);
+    session.save({ migratedFrom: moved }, { file, rec: { update: { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: { kind } } } } });
+    const reopened = new LiveSession(hub, state.sessions.get(session.id)!);
+    assert.equal(reopened.migrationSource(), undefined);
+    assert.equal(state.sessions.get(session.id)!.migratedFrom, undefined);
+  }
 });
 
 test("a late receipt from the refused binding cannot land the replacement's input", async (t) => {

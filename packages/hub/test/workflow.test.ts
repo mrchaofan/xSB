@@ -228,9 +228,10 @@ test("the localized read-only guide supplies a runnable Markdown example on dema
     assert.match(prompt, /workflow\.resume/);
     assert.match(prompt, language === "zh-CN" ? /即使用户未提工作流，也主动/ : /proactively use.*even when the user does not mention workflows/);
     assert.doesNotMatch(prompt, /graphJsonl|整理需求|Read request/);
-    assert.ok(workflowTools(false).some(t => t.name === "guide"));
-    assert.ok(!workflowTools(true).some(t => t.name === "guide"));
-    assert.doesNotMatch(JSON.stringify(workflowTools(false)), /整理需求|Read request/);
+    const tools = workflowTools(hub.agent(root.agentId));
+    assert.ok(tools.some(t => t.name === "guide"));
+    assert.ok(!workflowTools({ workflowOwner: root.id }).some(t => t.name === "guide"));
+    assert.doesNotMatch(JSON.stringify(tools), /整理需求|Read request/);
     const guide = hub.workflows.call(root, "guide", {}, newId("call"));
     assert.ok(typeof guide === "string");
     assert.match(guide, /resume\(\{\}\)/);
@@ -643,8 +644,8 @@ test("working files pass through assignments unchanged and staged finishes survi
   turnFor(root, "request");
   const invoke = (s: LiveSession, tool: string, a: Record<string, any>, id = newId("call")) =>
     runtime.call(s, tool, a, id);
-  for (const task of [false, true]) assert.ok(workflowTools(task).every(tool => !tool.name.startsWith("asset_")));
-  const finish = workflowTools(true, false).find(tool => tool.name === "finish")!;
+  for (const agent of [{}, { workflowOwner: root.id }]) assert.ok(workflowTools(agent).every(tool => !tool.name.startsWith("asset_")));
+  const finish = workflowTools({ workflowOwner: root.id }, false).find(tool => tool.name === "finish")!;
   assert.deepEqual(Object.keys(finish.inputSchema.properties), ["summary", "result"]);
   assert.throws(() => invoke(root, "asset_list", { name: "draft" }), /Unknown workflow tool/);
   assert.equal(hub.state.workflows.has(root.id), false);
@@ -1058,6 +1059,15 @@ test("agents are told what their built-in workflow tools are, and a task agent s
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = hub.createConversation();
   turnFor(root, "request");
+  const checkUnavailable = (session: LiveSession) => {
+    const tools = workflowTools(hub.agent(session.agentId), hub.workflows.isMarkdownTask(session));
+    for (const name of ["load_skill", "read_context", "previous_conversation"]) {
+      assert.ok(!tools.some(tool => tool.name === name), name);
+      assert.throws(() => hub.workflows.call(session, name, {}, newId("call")), /unavailable workflow tool/);
+    }
+  };
+  checkUnavailable(root);
+  assert.equal(hub.state.workflows.has(root.id), false);
   const main = hub.systemPromptFor(hub.agent(root.agentId));
   assert.match(main, /MCP tool workflow\.plan/);
   assert.match(main, /workflow\.execute/);
@@ -1078,6 +1088,7 @@ test("agents are told what their built-in workflow tools are, and a task agent s
   assert.doesNotMatch(prompt, /replan|coordinate/, "one tool, not two");
   // The user asks the task agent about the whole task: it goes to the main conversation, with the user's words.
   const turn = turnFor(worker, w.attempt!, "workflow");
+  checkUnavailable(worker);
   const asked = { ...turn.first, origin: { kind: "user" }, messageId: "q", content: [text("Should the ending change too?")], in: true } as Turn["first"];
   turn.inputs.push(asked);
   assert.deepEqual(hub.workflows.call(worker, "escalate", { message: "The user asks whether the ending should change." }, newId("call")), { forwarded: "main conversation" });
@@ -1124,6 +1135,8 @@ test("versions are xSB's: the model plans and executes by graph, and a fresh con
   const second = await shown("t2");
   assert.equal(second.candidate.version, "plan-1");
   assert.equal(second.candidate.graphJsonl, graphJsonl(parseGraph(jsonl)));
+  assert.equal(path.isAbsolute(second.candidate.graphRef), false);
+  assert.equal(fs.readFileSync(path.join(dir, second.candidate.graphRef), "utf8"), second.candidate.graphJsonl);
   assert.deepEqual(call("execute", {}), { version: "plan-1" }, "execute adopts the candidate this turn was shown");
 
   // The model adopted it itself: the next turns are not told again, until WORKFLOW_REFRESH_TURNS have passed.
@@ -1131,7 +1144,7 @@ test("versions are xSB's: the model plans and executes by graph, and a fresh con
   const refreshed = await shown("refresh");
   assert.equal(refreshed.version, "plan-1");
   assert.equal(refreshed.graphJsonl, undefined, "a context that has the graph gets what changed");
-  assert.ok(refreshed.graphRef);
+  assert.equal(refreshed.graphRef, second.candidate.graphRef, "active and proposed copies of the same graph share its readable file");
   assert.equal(await shown("after-refresh"), undefined);
 
   // What it cannot learn otherwise is told at once: here, the user paused the workflow.
@@ -1295,6 +1308,9 @@ test("task prefixes share common instructions and freeze role, catalog and prefe
   agent.skills[0].content = "Mutated caller object";
   assert.equal(spec.workflowAgent!.skills![0].content, "SKILL BODY MUST BE LOADED", "create copies its input");
   turnFor(worker, "question");
+  for (const markdown of [true, false]) {
+    assert.ok(workflowTools(spec, markdown).some(tool => tool.name === "load_skill"));
+  }
   assert.deepEqual(hub.workflows.call(worker, "load_skill", { name: "review" }, newId("call")), spec.workflowAgent!.skills![0]);
   assert.throws(() => hub.workflows.call(worker, "load_skill", { name: "missing" }, newId("call")), /Unknown assignment skill/);
   worker.current = undefined;

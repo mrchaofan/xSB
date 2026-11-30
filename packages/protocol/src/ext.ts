@@ -130,7 +130,7 @@ export const Agents = {
   asks: `_${NS}/agents/asks`,
   /**
    * Move a main conversation that has been given to its agent program onto another backend: a new conversation, whose
-   * model can read the old one with its `previous_conversation` tool. Refused while a turn of it runs.
+   * model can read the saved history from a file in its workspace. Refused while a turn of it runs.
    *   request  _dev.xsb/agents/migrate { agentId, backend } -> { agent: AgentInfo }   (the new conversation)
    */
   migrate: `_${NS}/agents/migrate`,

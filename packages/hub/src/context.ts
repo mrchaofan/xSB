@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { errorMessage } from "@xsb/protocol";
 import type { ContentBlock } from "@xsb/protocol";
 import { backendLimits } from "./config.ts";
-import type { Paths } from "./paths.ts";
+import { DIR, type Paths } from "./paths.ts";
 
 export function contextOverflow(error: unknown): boolean {
   const kind = (error as { data?: { errorKind?: string } } | null)?.data?.errorKind;
@@ -31,13 +31,24 @@ export function contextPolicy(backend: string) {
   };
 }
 
+/** Paths given to a backend stay relative to its workspace when a project moves. */
+export function contextDirectory(agentId: string): string {
+  return path.posix.join(DIR, "agents", agentId, "context");
+}
+
+export function contextFile(agentId: string, ref: string): string {
+  if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error("Invalid context reference.");
+  return path.posix.join(contextDirectory(agentId), `${ref}.txt`);
+}
+
 /** Content-addressed, scoped to the receiving agent. Never overwrite or delete the original during compaction. */
-export function contextRef(paths: Paths, agentId: string, value: string): { ref: string; file: string } {
+export function contextRef(paths: Paths, agentId: string, value: string) {
   const ref = createHash("sha256").update(value).digest("hex");
-  const dir = path.join(paths.dir, "agents", agentId, "context");
+  const relativeFile = contextFile(agentId, ref);
+  const file = path.join(paths.project, relativeFile);
+  const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `${ref}.txt`);
-  if (fs.existsSync(file)) return { ref, file };
+  if (fs.existsSync(file)) return { ref, file, relativeFile };
   const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   const fd = fs.openSync(temporary, "wx", 0o600);
   try { fs.writeFileSync(fd, value); fs.fsyncSync(fd); }
@@ -49,34 +60,15 @@ export function contextRef(paths: Paths, agentId: string, value: string): { ref:
     const directory = fs.openSync(dir, "r");
     try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
   }
-  return { ref, file };
+  return { ref, file, relativeFile };
 }
 
 /** A valid envelope even if the original was JSON; preserves both the opening and final result/receipt. */
 export function boundedText(paths: Paths, agentId: string, value: string, tokens: number): string {
   if (textTokens(value) <= tokens) return value;
-  const { ref } = contextRef(paths, agentId, value);
+  const { relativeFile } = contextRef(paths, agentId, value);
   // Two excerpts, each code unit can occupy six JSON bytes (e.g. a NUL escaped as \\u0000).
   const take = Math.max(0, Math.floor((tokens * 2 - 700) / 12));
-  return JSON.stringify({ excerpt: value.slice(0, take), ending: take ? value.slice(-take) : "", context_ref: ref, total_chars: value.length,
-    notice: "Excerpt only; the full content is preserved. Use read_context with this ref and offset to read the required details before relying on omitted content." });
-}
-
-/** Read a bounded UTF-8 page without loading the entire stored result. Offsets are bytes, not JS characters. */
-export function readContext(paths: Paths, agentId: string, ref: string, offset = 0, bytes = 6000): string {
-  if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error("Invalid context reference.");
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 12000) throw new Error("Invalid page: offset >= 0, bytes between 1 and 12000.");
-  const file = path.join(paths.dir, "agents", agentId, "context", `${ref}.txt`);
-  const fd = fs.openSync(file, "r");
-  try {
-    const total = fs.fstatSync(fd).size;
-    if (offset > total) throw new Error("Offset is past the end of the content.");
-    const data = Buffer.alloc(Math.min(bytes + 4, total - offset));
-    const count = fs.readSync(fd, data, 0, data.length, offset);
-    if (count && (data[0] & 0xc0) === 0x80) throw new Error("Offset splits a UTF-8 character. Continue at next_offset from the previous page.");
-    let end = Math.min(bytes, count);
-    // Include the remainder of a code point at a page boundary. Sequential pages never lose UTF-8 bytes.
-    while (end < count && (data[end] & 0xc0) === 0x80) end++;
-    return JSON.stringify({ ref, offset, next_offset: offset + end, total_bytes: total, text: data.subarray(0, end).toString("utf8"), done: offset + end >= total });
-  } finally { fs.closeSync(fd); }
+  return JSON.stringify({ excerpt: value.slice(0, take), ending: take ? value.slice(-take) : "", context_ref: relativeFile, total_chars: value.length,
+    notice: "If you need an omitted detail, use your file tools to read the relevant part of context_ref in the working directory." });
 }

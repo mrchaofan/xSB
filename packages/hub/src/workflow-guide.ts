@@ -62,7 +62,7 @@ export function workflowGuide(language: Language): string {
     "用户要求重做 Markdown 工作流中的一项交付时，在原图调用 rollback({nodes:[节点名]})，已完成的图也可回退。这会保留有效上游交付，撤回所选节点及受影响后继的交付和选路。省略 nodes 会重做全图。",
     "pause 保存进度。用 resume({nodes:[节点名]}) 继续暂停的节点。若用户停止了整图，或未完成的图因重启而暂停，局部回退后仍需 resume({}) 解除全图暂停，所有可运行节点都会继续。若用户只要求继续某条支线，先用 pause({nodes:[节点名]}) 暂停范围外的未完成分支，再恢复整图。",
     "prompt 给节点追加独立工作，结果保存在节点记录。已有旧图继续使用原图的字段与工具，主会话通过 choose({from,cases}) 处理旧图的分支邀请。",
-    "节点上报 escalate 时，在主对话处理其 message 和 userSaid。paused 为 true 表示该节点等待决定，可用 execute({replaceNode}) 修改指派，或用 resume({nodes:[节点名]}) 保留指派并继续。上下文恢复时会提供当前图及候选图，必要时用 read_context 读取 graphRef。",
+    "节点上报 escalate 时，在主对话处理其 message 和 userSaid。paused 为 true 表示该节点等待决定，可用 execute({replaceNode}) 修改指派，或用 resume({nodes:[节点名]}) 保留指派并继续。上下文恢复时会提供当前图及候选图。需要完整图定义时，用文件读取工具打开 graphRef 给出的项目相对路径。",
   ] : [
     "# Workflow guide",
     "Pass graphJsonl to plan or execute as one JSON object per line. Give tasks and ends short English names. Use the same names in edges and tool arguments. All leaves are ends, and each legal set of choices must reach exactly one end.",
@@ -73,7 +73,7 @@ export function workflowGuide(language: Language): string {
     "To redo one deliverable in a Markdown workflow, call rollback({nodes:[name]}) on the existing graph, even after completion. This preserves valid upstream deliveries and withdraws deliveries and choices from the selected nodes and affected successors. Omitting nodes rolls back the whole graph.",
     "pause preserves progress. Use resume({nodes:[name]}) to continue a paused node. If the user stopped the whole graph or a restart paused an unfinished graph, call resume({}) to lift the graph-wide pause, even after a targeted rollback. This releases all runnable nodes. If the user wants to continue just one branch, first pause the other unfinished branches with pause({nodes:[name]}), then resume the graph.",
     "Use prompt for independent additional work and inspect its results on the node. Existing legacy graphs keep their original fields and tools. Their branch invitations go to the main conversation for choose({from,cases}).",
-    "When a task sends an escalate notice, handle its message and userSaid in the main conversation. A paused task awaits your decision. Use execute({replaceNode}) to update the assignment or resume({nodes:[name]}) to continue with it. A restored context receives the current graph and candidate. Use read_context with graphRef to retrieve them as needed.",
+    "When a task sends an escalate notice, handle its message and userSaid in the main conversation. A paused task awaits your decision. Use execute({replaceNode}) to update the assignment or resume({nodes:[name]}) to continue with it. A restored context receives the current graph and candidate. To read a full graph definition, open the project-relative file at graphRef with your file tools.",
   ];
   return [...instructions, "```jsonl\n" + workflowExample(language) + "\n```"].join("\n\n");
 }

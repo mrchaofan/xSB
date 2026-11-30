@@ -47,7 +47,7 @@ import { Paths } from "./paths.ts";
 import { Permissions } from "./permissions.ts";
 import { Elicitations } from "./elicitations.ts";
 import { conversationPrompt, conversationRecord, isXsbText } from "./prompts.ts";
-import { contextRef } from "./context.ts";
+import { contextFile, contextRef } from "./context.ts";
 import { turnsSinceCleared } from "./transcript.ts";
 import { Boundaries, Question } from "@xsb/protocol";
 import type { SessionUpdate } from "@xsb/protocol";
@@ -442,7 +442,7 @@ export class Hub {
    */
   /**
    * Move a main conversation onto another backend (`Agents.migrate`): a new conversation on it, whose model reads the
-   * old one, as it stands now, with its `previous_conversation` tool; it is told so with its first message. Only the
+   * frozen workspace snapshot of the old one. Its first message names that file. Only the
    * main conversation moves: its workflows stay with it. The old conversation stays, as it was.
    */
   migrate(agentId: string, backend: string): LiveSession {
@@ -451,8 +451,8 @@ export class Hub {
     if (old.busy) throw new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
     this.backends.spec({ ...agent, backend });
     const title = old.rec.title ?? agent.name;
-    const prior = old.rec.migratedFrom;
-    const earlier = prior ? fs.readFileSync(path.join(this.paths.dir, "agents", agentId, "context", `${prior.ref}.txt`), "utf8") : undefined;
+    const prior = old.migrationSource();
+    const earlier = prior ? fs.readFileSync(path.join(this.paths.project, contextFile(agentId, prior.ref)), "utf8") : undefined;
     const record = conversationRecord(title, agent.backend, turnsSinceCleared(this.state.store, agentId, old.id), earlier);
     const nextId = newId("chat");
     const { ref } = contextRef(this.paths, nextId, record);

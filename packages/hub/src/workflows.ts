@@ -5,7 +5,7 @@ import type { Hub } from "./hub.ts";
 import type { Input, LiveSession, Turn, TurnEnd } from "./session.ts";
 import { ops } from "./state.ts";
 import { newId, now } from "./util.ts";
-import { boundedText, contextRef, readContext } from "./context.ts";
+import { boundedText, contextRef } from "./context.ts";
 import { projectLanguage } from "./config.ts";
 import { assignmentTitle, renderAssignment, renderCompletion } from "./workflow-assignment.ts";
 import { workflowGuide, workflowInstructions } from "./workflow-guide.ts";
@@ -690,12 +690,12 @@ export class Workflows {
       ...active,
       ...errors,
       ...(fresh && graph ? { graphJsonl: graphJsonl(graph) } : { edges, definitions: changed }),
-      graphRef: graph && contextRef(this.hub.paths, s.agentId, graphJsonl(graph)).ref,
+      graphRef: graph && contextRef(this.hub.paths, s.agentId, graphJsonl(graph)).relativeFile,
       candidate: candidate && {
         version: candidate.version,
         basedOn: f.candidate!.base ?? null,
         ...((fresh || prior.candidate !== candidate.version) && { graphJsonl: candidateJsonl }),
-        graphRef: contextRef(this.hub.paths, s.agentId, candidateJsonl!).ref,
+        graphRef: contextRef(this.hub.paths, s.agentId, candidateJsonl!).relativeFile,
       },
       choices: Object.entries(f.instances)
         .filter(([, i]) => i.invitation)
@@ -770,20 +770,13 @@ export class Workflows {
       current = this.read(this.owner(s));
     const key = fingerprint([s.agentId, receipt]);
     const markdown = graphOf(current)?.format === "markdown";
-    a = checkedArguments(name, a, !!spec.workflowOwner, markdown);
+    a = checkedArguments(name, a, spec, markdown);
     if (name === "guide") return workflowGuide(projectLanguage(this.hub.paths));
     if (Object.hasOwn(current.receipts, key)) return current.receipts[key];
     if (name === "load_skill") {
-      if (!spec.workflowOwner) throw Error("Tool unavailable for main agent");
       const skill = spec.workflowAgent?.skills?.find(skill => skill.name === a.name);
       if (!skill) throw Error(`Unknown assignment skill: ${a.name}`);
       return { ...skill };
-    }
-    if (name === "read_context") return readContext(this.hub.paths, s.agentId, a.ref, a.offset, a.bytes);
-    if (name === "previous_conversation") {
-      const moved = s.rec.migratedFrom;
-      if (!moved) throw Error("This conversation does not continue another one.");
-      return readContext(this.hub.paths, s.agentId, moved.ref, a.offset, a.bytes);
     }
     const f = structuredClone(current);
     const node = spec.workflowNode,

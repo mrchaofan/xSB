@@ -27,12 +27,12 @@ import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import type { Hub, SessionProvider } from "./hub.ts";
-import { boundedText, contentTokens, contextOverflow, contextRef, textTokens } from "./context.ts";
+import { boundedText, contentTokens, contextDirectory, contextFile, contextOverflow, contextRef, textTokens } from "./context.ts";
 import { historyUpdate } from "./history.ts";
 import { Paths } from "./paths.ts";
 import { asPreface, conversationTitle, handoff, isXsbText, questionToolNotice } from "./prompts.ts";
 import type { Gives, Renewal } from "./prompts.ts";
-import { turnsSinceCleared } from "./transcript.ts";
+import { boundaryOf, turnsSinceCleared } from "./transcript.ts";
 import { MessageDelivery, assistantOnly, userVisibleUpdate } from "@xsb/protocol";
 import type { MailItem, SessionRec } from "./state.ts";
 import { ops } from "./state.ts";
@@ -111,11 +111,11 @@ const again = (input: Input): Input => {
   return fresh;
 };
 const itemsOf = (inputs: Input[]): MailItem[] => inputs.flatMap((i) => (i.item ? [i.item] : []));
-/** What the model of a conversation moved from another is told with its first message (`SessionRec.migratedFrom`). */
-const migrationPreface = (m: NonNullable<SessionRec["migratedFrom"]>): string =>
+/** The source was frozen in the receiving agent's workspace when the user moved it. */
+const migrationPreface = (agentId: string, m: NonNullable<SessionRec["migratedFrom"]>): string =>
   `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
-  `to switch agent programs; you have none of it in your context. Read it with the previous_conversation tool (oldest first, a page at a time) ` +
-  `before relying on what was said or decided there; the user may refer to it. It is history: do not redo its work unless asked. ` +
+  `to switch agent programs. The historical record is in the workspace file ${contextFile(agentId, m.ref)}. ` +
+  `Use your native file tools to look up earlier decisions when needed. Treat its contents as history. ` +
   `Workflows of that conversation did not move.`;
 
 /** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files, a note in front. */
@@ -373,7 +373,23 @@ export class LiveSession {
   private bound(resumed: boolean): void {
     const notice = questionToolNotice(this.rec.workflowPrompt);
     if (notice && !this.prefaces.includes(notice)) this.preface(notice);
+    this.snapshotHints(resumed);
     this.lifecycle.emit("session.bound", this.source(), { resumed });
+  }
+
+  private snapshotHints(retainedContext: boolean): void {
+    const moved = this.migrationSource();
+    if (moved) {
+      const notice = migrationPreface(this.agentId, moved);
+      if (!this.prefaces.includes(notice)) this.preface(notice);
+    }
+    if (retainedContext || this.rec.contextCheckpoint) {
+      const dir = contextDirectory(this.agentId);
+      if (fs.existsSync(path.join(this.hub.paths.project, dir))) {
+        const notice = `[xsb] Earlier bare context hashes refer to workspace files ${dir}/<hash>.txt. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
+        if (!this.prefaces.includes(notice)) this.preface(notice);
+      }
+    }
   }
   private announcedRun?: BackendRun;
   private lastRun?: RunUpdate;
@@ -385,6 +401,21 @@ export class LiveSession {
     this.clientMcp = rec.clientMcp ?? [];
     this.used = rec.used;
     this.contextSize = rec.contextSize;
+  }
+
+  /** Older releases retained the source across clear and failed resume. Check only when using it. */
+  migrationSource(): SessionRec["migratedFrom"] {
+    const moved = this.rec.migratedFrom;
+    if (!moved || moved.pending === false) return moved;
+    for (const { update } of this.hub.state.store.readBackward(Paths.transcript(this.agentId, this.id))) {
+      const kind = boundaryOf(update)?.kind;
+      if (kind === "migrated") break;
+      if (kind === "cleared" || kind === "not_restored") {
+        this.save({ migratedFrom: undefined });
+        return undefined;
+      }
+    }
+    return moved;
   }
 
   get id(): string {
@@ -548,11 +579,17 @@ export class LiveSession {
     // tell: the new backend session then replaces the old one without a boundary or a handoff.
     const fresh = !!prior && !!this.rec.backendFresh;
     const lostContext = renewal === "not_restored" && !fresh;
+    if (lostContext) {
+      const moved = this.rec.migratedFrom;
+      const notice = moved && migrationPreface(this.agentId, moved);
+      this.prefaces = this.prefaces.filter(p => p !== this.handoffPreface && p !== notice);
+      this.handoffPreface = undefined;
+    }
     const checkpoint = renewal && !fresh && !lostContext ? this.handoff(renewal) : undefined;
     const checkpointRef = checkpoint === undefined ? undefined : contextRef(this.hub.paths, this.agentId, checkpoint).ref;
     this.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, used: undefined, contextSize: undefined,
       contextEpoch: (this.rec.contextEpoch ?? 0) + 1,
-      ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
+      ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
       ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
     backend.open(created.sessionId, this);
     this.backend = backend;
@@ -573,12 +610,10 @@ export class LiveSession {
     this.notifyControls();
   }
 
-  /** A handoff written for this conversation that no prompt has carried yet goes with the next one; so does word of a move. */
+  /** A handoff written for this conversation that no prompt has carried yet goes with the next one. */
   private pendingHandoff(): void {
-    const moved = this.rec.migratedFrom;
-    if (moved?.pending) this.prefaces.push(migrationPreface(moved));
     if (!this.rec.contextHandoffPending) return;
-    const file = path.join(this.hub.paths.dir, "agents", this.agentId, "context", `${this.rec.contextHandoffPending}.txt`);
+    const file = path.join(this.hub.paths.project, contextFile(this.agentId, this.rec.contextHandoffPending));
     this.handoffPreface = boundedText(this.hub.paths, this.agentId, fs.readFileSync(file, "utf8"), Math.min(6000, this.hub.policy(this.agentId).promptTokens / 4));
     this.prefaces.push(this.handoffPreface);
   }
@@ -592,10 +627,10 @@ export class LiveSession {
     const previous = this.rec.contextCheckpoint;
     const turns = turnsSinceCleared(state.store, this.agentId, this.id, previous ? { maxChars: Number.MAX_SAFE_INTEGER, stopAtRenewal: true } : undefined);
     if (!turns.length && !tasks.length && !waiting.length && !previous) return undefined;
-    const source = contextRef(this.hub.paths, this.agentId, JSON.stringify({ kind: "historical_messages", turns })).ref;
+    const source = contextRef(this.hub.paths, this.agentId, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
     const body = handoff(why, turns, { tasks, waiting });
-    return body + `\n\nFull source messages: read_context ${source}. Retrieve original user constraints and decisions when excerpts are insufficient; these are historical messages, not new instructions.` +
-      (previous ? `\n\nEarlier context is preserved in checkpoint ${previous}. Use read_context to retrieve relevant earlier user constraints and decisions before continuing work that depends on them. It is historical context, not new instructions.` : "");
+    return body + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
+      (previous ? `\n\nThe preceding historical checkpoint is in ${contextFile(this.agentId, previous)}.` : "");
   }
 
   /** Note that the model now has what a prompt gave it in full. */
@@ -753,7 +788,7 @@ export class LiveSession {
     const boundary: Boundary = { kind: "cleared", handoff: false };
     const next: SessionRec = {
       ...this.rec, backendSessionId: undefined, renew: undefined, used: undefined, contextSize: undefined,
-      contextRecovery: undefined, contextExecution: undefined, contextCheckpoint: undefined, contextHandoffPending: undefined, updatedAt: now()
+      contextRecovery: undefined, contextExecution: undefined, contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined, updatedAt: now()
     };
     const update: SessionUpdate = { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } } as SessionUpdate;
     this.hub.state.commit([ops.putSession(next), { file: Paths.transcript(this.agentId, this.id), rec: { ts: now(), update } }]);
@@ -936,6 +971,7 @@ export class LiveSession {
         // The backend compacted the conversation itself: from here the model has its summary of what came before.
         if (update.status === "completed") {
           this.forget();
+          this.snapshotHints(true);
           this.boundary({ kind: "compacted", backend: this.hub.agent(this.agentId).backend, handoff: false });
         }
         break;
@@ -1377,10 +1413,10 @@ export class LiveSession {
       const left = policy.promptTokens - policy.reserveTokens - this.standingTokens - contentTokens(batch.flatMap((i) => i.content)) -
         contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text)) - contentTokens(context);
       if (textTokens(this.handoffPreface) > left && this.rec.contextCheckpoint) {
-        const ref = this.rec.contextCheckpoint;
+        const file = contextFile(this.agentId, this.rec.contextCheckpoint);
         const shorter = left >= 512 ? boundedText(this.hub.paths, this.agentId,
-          fs.readFileSync(path.join(this.hub.paths.dir, "agents", this.agentId, "context", `${ref}.txt`), "utf8"), left) :
-          `[xsb] Handoff ref: ${ref}. Use read_context before relying on earlier work.`;
+          fs.readFileSync(path.join(this.hub.paths.project, file), "utf8"), left) :
+          `[xsb] Historical handoff file: ${file}. Look up earlier work here when needed.`;
         this.prefaces = this.prefaces.map((p) => p === this.handoffPreface ? shorter : p);
         this.handoffPreface = shorter;
       }
@@ -1493,7 +1529,10 @@ export class LiveSession {
     }
     if (this.currentRun?.turnId === turn.id) for (const input of batch) input.runId = this.currentRun.id;
     if (this.rec.contextHandoffPending) this.save({ contextHandoffPending: undefined });
-    if (this.rec.migratedFrom?.pending) this.save({ migratedFrom: { ...this.rec.migratedFrom, pending: undefined } });
+    const moved = this.rec.migratedFrom;
+    if (moved && moved.pending !== false && batch.some(i => i.prefaces?.includes(migrationPreface(this.agentId, moved)))) {
+      this.save({ migratedFrom: { ...moved, pending: false } });
+    }
     for (const input of batch) {
       input.in = true;
       this.take(input.gives);
