@@ -127,9 +127,11 @@ export type Event =
   | { showAgent: string; entryId?: string }
   /** The application menu asked for the settings. */
   | { openSettings: true }
+  /** Close the focused tab, or its window. Native page views report their own focus separately from DOM focus. */
+  | { closeTabOrWindow: true; pageId?: string }
   /** Where arkcli asks the user to sign in, for when it opened no browser (ark.ts `login`). */
   | { arkLoginUrl: string }
-  /** The window now shows another workspace (File > Open Folder): draw it anew. */
+  /** The window opened or reconnected its workspace from the application menu. */
   | { workspaceChanged: true }
   /** What the agent is doing now; `null` when its turn is over. */
   | { agentId: string; activity: Activity | null }

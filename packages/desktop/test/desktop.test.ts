@@ -47,6 +47,28 @@ function snapshot(peer: Peer, agents = []) {
   peer.requests.set(Tasks.list, () => ({ tasks: [] }));
 }
 
+test("a browser connection belongs to the Hub that launched it even with nested or shared working directories", t => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-browser-projects-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const parent = path.join(dir, "parent"), child = path.join(parent, "child"), shared = path.join(dir, "external");
+  fs.mkdirSync(shared);
+  const projects = [parent, child].map(root => {
+    const paths = new Paths(root), peer = new Peer();
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const ws = new Workspace(paths, peer, String, () => {}, () => {});
+    peer.emit(Agents.update, { agent: { ...agent("a"), workspace: shared } });
+    t.after(() => ws.close());
+    return ws;
+  });
+  assert.equal(Workspace.forBrowser(projects, shared, projects[1].paths.socket("mcp")), projects[1]);
+  assert.equal(Workspace.forBrowser(projects, child, projects[0].paths.socket("mcp")), projects[0]);
+  assert.equal(Workspace.forBrowser(projects, child, "unknown.sock"), undefined);
+  assert.equal(Workspace.forBrowser(projects, path.join(child, "src")), projects[1]);
+  assert.equal(Workspace.forBrowser([projects[0]], child), undefined);
+  assert.equal(Workspace.forBrowser([projects[0]], shared), projects[0]);
+  assert.throws(() => Workspace.forBrowser(projects, shared), /several xsb workspaces/i);
+});
+
 test("desktop stop targets the displayed workflow version and optional selected node", async () => {
   const peer = new Peer(), ws = workspace(peer);
   const calls = [];

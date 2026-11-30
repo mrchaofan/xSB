@@ -83,6 +83,12 @@ export class PageHost {
     return this.shown?.page.id === id && !this.shown.lent;
   }
 
+  /** The DOM of the main window cannot observe focus inside these native views. */
+  focusedPage(): string | undefined {
+    const slot = this.shown;
+    if (slot && !slot.lent && (slot.page.view.webContents.isFocused() || this.editor?.webContents.isFocused() || this.shield?.webContents.isFocused())) return slot.page.id;
+  }
+
   /** Show `page` at `given`, a rectangle of the window's document. An empty one shows nothing. */
   place(page: ShownPage, given: Rectangle, lent = false): void {
     if (![given.x, given.y, given.width, given.height].every(Number.isFinite)) throw new Error("invalid page bounds");

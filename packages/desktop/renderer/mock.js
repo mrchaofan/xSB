@@ -197,9 +197,15 @@
       structuredClone(opened ? data : { workspace: null, recent: [workspace], backends: BACKENDS }),
     open: async () => {
       opened = true;
+      return true;
     },
     pickFolder: async () => ({ ...workspace, initialized: true }),
-    newWindow: () => window.open(location.href),
+    newWindow: () => {
+      const url = new URL(location.href);
+      url.searchParams.set("welcome", "");
+      window.open(url.href, "_blank", "noopener");
+    },
+    closeWindow: () => window.close(),
     windowColors: async () => {},
     deleteConversation: async (id) => {
       const index = data.agents.findIndex((a) => a.id === id);

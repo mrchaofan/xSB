@@ -4,8 +4,8 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { windowTest } = require("./window-harness.cjs");
 
-windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, untilJS, root, workspace }) => {
-  const { Menu } = require("electron");
+windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, untilJS, root, workspace, inWindow }) => {
+  const { BrowserWindow, Menu } = require("electron");
   const language = await js("xsb.language");
   const { TEXT } = await import(pathToFileURL(path.join(root, "packages/desktop/renderer/text.js")));
   const archiveLabel = TEXT[language]["rail.archive"];
@@ -19,11 +19,11 @@ windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, unti
   };
   const closeSettings = () => click(".settings-head .icon-btn");
   const toggleOn = () => js(q(toggle) + ".checked");
-  const reload = async (name = "project") => {
+  const reload = async () => {
     const loaded = new Promise(resolve => win.webContents.once("did-finish-load", resolve));
     win.webContents.reload();
     await loaded;
-    await untilJS(q("#ws-name") + "?.textContent === " + JSON.stringify(name), "workspace reloaded");
+    await untilJS(q("#ws-name") + "?.textContent === 'project'", "workspace reloaded");
   };
   let menu;
   Menu.prototype.popup = function(options) {
@@ -104,7 +104,9 @@ windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, unti
   record("agents/legacy/sessions/s.jsonl", { ts: old, update: { sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Legacy history" } } });
   await js("xsb.open(" + JSON.stringify(legacy) + ")");
-  await reload("legacy");
+  const legacyWindow = await until(() => BrowserWindow.getAllWindows().find(w => w !== win), "separate legacy workspace window");
+  ({ js, click, has, untilJS } = inWindow(legacyWindow));
+  await untilJS(q("#ws-name") + "?.textContent === 'legacy'", "legacy workspace loaded");
   await archives();
   assert.equal(await toggleOn(), true, "another workspace has its own automatic archive preference");
   assert.equal(await has("#agents .session-row"), false, "opening the workspace archives the idle conversation");

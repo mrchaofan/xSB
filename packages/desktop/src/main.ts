@@ -73,7 +73,7 @@ type Words = {
   quit: (names: string[]) => { message: string; detail: string; quit: string; stay: string };
   /** The application menu. */
   menu: { settings: string; file: string; newWindow: string; openFolder: string; openRecent: string; clearRecent: string; noRecent: string;
-    closeWindow: string; edit: string; view: string; window: string; help: string; reload: string; devTools: string };
+    closeTabOrWindow: string; edit: string; view: string; window: string; help: string; reload: string; devTools: string };
   /** Asking before a folder that is not a workspace yet becomes one. */
   makeWorkspace: (folder: string) => { message: string; detail: string; create: string; cancel: string };
 };
@@ -103,7 +103,7 @@ const TEXT: Record<Language, Words> = {
       stay: "Keep working",
     }),
     menu: { settings: "Settings…", file: "File", newWindow: "New Window", openFolder: "Open Folder…", openRecent: "Open Recent", clearRecent: "Clear Recently Opened",
-      noRecent: "No Recent Folders", closeWindow: "Close Window", edit: "Edit", view: "View", window: "Window", help: "Help", reload: "Reload", devTools: "Developer Tools" },
+      noRecent: "No Recent Folders", closeTabOrWindow: "Close Tab or Window", edit: "Edit", view: "View", window: "Window", help: "Help", reload: "Reload", devTools: "Developer Tools" },
     makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations and workflows in a .xsb2 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
   },
   "zh-CN": {
@@ -130,7 +130,7 @@ const TEXT: Record<Language, Words> = {
       stay: "继续工作",
     }),
     menu: { settings: "设置…", file: "文件", newWindow: "新建窗口", openFolder: "打开文件夹…", openRecent: "打开最近的工作区", clearRecent: "清除最近打开记录",
-      noRecent: "没有最近打开的工作区", closeWindow: "关闭窗口", edit: "编辑", view: "视图", window: "窗口", help: "帮助", reload: "重新加载", devTools: "开发者工具" },
+      noRecent: "没有最近打开的工作区", closeTabOrWindow: "关闭标签页或窗口", edit: "编辑", view: "视图", window: "窗口", help: "帮助", reload: "重新加载", devTools: "开发者工具" },
     makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb2 目录，保存会话和工作流：\n${folder}`, create: "设为工作区", cancel: "取消" }),
   },
 };
@@ -242,7 +242,7 @@ async function bindArk(win: BrowserWindow, name: "claude" | "codex", profile: st
   return true;
 }
 
-/** webContents id -> the project its window has open. */
+/** Main webContents id -> its workspace, reserved as soon as opening starts. */
 const windows = new Map<number, string>();
 /**
  * Project -> its workspace: the app's connection to the project's hub. It stays while the app runs, whether or not
@@ -299,15 +299,22 @@ const focusedAppWindow = (): BrowserWindow | undefined => {
   return win && panels.has(win.webContents.id) ? win : undefined;
 };
 
-/**
- * Open a folder as the workspace of a window, as VS Code does: in the window in front, replacing what it showed (its
- * hub and agents go on), or in a new window when there is none. A folder that is not a workspace yet is asked about.
- */
+/** The renderer owns its tabs, but keyboard focus inside a native page belongs to the host. */
+function closeTabOrWindow(): void {
+  const win = BrowserWindow.getFocusedWindow();
+  if (!win) return;
+  const id = win.webContents.id;
+  const pages = panels.get(id);
+  if (!pages || !windows.has(id) || win.webContents.isLoadingMainFrame() || win.webContents.isCrashed()) return win.close();
+  win.webContents.send("xsb:event", { closeTabOrWindow: true, pageId: pages.host.focusedPage() } satisfies Event);
+}
+
+/** Open a workspace from the menu or command line. Confirm before initializing a folder picked by the user. */
 async function openFolder(project?: string): Promise<void> {
   const win = focusedAppWindow();
   let folder = project;
   if (!folder) {
-    const picked = win ? await pickFolder(win) : await pickFolderFree();
+    const picked = await pickFolder(win);
     if (!picked) return;
     if (!picked.initialized) {
       const words = TEXT[language()].makeWorkspace(picked.path);
@@ -317,18 +324,11 @@ async function openFolder(project?: string): Promise<void> {
     }
     folder = picked.path;
   }
-  if (!win) return createWindow(folder);
   try {
-    if (await openWorkspace(win, folder)) win.webContents.send("xsb:event", { workspaceChanged: true } satisfies Event);
+    if (await openWorkspace(folder, win)) win?.webContents.send("xsb:event", { workspaceChanged: true } satisfies Event);
   } catch (e) {
     dialog.showErrorBox("xsb", say(e));
   }
-}
-
-async function pickFolderFree(): Promise<{ path: string; initialized: boolean } | null> {
-  const { filePaths } = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
-  if (!filePaths[0]) return null;
-  return { path: filePaths[0], initialized: fs.existsSync(new Paths(filePaths[0]).dir) };
 }
 
 /** Built again when the recent folders change. */
@@ -352,7 +352,7 @@ function buildMenu(): void {
         : [{ label: words.noRecent, enabled: false }] },
       { type: "separator" },
       ...(mac ? [] : [settings, { type: "separator" as const }]),
-      { label: words.closeWindow, accelerator: "CmdOrCtrl+W", role: "close" },
+      { label: words.closeTabOrWindow, accelerator: "CmdOrCtrl+W", click: closeTabOrWindow },
       ...(mac ? [] : [{ role: "quit" as const }]),
     ] },
     { label: words.edit, role: "editMenu" },
@@ -375,10 +375,10 @@ function canonical(folder: string): string {
   try { return fs.realpathSync.native(resolved); } catch { return resolved; }
 }
 
-/** The window that shows a workspace, if one does (`except`: not this one). Windows on their way out do not count. */
-function windowShowing(project: string, except?: BrowserWindow): BrowserWindow | undefined {
+/** The window showing or opening a workspace. A closing window can be replaced. */
+function windowShowing(project: string): BrowserWindow | undefined {
   for (const [id, shown] of windows) {
-    if (shown !== project || leaving.has(id) || id === except?.webContents.id) continue;
+    if (shown !== project || leaving.has(id)) continue;
     const contents = webContents.fromId(id);
     const win = contents && BrowserWindow.fromWebContents(contents);
     if (win && !win.isDestroyed()) return win;
@@ -393,10 +393,8 @@ function bringForward(win: BrowserWindow): void {
   win.focus();
 }
 
-/** A workspace is open in one window at most: opening it again brings that window forward instead. */
-async function createWindow(project?: string): Promise<void> {
-  const existing = project && windowShowing(canonical(project));
-  if (existing) return bringForward(existing);
+/** Create a welcome window, or start its renderer with the requested workspace already attached. */
+async function createWindow(paths?: Paths): Promise<void> {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -445,8 +443,11 @@ async function createWindow(project?: string): Promise<void> {
     pages.dispose();
     panels.delete(id);
   });
-  if (project) await openWorkspace(win, project).catch((e) => dialog.showErrorBox("xsb", say(e)));
-  await win.loadURL(`${APP_SCHEME}://xsb/index.html`);
+  if (paths) await attachWorkspace(win, paths).catch((e) => dialog.showErrorBox("xsb", say(e)));
+  if (!win.isDestroyed() && !leaving.has(id)) {
+    try { await win.loadURL(`${APP_SCHEME}://xsb/index.html`); }
+    catch (e) { if (!win.isDestroyed() && !leaving.has(id)) throw e; }
+  }
 }
 
 /** The project's workspace, connected: the one there is, or a new connection when there is none or it was lost. */
@@ -459,7 +460,7 @@ function connect(paths: Paths): Promise<Workspace> {
     const send = (event: Event): void => {
       for (const [id, shown] of windows) if (shown === project) webContents.fromId(id)?.send("xsb:event", event);
     };
-    // Resolve the destination again on click: the user can switch a window to another workspace.
+    // The workspace may have been closed and reopened by the time the notification is clicked.
     const notify = (n: Notice): void => {
       const win = windowShowing(project);
       if (!win) return;
@@ -474,6 +475,9 @@ function connect(paths: Paths): Promise<Workspace> {
     const shownWindow = () => {
       return windowShowing(project);
     };
+    // Include earlier opens still waiting for their Hub. Only a folder claiming this UUID can be its copy.
+    const projectId = paths.projectId;
+    const siblingRoots = [...new Set([...projects.keys(), ...connecting.keys()])].filter(root => root !== project && new Paths(root).projectId === projectId);
     pending = Workspace.open(paths, clis.env(), language(), say, send, notify, {
       url: async (request, signal) => {
         const win = shownWindow();
@@ -488,7 +492,7 @@ function connect(paths: Paths): Promise<Workspace> {
         await shell.openExternal(url.href);
         return { action: "accept" };
       },
-    })
+    }, siblingRoots)
       .then((created) => {
         current?.close();
         projects.set(project, created);
@@ -500,30 +504,45 @@ function connect(paths: Paths): Promise<Workspace> {
   return pending;
 }
 
-/**
- * Show a workspace in a window. When another window shows it already, that one comes forward and this one stays as it
- * was: the answer is false.
- */
-async function openWorkspace(win: BrowserWindow, project: string): Promise<boolean> {
-  const other = windowShowing(canonical(project), win);
-  if (other) {
-    bringForward(other);
-    return false;
-  }
+/** Reuse a welcome window, focus the workspace's own window, or open a new one. True asks the caller to redraw. */
+async function openWorkspace(project: string, source?: BrowserWindow): Promise<boolean> {
   const paths = new Paths(canonical(project));
-  await connect(paths);
-  if (!win.isDestroyed()) {
-    const previous = windows.get(win.webContents.id);
-    windows.set(win.webContents.id, paths.project);
-    if (previous) showing(previous);
-    remember(paths.project);
+  const existing = windowShowing(paths.project);
+  if (existing) {
+    bringForward(existing);
+    // The offline indicator in this workspace also uses open to reconnect its Hub.
+    if (existing !== source || projects.get(paths.project)?.connected || connecting.has(paths.project)) return false;
+    return attachWorkspace(existing, paths);
   }
-  showing(paths.project);
-  return true;
+  if (source && !source.isDestroyed()) {
+    const id = source.webContents.id;
+    if (panels.has(id) && !leaving.has(id) && !windows.has(id)) return attachWorkspace(source, paths);
+  }
+  await createWindow(paths);
+  return false;
 }
 
-async function pickFolder(win: BrowserWindow): Promise<{ path: string; initialized: boolean } | null> {
-  const { filePaths } = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
+async function attachWorkspace(win: BrowserWindow, paths: Paths): Promise<boolean> {
+  const id = win.webContents.id;
+  const reconnecting = windows.has(id);
+  // Reserve both the folder and the window before waiting on its Hub.
+  windows.set(id, paths.project);
+  try {
+    await connect(paths);
+    if (win.isDestroyed() || leaving.has(id)) return false;
+    remember(paths.project);
+    return true;
+  } catch (e) {
+    if (!reconnecting) windows.delete(id);
+    throw e;
+  } finally {
+    showing(paths.project);
+  }
+}
+
+async function pickFolder(win?: BrowserWindow): Promise<{ path: string; initialized: boolean } | null> {
+  const options: Electron.OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
+  const { filePaths } = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
   if (!filePaths[0]) return null;
   return { path: filePaths[0], initialized: fs.existsSync(new Paths(filePaths[0]).dir) };
 }
@@ -640,7 +659,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
     case "pickFolder":
       return pickFolder(win);
     case "open":
-      return openWorkspace(win, args[0]);
+      return openWorkspace(args[0], win);
     case "backends":
       await clis.refresh();
       return backends(workspace);
@@ -667,6 +686,9 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return bindArk(win, agentCli(args[0]), args[1] === null ? null : String(args[1]), args[2]);
     case "newWindow":
       return createWindow();
+    case "closeWindow":
+      if (panels.has(event.sender.id)) win.close();
+      return;
     case "windowColors":
       if (process.platform !== "darwin") win.setTitleBarOverlay({ color: String(args[0]), symbolColor: String(args[1]) });
       return;
@@ -778,7 +800,7 @@ const first = app.requestSingleInstanceLock({ folder: folderOf(process.argv, pro
 if (!first) app.quit();
 app.on("second-instance", (_event, _argv, _cwd, asked) => {
   const { folder } = asked as { folder?: string };
-  if (folder) void createWindow(folder);
+  if (folder) void openFolder(folder);
   else reveal();
 });
 
@@ -820,13 +842,17 @@ void app.whenReady().then(() => {
     });
   }
   // Agents reach the browser of the side panel here (browser.ts): each the one of the window its workspace is open in.
-  const browser = serveBrowser(clis.browserSocket, (cwd) => {
-    const [id, project] = [...windows].find(([, project]) => projects.get(project)?.worksIn(cwd)) ?? [];
-    const pages = id === undefined ? undefined : panels.get(id);
-    return pages && project ? { pages, project, sessionOf: agentId => projects.get(project)?.sessionOwner(agentId) } : undefined;
+  const browser = serveBrowser(clis.browserSocket, (cwd, contextSocket) => {
+    const workspace = Workspace.forBrowser(projects.values(), cwd, contextSocket);
+    if (!workspace) return;
+    const win = windowShowing(workspace.paths.project);
+    const pages = win && panels.get(win.webContents.id);
+    return pages && { pages, project: workspace.paths.project, sessionOf: agentId => workspace.sessionOwner(agentId) };
   });
   app.on("will-quit", () => browser.close());
-  void createWindow(folderOf(process.argv, process.cwd()));
+  const folder = folderOf(process.argv, process.cwd());
+  if (folder) void openFolder(folder);
+  else void createWindow();
 });
 
 app.on("activate", reveal);

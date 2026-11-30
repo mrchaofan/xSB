@@ -166,7 +166,16 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await js(q("#web-body") + ".style.maxWidth = " + JSON.stringify((width - 32) + "px"));
   await until(() => win.contentView.children.includes(site) && site.getBounds().width < width, "browser tab follows its slot after the late preview");
   await js(q("#web-body") + ".style.removeProperty('max-width')");
-  await click(artifactTab + " .icon-btn");
+  await click(artifactTab + " .tab-main");
+  const activePreview = await until(() => win.contentView.children.find(view => view.webContents.getURL().startsWith("xsb-artifact:")), "HTML preview active");
+  win.focus();
+  activePreview.webContents.focus();
+  await until(() => activePreview.webContents.isFocused(), "keyboard in the HTML preview");
+  const closeItem = Menu.getApplicationMenu().items.flatMap(item => item.submenu?.items ?? [])
+    .find(item => item.accelerator === "CmdOrCtrl+W");
+  closeItem.click(closeItem, win, {});
+  await until(async () => !(await has(artifactTab)), "closing the focused preview closes its file tab");
+  assert.ok(await has(pageTab), "the adjacent web tab stays open");
 
   await rightClick(pageTab);
   await choose(text["tabs.close"]);

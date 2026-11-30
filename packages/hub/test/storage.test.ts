@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { Store } from "@xsb/store";
 import { Hub } from "../src/hub.ts";
+import { Paths } from "../src/paths.ts";
+import { hubSocket, readHubInfo, stopHub } from "../src/daemon.ts";
 import { State, ops, F } from "../src/state.ts";
 import { empty, adopt, normalize } from "../src/workflow-state.ts";
 import { turnsSinceCleared } from "../src/transcript.ts";
@@ -111,6 +113,78 @@ test("project relocation keeps identity and resolves managed paths while preserv
   assert.equal(after.paths.resolveStored(outside), external);
   assert.equal(after.session(s.id).rec.renew, "project_moved");
   assert.equal(after.session(s.id).rec.backendSessionId, undefined);
+});
+
+test("full project copies get their own stable identity, including copies previously opened as moves", t => {
+  const dir = scratch(t), original = new Paths(path.join(dir, "original"));
+  original.prepare();
+  const originalId = original.projectId;
+  for (const opened of [false, true]) {
+    const copy = new Paths(path.join(dir, opened ? "already-opened" : "new-copy"));
+    fs.cpSync(original.project, copy.project, { recursive: true });
+    if (opened) {
+      const file = path.join(copy.dir, "project.json");
+      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+      fs.writeFileSync(file, JSON.stringify({ ...saved, root: copy.project, previousRoots: [original.project] }));
+    }
+    // A window started opening the copy first, but has not yet updated its UUID when the source opens.
+    original.prepare(undefined, [copy.project]);
+    assert.equal(original.projectId, originalId);
+    copy.prepare();
+    assert.notEqual(copy.projectId, original.projectId);
+    assert.equal(copy.resolveStored(path.join(original.project, "report.txt")), path.join(copy.project, "report.txt"));
+    const reopened = new Paths(copy.project); reopened.prepare();
+    assert.equal(reopened.projectId, copy.projectId);
+    assert.equal(new Paths(original.project).projectId, original.projectId);
+  }
+});
+
+test("two Hubs opening old copies concurrently retain independent UUIDs after the common source is gone", async t => {
+  const dir = scratch(t), original = new Paths(path.join(dir, "gone"));
+  original.prepare();
+  const copies = ["first", "second"].map(name => {
+    const copy = new Paths(path.join(dir, name));
+    fs.cpSync(original.project, copy.project, { recursive: true });
+    const file = path.join(copy.dir, "project.json");
+    fs.writeFileSync(file, JSON.stringify({ version: 1, id: original.projectId, root: copy.project, previousRoots: [original.project] }));
+    return copy;
+  });
+  fs.rmSync(original.project, { recursive: true });
+  const [first, second] = copies;
+  const results = await Promise.allSettled([hubSocket(first, true), hubSocket(second, true, process.env, [first.project])]);
+  let secondId: string;
+  try {
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    assert.equal(first.projectId, original.projectId);
+    secondId = second.projectId;
+    assert.notEqual(secondId, first.projectId);
+  } finally {
+    for (const result of results) if (result.status === "fulfilled") result.value.destroy();
+    for (const copy of copies) stopHub(copy);
+    for (let i = 0; copies.some(p => readHubInfo(p)) && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  for (const copy of copies) assert.equal(readHubInfo(copy), null);
+  second.prepare(); first.prepare();
+  assert.equal(second.projectId, secondId);
+  assert.equal(first.projectId, original.projectId);
+});
+
+test("relocation preserves the UUID through path aliases and reuse of the old directory", t => {
+  const dir = scratch(t), first = new Paths(path.join(dir, "first"));
+  first.prepare();
+  const alias = new Paths(path.join(dir, "alias"));
+  fs.symlinkSync(first.project, alias.project, "junction");
+  alias.prepare(undefined, [first.project]);
+  assert.equal(alias.projectId, first.projectId);
+  first.prepare();
+  assert.equal(first.projectId, alias.projectId);
+
+  const moved = new Paths(path.join(dir, "moved"));
+  fs.renameSync(first.project, moved.project);
+  const unrelated = new Paths(first.project); unrelated.prepare();
+  moved.prepare(undefined, [unrelated.project]);
+  assert.equal(moved.projectId, first.projectId);
+  assert.notEqual(moved.projectId, unrelated.projectId);
 });
 
 test("a cleanup interrupted before snapshot publication resumes on restart", async t => {

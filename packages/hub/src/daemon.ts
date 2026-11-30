@@ -76,7 +76,7 @@ function claim(paths: Paths): () => void {
 }
 
 /** Run the hub in this process until it is told to stop. */
-async function runHub(project: string): Promise<void> {
+async function runHub(project: string, siblingRoots: string[]): Promise<void> {
   const paths = new Paths(project);
   // However this process was started, what it starts does not inherit what xSB withholds.
   withhold(process.env);
@@ -86,7 +86,7 @@ async function runHub(project: string): Promise<void> {
 
   let hub: Hub;
   try {
-    hub = new Hub(project);
+    hub = new Hub(project, siblingRoots);
     hub.state.store.onFailure = error => { void hub.storageFailed(error).finally(() => { release(); process.exit(1); }); };
     await hub.start();
   } catch (e) {
@@ -130,8 +130,9 @@ function tryConnect(path: string): Promise<net.Socket | null> {
  * `env` is the environment a hub started here is given, and what it starts after it: its PATH is where it finds the
  * agents' programs. A client that keeps programs of its own (the desktop app) puts them on it; by default it is this
  * process's. What xSB withholds (`WITHHELD_ENV`) is taken out of it either way.
+ * `siblingRoots` names other open folders that claim the same project UUID, for the new Hub to verify at startup.
  */
-export async function hubSocket(paths: Paths, owned = false, env: NodeJS.ProcessEnv = process.env): Promise<net.Socket> {
+export async function hubSocket(paths: Paths, owned = false, env: NodeJS.ProcessEnv = process.env, siblingRoots: string[] = []): Promise<net.Socket> {
   if (!fs.existsSync(paths.dir)) throw failure("not_a_project", { project: paths.project });
   const path = paths.socket("acp");
   if (owned) {
@@ -146,7 +147,7 @@ export async function hubSocket(paths: Paths, owned = false, env: NodeJS.Process
   let socket = await tryConnect(path);
   if (socket) return socket;
 
-  spawnHub(paths, owned, env);
+  spawnHub(paths, owned, env, siblingRoots);
   for (let i = 0; i < 100; i++) {
     await sleep(100);
     if ((socket = await tryConnect(path))) return socket;
@@ -155,13 +156,13 @@ export async function hubSocket(paths: Paths, owned = false, env: NodeJS.Process
 }
 
 /** Start a hub for the project in the background, logging to `.xsb2/run/hub.log`. */
-function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv): void {
+function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv, siblingRoots: string[]): void {
   fs.mkdirSync(paths.run, { recursive: true });
   const log = fs.openSync(paths.hubLog, "a");
   // A client that is an Electron app has Electron's binary as its execPath; this makes it run as Node. Node ignores it.
   const env = { ...withhold({ ...environment }), ELECTRON_RUN_AS_NODE: "1", ...(owned ? { [OWNER_ENV]: String(process.pid) } : {}) };
   // Owned: its stdin is a pipe this process holds open, and nothing else; it closes when this process ends.
-  const child = spawn(process.execPath, [BIN, paths.project], { detached: true, stdio: [owned ? "pipe" : "ignore", log, log], env });
+  const child = spawn(process.execPath, [BIN, paths.project, ...siblingRoots], { detached: true, stdio: [owned ? "pipe" : "ignore", log, log], env });
   child.unref();
   if (owned) (child.stdin as unknown as { unref?: () => void })?.unref?.();
   fs.closeSync(log);
@@ -171,7 +172,7 @@ function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv):
 export async function main(argv: string[]): Promise<void> {
   try {
     if (!argv[0]) throw new Error("usage: xsb-hub <project dir>");
-    await runHub(argv[0]);
+    await runHub(argv[0], argv.slice(1));
   } catch (e) {
     process.stderr.write(`${now()} xsb-hub: ${errorMessage(e)}\n`);
     process.exit(1);
