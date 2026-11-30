@@ -7,7 +7,7 @@
  * in memory is therefore always what a restart would rebuild.
  */
 import type { Flow } from "./workflow-state.ts";
-import type { Addr, AgentSpec, ContentBlock, McpServer, DeliveryPref, LedgerEntry, Origin, Task } from "@xsb/protocol";
+import type { Addr, AgentSpec, ContentBlock, McpServer, DeliveryPref, LedgerEntry, Origin, Question, Task } from "@xsb/protocol";
 import type { Op, Record_, Store } from "@xsb/store";
 import { Paths } from "./paths.ts";
 import { addEdges } from "./task-graph.ts";
@@ -57,6 +57,8 @@ export type SessionRec = {
   contextEpoch?: number;
   /** Historical MCP question ID, cleared on startup after upgrade. */
   question?: string;
+  /** Native ACP forms whose RPCs must be closed in history after a crash. Absent on pre-index sessions. */
+  openForms?: Question[];
   /** Written before replacing a refused backend. Unacknowledged mail supplies the durable input. */
   contextRecovery?: { messageId: string; attempts: number };
   /** Successful user-selected ACP options survive a context renewal on the same backend. */
@@ -262,6 +264,17 @@ export class State {
     for (const [file, recs] of Object.entries(logs)) logs[file] = recs.map(rec => this.persisted({ file, rec }, true).rec);
     this.store.compact(logs);
     this.writtenBytes = 0;
+  }
+
+  /** Publish the one-time form index in a single sessions snapshot before the Hub accepts clients. */
+  indexOpenForms(forms: Map<string, Question[]>): void {
+    if (this.transaction) throw new Error("Cannot migrate sessions during a transaction");
+    const records = [...this.sessions.values()].map(session => {
+      const openForms = forms.get(session.id);
+      return ops.putSession(openForms ? { ...session, openForms } : session).rec;
+    });
+    this.store.compact({ [F.sessions]: records });
+    for (const record of records) this.apply(F.sessions, record);
   }
 
   constructor(store: Store, paths?: Paths) {

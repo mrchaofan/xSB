@@ -41,15 +41,25 @@ for (const at of ["after-begin", "after-op-0", "after-op-1", "after-op-2"]) {
   assert.deepEqual(store.read("a.jsonl"), [{ n: 0 }]);
 }
 
-// A torn data line is dropped, and the next append starts on a clean line.
+// The history cursor stops before a torn line; the next append repairs to that same byte.
 {
   const root = path.join(dir, "torn-data");
   const store = new Store(root);
+  assert.equal(store.completeBytes("a.jsonl"), 0);
   store.append("a.jsonl", { n: 1 });
-  fs.appendFileSync(path.join(root, "a.jsonl"), '{"n":2,"half');
+  const end = store.bytes("a.jsonl");
+  assert.equal(store.completeBytes("a.jsonl"), end);
+  const torn = '{"half":"' + "x".repeat(2 * 64 * 1024);
+  fs.appendFileSync(path.join(root, "a.jsonl"), torn);
+  assert.equal(store.completeBytes("a.jsonl"), end);
+  assert.equal(store.bytes("a.jsonl"), end + torn.length);
   const reopened = new Store(root);
   reopened.append("a.jsonl", { n: 3 });
   assert.deepEqual(reopened.read("a.jsonl"), [{ n: 1 }, { n: 3 }]);
+  fs.writeFileSync(path.join(root, "b.jsonl"), torn);
+  assert.equal(reopened.completeBytes("b.jsonl"), 0);
+  reopened.append("b.jsonl", { n: 4 });
+  assert.deepEqual(reopened.read("b.jsonl"), [{ n: 4 }]);
 }
 
 // The committed path.

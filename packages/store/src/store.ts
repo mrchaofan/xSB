@@ -30,13 +30,33 @@ const WAL = "wal.jsonl";
 const WAL_CHECKPOINT_BYTES = 1 << 20;
 const MANIFEST = "conversations/current.json";
 
+/** End of the last complete line. Healthy logs need only their last byte checked. */
+function completeBytes(file: string, size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0): number {
+  if (!size) return 0;
+  const fd = fs.openSync(file, "r");
+  try {
+    const last = Buffer.alloc(1);
+    fs.readSync(fd, last, 0, 1, size - 1);
+    if (last[0] === 0x0a) return size;
+    const chunk = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+    let end = size;
+    while (end > 0) {
+      const start = Math.max(0, end - chunk.length);
+      const length = end - start;
+      if (fs.readSync(fd, chunk, 0, length, start) !== length) throw new Error("Incomplete read of log tail");
+      const newline = chunk.subarray(0, length).lastIndexOf(0x0a);
+      if (newline >= 0) return start + newline + 1;
+      end = start;
+    }
+    return 0;
+  } finally { fs.closeSync(fd); }
+}
+
 /** Drop a trailing partial line left by a crash mid-append. */
 function repairTail(file: string): void {
-  if (!fs.existsSync(file)) return;
-  const data = fs.readFileSync(file);
-  if (data.length === 0 || data[data.length - 1] === 0x0a) return;
-  const lastNewline = data.lastIndexOf(0x0a);
-  fs.truncateSync(file, lastNewline + 1);
+  const size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  const end = completeBytes(file, size);
+  if (end < size) fs.truncateSync(file, end);
 }
 
 function readLines(file: string): Record_[] {
@@ -98,6 +118,7 @@ export class Store {
 
   filePath(file: string): string { return this.abs(file); }
   bytes(file: string): number { return fs.statSync(this.abs(file), { throwIfNoEntry: false })?.size ?? 0; }
+  completeBytes(file: string): number { return completeBytes(this.abs(file)); }
   deltaBytes(file: string): number { return Math.max(0, this.bytes(file) - (this.baselines[file] ?? 0)); }
 
   read(file: string): Record_[] {

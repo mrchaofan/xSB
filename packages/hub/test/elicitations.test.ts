@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { Agents, Boundaries, Connection, History, Question, RunExt, TurnExt, Workflow } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
+import { Paths } from "../src/paths.ts";
+import { ops } from "../src/state.ts";
 
 const form = { message: "Choose storage", requestedSchema: {
   type: "object", properties: { question_0: { type: "string", oneOf: [{ const: "sqlite", title: "SQLite" }, { const: "pg", title: "Postgres" }] } }, required: ["question_0"],
@@ -33,6 +35,68 @@ async function setup(t: any, backend = "claude", extraArgs: string[] = []) {
   const session = hub.session(sessionId);
   return { hub, client, session, updates, send: (prompt: string) => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] }) };
 }
+
+test("restart scans legacy form history once and closes only outstanding cards", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-index-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const before = new Hub(dir);
+  const legacy = before.createConversation(), indexed = before.createConversation();
+  before.createConversation();
+  const archived = { ...legacy.rec, id: "historical", main: false, openForms: undefined };
+  before.state.commit([ops.putSession(archived)]);
+  const card = (q: Question) => ({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } });
+  const outstanding: Question = { id: "pending", state: "open", source: "acp", turnId: "t", delivery: "async",
+    questions: [{ question: "Which?", kind: "text" }] };
+  const answered: Question = { ...outstanding, id: "answered" };
+  legacy.save({ openForms: undefined });
+  for (const session of [legacy, indexed]) before.state.atomic(() => {
+    session.emit(card(outstanding));
+    session.emit(card(answered));
+    session.emit(card({ ...answered, state: "answered", answers: ["A"] }));
+    session.save({ title: "A conversation" });
+  });
+  assert.deepEqual(indexed.rec.openForms, [outstanding]);
+  before.state.compact();
+  await before.shutdown();
+
+  for (let start = 0; start < 2; start++) {
+    const hub = new Hub(dir);
+    const store = hub.state.store;
+    const fullReads = t.mock.method(store, "read");
+    const scans = t.mock.method(store, "readBackwardEntries");
+    const snapshots = t.mock.method(store, "compact");
+    try {
+      await hub.start();
+      assert.deepEqual(fullReads.mock.calls.filter(call => call.arguments[0].includes("/sessions/")), []);
+      assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), start === 0 ? [Paths.transcript(legacy.agentId, legacy.id)] : []);
+      assert.equal(snapshots.mock.callCount(), start === 0 ? 1 : 0);
+      assert.equal(hub.state.sessions.get(archived.id)?.createdAt, archived.createdAt);
+      for (const session of [legacy, indexed]) {
+        assert.deepEqual(hub.session(session.id).rec.openForms, []);
+        const history = store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
+        assert.deepEqual(history, [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }, { ...outstanding, state: "cancelled" }]);
+      }
+    } finally { await hub.shutdown(); }
+  }
+});
+
+test("a crash between the form index and its cancellation record settles the card exactly once", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-wal-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hub = new Hub(dir);
+  const session = hub.createConversation();
+  const q: Question = { id: "original", turnId: "ended", source: "acp", state: "open", questions: [] };
+  session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } });
+  hub.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted cancellation"); };
+  assert.throws(() => hub.elicitations.restart(), /interrupted cancellation/);
+  const restarted = new Hub(dir);
+  try {
+    await restarted.start();
+    assert.deepEqual(restarted.session(session.id).rec.openForms, []);
+    const questions = restarted.state.store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
+    assert.deepEqual(questions, [q, { ...q, state: "cancelled" }]);
+  } finally { await restarted.shutdown(); }
+});
 
 test("an approval settled by another attached client withdraws the original card", async t => {
   const { hub, client, session, updates, send } = await setup(t);

@@ -435,7 +435,7 @@ export const History = {
   imageKey: `${NS}/history-image`,
 } as const;
 export type HistoryImage = { sessionId: string; offset: number; index: number };
-export type HistoryPage = { updates: SessionUpdate[]; cursor: number | null; state: "idle" | "running"; agent: AgentInfo };
+export type HistoryPage = { updates: SessionUpdate[]; cursor: number | null; state: "idle" | "running"; agent: AgentInfo; deferred?: true };
 
 /**
  * A "turn" record (insertion, opening question or failure) occurs within the logical turn; "run" marks an owned run

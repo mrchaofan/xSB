@@ -23,6 +23,7 @@ import path from "node:path";
 import { Question, SessionControls, InsertionTrace, Boundaries, Accepted, ConversationEvent, Discarded, DeliveredAs, OriginExt, RunExt, TurnExt, TurnFailure, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal, text } from "@xsb/protocol";
 import type { ExecutionSource, BackendRun, RunUpdate, Boundary, ContentBlock, ConversationEntry, DiscardReason, ElicitationResponse, McpServer, Origin, OriginMeta, PermissionRequest, PermissionResponse, SessionState, SessionUpdate, StopReason } from "@xsb/protocol";
 import type { ToolContextState, TurnWindow } from "@xsb/protocol";
+import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import type { Hub, SessionProvider } from "./hub.ts";
@@ -802,9 +803,12 @@ export class LiveSession {
     return this.hub.elicitations.request(this, request, signal);
   }
 
-  save(patch: Partial<SessionRec>): void {
-    const next = { ...this.rec, ...patch, updatedAt: now() };
-    this.hub.state.commit([ops.putSession(next)]);
+  save(patch: Partial<SessionRec>, record?: Op): void {
+    // A surrounding transaction can already have changed this session. this.rec follows after commit.
+    const current = this.hub.state.sessions.get(this.id) ?? this.rec;
+    const next = { ...current, updatedAt: now(), ...patch };
+    const put = ops.putSession(next);
+    this.hub.state.commit(record ? [put, record] : [put]);
     this.hub.state.afterCommit(() => { this.rec = next; });
   }
 
@@ -1011,13 +1015,19 @@ export class LiveSession {
   /** Record an update and show it to every attached client but `except`. */
   emit(update: SessionUpdate, except?: Client): void {
     const file = Paths.transcript(this.agentId, this.id);
+    const question = update._meta?.[Question.key] as Question | undefined;
     const durable = update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
-      !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!update._meta?.[Question.key] || !!update._meta?.[ConversationEvent.key];
+      !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!question || !!update._meta?.[ConversationEvent.key];
     const eventId = newId("event");
     const record = { ts: now(), eventId, update,
       ...(update.sessionUpdate === "tool_call_update" && { toolOrder: ++toolEventOrder }) };
     const initialOffset = this.hub.state.store.bytes(file);
-    if (durable) this.hub.state.commit([{ file, rec: record }]);
+    const indexed = question?.source === "acp" && this.hub.state.sessions.get(this.id);
+    if (indexed && indexed.openForms) {
+      const openForms = indexed.openForms.filter(form => form.id !== question.id);
+      if (question.state === "open") openForms.push(question);
+      this.save({ openForms, updatedAt: indexed.updatedAt }, { file, rec: record });
+    } else if (durable) this.hub.state.commit([{ file, rec: record }]);
     else this.hub.state.store.append(file, record, false);
     this.hub.state.afterCommit(() => {
       // WAL tags change physical line lengths. Resolve durable image cursors after the whole transaction landed.

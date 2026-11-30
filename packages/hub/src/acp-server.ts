@@ -103,7 +103,11 @@ export class Client {
       const session = hub.session(p.sessionId);
       hub.workflows.readable(session);
       if (p.before !== undefined && (!Number.isSafeInteger(p.before) || p.before < 0)) throw RpcError.invalidParams("invalid history cursor");
-      const page = historyPage(hub.state.store, session.agentId, session.id, p.before, 10, session.supplementalInput);
+      // Subscribe at the end of the log without reading it. Later pages stop at this same
+      // offset, so records arriving after attachment appear exactly once as live updates.
+      const page = p.attachOnly === true && p.before === undefined
+        ? { updates: [], cursor: hub.state.store.completeBytes(Paths.transcript(session.agentId, session.id)) || null, deferred: true }
+        : historyPage(hub.state.store, session.agentId, session.id, p.before, 10, session.supplementalInput);
       if (p.before === undefined) this.attach(session);
       return { ...page, state: session.busy ? "running" : "idle", agent: hub.agentInfo(hub.agent(session.agentId)) };
     });
