@@ -156,6 +156,7 @@ export class Workflows {
   }
   private publish(owner: string) {
     this.hub.broadcast(Workflow.update, { workflow: this.get(owner) });
+    this.hub.archive.refreshSoon();
   }
   private save(f: Flow, extra: Op[] = [], userStops?: Set<LiveSession>, recoveredResult?: Completion) {
     const ending = new Set(Object.values(f.instances).flatMap(i => i.work?.state === "ended" ? [i.work.id] : []));

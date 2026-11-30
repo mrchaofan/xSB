@@ -1,4 +1,4 @@
-import { MessageDelivery } from "@xsb/protocol";
+import { MessageDelivery, ConversationArchive } from "@xsb/protocol";
 /**
  * End to end: a real hub, real sockets, the real MCP bridge, and scripted
  * agents in place of models: test/mock-agent.ts speaks ACP itself, and
@@ -276,6 +276,24 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.doesNotMatch(said.get(next)!.split("!echo").at(-1)!, /continues an earlier one/);
   assert.equal(hub.agent(talked.agentId).backend, "mock", "the old conversation stays as it was");
   console.log("ok backend switch: in place without records, a new conversation with them");
+}
+// The desktop archive and ordinary ACP clients share identity, history and availability.
+{
+  const session = await create("mock");
+  const { agentId, id: sessionId } = session;
+  await prompt(sessionId, "!say KEPT-IN-ARCHIVE");
+  const membership = (archived: boolean) => conn.request(ConversationArchive.update, { agentId, archived });
+  const listed = async (includeArchived = false) => (await conn.request<{ agents: AgentInfo[] }>(Agents.list, { includeArchived })).agents.find(a => a.id === agentId);
+  assert.deepEqual(await conn.request(ConversationArchive.get), { autoArchive: true });
+  assert.deepEqual(await conn.request(ConversationArchive.set, { autoArchive: false }), { autoArchive: false });
+  assert.ok((await membership(true)).agent.archivedAt);
+  assert.equal(await listed(), undefined);
+  const page = await conn.request(History.page, { sessionId });
+  assert.ok(page.updates.some((u: any) => u.content?.text?.includes("KEPT-IN-ARCHIVE")));
+  assert.ok((await listed(true))?.archivedAt, "reading records does not restore them");
+  await prompt(sessionId, "!say CONTINUED-FROM-CLI");
+  assert.equal((await listed())?.mainSessionId, sessionId, "a new caller's input restores the same conversation");
+  await conn.request(ConversationArchive.set, { autoArchive: true });
 }
 // A conversation's icon is the user's to choose, kept with the agent and told to every observer.
 {

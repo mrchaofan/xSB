@@ -4,7 +4,7 @@
  * Each new ACP session starts an independent main conversation. Extensions expose
  * its workflow, active task conversations and installed backends.
  */
-import { SessionControls, ToolServers, Workflow, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
+import { ConversationArchive, SessionControls, ToolServers, Workflow, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
 import type { Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
 import { describeBackends, loadProjectConfig, saveProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
@@ -61,6 +61,7 @@ export class Client {
           session: { prompt: { image: {}, skill: { inline: {} } }, mcp: { stdio: {} } },
           _meta: {
             [Agents.capability]: { version: 1 },
+            [ConversationArchive.capability]: { version: 1 },
             [History.capability]: { version: 1 },
             [SessionControls.capability]: { version: 1 },
             ["dev.xsb/workflow"]: { version: 1 },
@@ -129,6 +130,7 @@ export class Client {
       const agentId = p._meta?.[Agents.sessionKey];
       const sessions = [...hub.live.values()]
         .filter((s) => hub.state.agents.has(s.agentId) && (!agentId || s.agentId === agentId) && hub.agent(s.agentId).conversation && !hub.agent(s.agentId).workflowOwner)
+        .filter((s) => !hub.agent(s.agentId).deleted && !hub.agent(s.agentId).archivedAt)
         .map((s) => ({
           sessionId: s.id,
           cwd: hub.agent(s.agentId).workspace,
@@ -217,9 +219,22 @@ export class Client {
 
     // ---- agents ------------------------------------------------------------
 
-    conn.onRequest(Agents.list, () => ({
-      agents: [...hub.state.agents.values()].filter(a => a.conversation && !hub.isDeleted(a) && (!a.workflowOwner || hub.workflows.read(a.workflowOwner).instances[a.workflowNode!]?.agentId === a.id || hub.workflows.retired(a.id))).map((a) => hub.agentInfo(a)),
-    }));
+    conn.onRequest(Agents.list, (p) => {
+      const blocked = hub.archive.blockedRoots();
+      const agents = [...hub.state.agents.values()].filter(a => a.conversation && !hub.isDeleted(a) &&
+        (p?.includeArchived === true || !hub.archive.root(a)?.archivedAt) &&
+        (!a.workflowOwner || hub.workflows.read(a.workflowOwner).instances[a.workflowNode!]?.agentId === a.id || hub.workflows.retired(a.id)));
+      return { agents: agents.map(a => hub.agentInfo(a, blocked)) };
+    });
+    conn.onRequest(ConversationArchive.get, () => hub.archive.sweep());
+    conn.onRequest(ConversationArchive.set, p => {
+      if (typeof p?.autoArchive !== "boolean") throw RpcError.invalidParams("autoArchive must be a boolean");
+      return hub.archive.setPreference(p.autoArchive);
+    });
+    conn.onRequest(ConversationArchive.update, p => {
+      if (typeof p?.agentId !== "string" || typeof p.archived !== "boolean") throw RpcError.invalidParams("Expected agentId and archived");
+      return { agent: hub.agentInfo(hub.archive.update(p.agentId, p.archived)) };
+    });
     conn.onRequest(ToolServers.apply, () => ({ waiting: hub.applyTools() }));
 
     // The user's choices for a main conversation: its title, icon and backend.

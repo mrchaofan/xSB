@@ -86,6 +86,8 @@ type Range = { default: number; min: number; max: number };
 export type ProjectConfig = {
   version: 1 | 2;
   language?: Language;
+  /** Archive main conversations after seven days without messages. Enabled by default. */
+  autoArchive?: boolean;
   /** Overrides the machine preference; absence inherits it. */
   consultUser?: boolean;
   /** Plugins turned off in this project (plugins.ts). */
@@ -218,6 +220,7 @@ export function validateGlobal(config: GlobalConfig): void {
 function validateProject(config: ProjectConfig): void {
   if (![1, CONFIG_VERSION].includes(config.version)) throw new Error(`Unsupported project configuration version: ${config.version}`);
   if (config.language !== undefined && !LANGUAGES.includes(config.language)) throw new Error("Invalid project language");
+  if (config.autoArchive !== undefined && typeof config.autoArchive !== "boolean") throw new Error("Invalid auto-archive preference");
   if (config.consultUser !== undefined && typeof config.consultUser !== "boolean") throw new Error("Invalid consultation preference");
 }
 

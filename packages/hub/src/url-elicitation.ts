@@ -14,6 +14,10 @@ export class UrlElicitations {
   private scopes = new Map<string, Set<Scope>>();
   constructor(hub: Hub) { this.hub = hub; }
 
+  waitingOn(agentId: string): boolean {
+    return [...this.urls].some(request => request.backend.agentId === agentId);
+  }
+
   async forward<T>(agentId: string, client: Client, requestId: string | number, signal: AbortSignal, call: () => Promise<T>): Promise<T> {
     const scope = { client, requestId, signal };
     const active = this.scopes.get(agentId) ?? new Set<Scope>();
@@ -38,6 +42,7 @@ export class UrlElicitations {
     const p: Url = { backend, originalId: request.elicitationId, id, clients: new Map(), settled: false,
       answer: deferred(), signal, scope, abort: () => this.retire(p) };
     this.urls.add(p);
+    this.hub.archive.refreshSoon();
     const { sessionId: ignoredSession, requestId: ignoredRequest, ...body } = request as UrlElicitationRequest & { sessionId?: string; requestId?: string | number };
     const params = { ...body, elicitationId: id, ...(session ? { sessionId: session.id } : { requestId: scope!.requestId }) };
     signal.addEventListener("abort", p.abort, { once: true });
@@ -69,6 +74,7 @@ export class UrlElicitations {
   }
   private retire(p: Url): void {
     if (!this.urls.delete(p)) return;
+    this.hub.archive.refreshSoon();
     p.settled = true; p.answer.resolve({ action: "cancel" });
     p.signal.removeEventListener("abort", p.abort);
     p.scope?.signal.removeEventListener("abort", p.abort);

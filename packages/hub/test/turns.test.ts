@@ -35,7 +35,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const promptBlocks: ContentBlock[][] = [];
   const hub: any = {
     state, paths, live: new Map(), sessionProviders: new Map(), stopping: false,
-    agentChanged() {}, log() {}, permissions: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, archive: { newInput() {}, refreshSoon() {} }, log() {}, permissions: { cancel() {} }, policy: () => contextPolicy("mock"),
     agent: (id: string) => state.agents.get(id), role: () => ({ grants: ["dispatch", "message"], skills: [] }),
     toolServers: () => [{ from: "role", server: { name: "render" } }],
     rotateBridge() { effects.push("revoke"); }, revokePublications() {}, backends: { stop() { effects.push("stop process"); } },

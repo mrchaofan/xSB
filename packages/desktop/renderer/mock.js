@@ -24,6 +24,8 @@
     mainSessionId: "session-" + id,
   });
   const main = agent("main", L(label("短片制作", "Short film")));
+  main.archiveBlocked = true;
+  const archived = { ...agent("locations", L(label("取景地备选", "Location shortlist"))), archivedAt: now(), conversed: true };
   const worker = {
     ...agent("art", L(label("定妆图", "Costume"))),
     workflowOwner: main.mainSessionId,
@@ -106,7 +108,8 @@
     fileUri: new URL(name, `file://${workspace.path}/`).href, url: "data:text/plain,preview", updatedAt: now() });
   const data = {
     workspace,
-    agents: [main, worker, dropped],
+    agents: [main, worker, dropped, archived],
+    autoArchive: true,
     artifacts: [art, file("poster", "poster.png", "image"), file("shots", "shots.json", "text"), file("cut", "cut.mp4", "video"), file("notes", "notes.xyz", "text")],
     backends: BACKENDS,
     tasks: [],
@@ -118,6 +121,7 @@
       main: [entry("output", label("定妆图完成后开始审片。", "Review starts after the costume design."))],
       art: [{ ...entry("output", label("正在画红外套的定妆图。", "Drawing the red coat.")), run: { id: "preview-run", turnId: worker.currentTurnId } }],
       draft: [entry("output", label("初稿已交付。", "The first draft is delivered."))],
+      locations: [entry("output", label("外景可选车站或河岸。", "Possible locations include the station and the riverbank."))],
     },
   };
   let opened = !params.has("welcome");
@@ -162,6 +166,30 @@
   const limits = { backends: { claude: backendRows(), codex: backendRows() } };
   let projectLanguage = language;
   let consultation = { global: false, project: null, effective: false };
+  const nativeMenu = (items, x, y) => new Promise(resolve => {
+    const menu = document.createElement("div");
+    menu.className = "session-menu context-menu";
+    menu.popover = "auto";
+    menu.setAttribute("role", "menu");
+    let choice = null;
+    items.forEach((item, i) => {
+      if (!item) return menu.append(document.createElement("hr"));
+      const button = document.createElement("button");
+      button.className = "session-menu-item";
+      button.setAttribute("role", "menuitem");
+      button.textContent = item.label;
+      button.disabled = item.disabled;
+      if (item.disabled && item.hint) button.title = item.hint;
+      button.onclick = () => { choice = i; menu.hidePopover(); };
+      menu.append(button);
+    });
+    menu.ontoggle = e => { if (e.newState === "closed") { menu.remove(); resolve(choice); } };
+    document.body.append(menu);
+    menu.showPopover();
+    menu.style.left = Math.max(0, Math.min(x, innerWidth - menu.offsetWidth)) + "px";
+    menu.style.top = Math.max(0, Math.min(y, innerHeight - menu.offsetHeight)) + "px";
+    menu.querySelector("button:enabled")?.focus();
+  });
   window.xsb = {
     language,
     on: (fn) => listeners.add(fn),
@@ -176,6 +204,19 @@
     deleteConversation: async (id) => {
       const index = data.agents.findIndex((a) => a.id === id);
       if (index >= 0) { data.agents.splice(index, 1); emit({ removedAgent: id }); }
+    },
+    setAutoArchive: async autoArchive => {
+      data.autoArchive = autoArchive;
+      emit({ autoArchive });
+      return { autoArchive };
+    },
+    setConversationArchived: async (id, archive) => {
+      const a = get(id);
+      if (archive && (a.archiveBlocked || a.state !== "idle")) throw Error(label("对话还有待处理的工作", "This conversation has pending work"));
+      if (archive) a.archivedAt = now();
+      else delete a.archivedAt;
+      emit({ agent: a });
+      return structuredClone(a);
     },
     cleanUp: async () => ({ conversations: 1, bytes: 3_456_789 }),
     composerState: async (id, discover) => {
@@ -196,7 +237,7 @@
     page: async (id, op) => { if (op === "close") emit({ removedPage: id }); },
     readClipboardImages: async () => null,
     copyText: (text) => navigator.clipboard.writeText(text),
-    contextMenu: async () => null, // Native menus exist only in Electron.
+    contextMenu: nativeMenu,
     overlay: async () => null,     // The overlay over web pages exists only in Electron (../src/overlay.ts).
     pathOf: (file) => file.name,
     conversationFiles: async (owner) => owner === main.mainSessionId ? structuredClone(data.artifacts) : [],
@@ -258,6 +299,7 @@
       const steered = !!a.currentTurnId;
       const turnId = a.currentTurnId ??= "turn" + ++sequence;
       a.state = "running";
+      a.archiveBlocked = true;
       emit({ agent: a });
       const sent = { id: "m" + ++sequence, kind: "input", origin: { kind: "user", turnId, steered }, content, pending: true };
       put(id, sent);
@@ -271,6 +313,7 @@
       if (!data.transcripts[id].some(e => e.pending && e.origin.turnId === turnId)) {
         delete a.currentTurnId;
         a.state = "idle";
+        a.archiveBlocked = data.workflows[a.mainSessionId]?.state === "running";
         emit({ agent: a });
       }
     },
@@ -280,6 +323,7 @@
       if (f) await this.stopWorkflow(f.sessionId, f.version, a.workflowNode);
       delete a.currentTurnId;
       a.state = "idle";
+      a.archiveBlocked = false;
       emit({ agent: a });
     },
     async stopWorkflow(id, version, node) {
@@ -289,6 +333,8 @@
         f.paused = true;
         f.state = "paused";
         f.controls.stop = false;
+        const owner = data.agents.find(a => a.mainSessionId === id);
+        if (owner) { owner.archiveBlocked = owner.state !== "idle"; emit({ agent: owner }); }
       }
       for (const n of f.nodes) {
         if (n.kind !== "task" || (node !== undefined && node !== n.name)) continue;

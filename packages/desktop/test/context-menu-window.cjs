@@ -178,7 +178,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await until(async () => (await count()) === before + 1, "empty conversation listed");
   await rightClick(await rowOf(fresh.id));
   await shoot("session-menu");
-  assert.deepEqual(await items(), [text["rail.delete"]], "sidebar menu only offers deletion");
+  assert.deepEqual(await items(), [text["rail.archive"], text["rail.delete"]], "sidebar menu offers archive and delete");
   finishMenu();
   await until(() => !nativeMenu, "cancelled native session menu");
   await click(await rowOf(fresh.id));
@@ -268,6 +268,6 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
     await new Promise(resolve => setTimeout(resolve, 400));
     assert.equal(await pjs('arkChecks'), 1, "reopening settings keeps the previous result without rechecking");
   } finally { preview.destroy(); }
-  console.log("Electron + real Hub/ACP: delete-only session menus, native no-drag title editing, blur/Enter saves, Esc/IME/validation, live updates and reload with drafts passed");
+  console.log("Electron + real Hub/ACP: session menus, native no-drag title editing, blur/Enter saves, Esc/IME/validation, live updates and reload with drafts passed");
   console.log("Electron renderer: concise backend settings, removed execution limits and explicit-only Ark checks passed");
 });

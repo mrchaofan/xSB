@@ -1,9 +1,9 @@
-import { refreshRail, state } from "./app.js";
+import { agentOf, refreshRail, showArchiveTranscript, state } from "./app.js";
 import { arkCard } from "./ark.js";
 import { backendControls, refreshBackendControls } from "./backend.js";
 import { ICON, fill, h } from "./dom.js";
 import { confirmDialog, field, select } from "./form.js";
-import { t } from "./i18n.js";
+import { language, t } from "./i18n.js";
 import { globalPreferences, saveGlobalPreferences } from "./preferences.js";
 import { pluginsSection } from "./tools.js";
 
@@ -19,14 +19,14 @@ const toggle = (label, checked, change) => h("input", { type: "checkbox", class:
  * Esc 或关闭按钮关掉它。
  */
 const dialog = h("dialog", { class: "settings-dialog form", "aria-labelledby": "settings-title" });
-dialog.addEventListener("close", () => { state.settings = null; refreshRail(); });
+dialog.addEventListener("close", () => { if (!dialog.open) { state.settings = null; archivePage = undefined; refreshRail(); } });
 
 export function closeSettings() {
   if (dialog.open) dialog.close();
 }
 
 function settingsShell(...content) {
-  const navItem = (key, icon) => h("button", { class: "settings-nav-item", "aria-current": state.settings === key ? "page" : null,
+  const navItem = (key, icon) => h("button", { class: "settings-nav-item", "data-settings-page": key, "aria-current": state.settings === key ? "page" : null,
     onclick: () => showSettings(key) }, h("span", { html: ICON[icon] }), t(`settings.${key}`));
   return [
     h("header", { class: "bar settings-head" },
@@ -40,7 +40,7 @@ function settingsShell(...content) {
         state.workspace
           ? h("div", { class: "settings-workspace-name", title: state.workspace.path }, state.workspace.name)
           : h("small", { class: "settings-workspace-name" }, t("settings.noWorkspace")),
-        state.workspace && navItem("workspace","folder"), state.workspace && navItem("workspaceTools", "plug")),
+        state.workspace && navItem("workspace","folder"), state.workspace && navItem("archived", "archive"), state.workspace && navItem("workspaceTools", "plug")),
       h("div", { class: "settings-content" }, ...content))];
 }
 
@@ -142,9 +142,97 @@ function limitRows(items, backend, failure) {
   });
 }
 
+let archivePage;
+export function refreshArchiveSettings(owner) {
+  if (dialog.open && state.settings === "archived") archivePage?.refresh(owner);
+}
+
+function archivedConversations() {
+  const failure = h("p", { class: "error", role: "alert" });
+  const status = h("p", { class: "hint", role: "status" });
+  const control = toggle(t("archive.auto"), state.autoArchive, async enabled => {
+    control.disabled = true;
+    failure.textContent = "";
+    try { await xsb.setAutoArchive(enabled); }
+    catch (error) { failure.textContent = t("settings.saveFailed", { error: error.message }); }
+    finally { control.checked = state.autoArchive; control.disabled = false; }
+  });
+  control.dataset.setting = "autoArchive";
+  const rows = h("div", { class: "archive-rows" });
+  const search = h("input", { type: "search", class: "archive-search", placeholder: t("archive.search"), "aria-label": t("archive.search"), oninput: renderList });
+  const list = h("div", { class: "archive-list" },
+    h("section", { class: "settings-card" }, settingRow(t("archive.auto"), t("archive.autoHint"), control)), search, rows);
+  const preview = h("section", { class: "archive-preview", hidden: true });
+  let selected, picker, body;
+
+  function restoreButton(agent) {
+    return h("button", { class: "btn sm archive-restore", "aria-label": t("archive.restoreName", { name: agent.name }), onclick: async e => {
+      const button = e.currentTarget;
+      button.disabled = true;
+      failure.textContent = "";
+      try { await xsb.setConversationArchived(agent.id, false); status.textContent = t("archive.restored", { name: agent.name }); }
+      catch (error) { failure.textContent = error.message; }
+      finally { button.disabled = false; }
+    } }, t("archive.restore"));
+  }
+  function renderList() {
+    const query = search.value.trim().toLocaleLowerCase(language);
+    const archived = state.agents.filter(a => !a.workflowOwner && a.archivedAt && a.name.toLocaleLowerCase(language).includes(query))
+      .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || a.name.localeCompare(b.name, language));
+    fill(rows, ...archived.map(a => h("div", { class: "archive-row settings-entity", "data-agent": a.id },
+      h("div", { class: "setting-copy" }, h("strong", {}, a.name),
+        h("small", {}, t("archive.date", { date: new Date(a.archivedAt).toLocaleString(language, { dateStyle: "medium", timeStyle: "short" }) }))),
+      h("button", { class: "btn sm archive-view", "aria-label": t("archive.viewName", { name: a.name }), onclick: () => view(a) }, t("archive.view")),
+      restoreButton(a))),
+      !archived.length && h("p", { class: "hint", role: "status" }, t(query ? "archive.noMatch" : "archive.empty")));
+  }
+  function back() {
+    selected = undefined;
+    preview.hidden = true;
+    delete preview.dataset.agent;
+    fill(preview);
+    list.hidden = false;
+    failure.textContent = "";
+    renderList();
+    search.focus();
+  }
+  function view(agent) {
+    selected = agent.id;
+    list.hidden = true;
+    preview.hidden = false;
+    preview.dataset.agent = agent.id;
+    failure.textContent = status.textContent = "";
+    body = h("div", { class: "archive-history" });
+    const backButton = h("button", { class: "btn sm archive-back", onclick: back }, h("span", { html: ICON.back }), t("archive.back"));
+    picker = h("select", { "aria-label": t("archive.select"), onchange: e => showArchiveTranscript(body, e.target.value) });
+    fill(preview, h("div", { class: "archive-preview-actions" }, backButton, restoreButton(agent)),
+      h("div", { class: "archive-preview-title" }, h("h2", {}, agent.name), h("small", {}, t("archive.readonly")), picker), body);
+    refreshTranscripts(agent);
+    backButton.focus();
+  }
+  function refreshTranscripts(agent) {
+    const related = agent.mainSessionId ? state.agents.filter(a => a.workflowOwner === agent.mainSessionId && a.mainSessionId) : [];
+    const showing = body.firstElementChild?.dataset.agent;
+    const id = related.some(a => a.id === showing) ? showing : agent.id;
+    fill(picker, h("option", { value: agent.id }, t("archive.main")), ...related.map(a => h("option", { value: a.id }, a.name)));
+    picker.hidden = !related.length;
+    picker.value = id;
+    if (id !== showing) showArchiveTranscript(body, id);
+  }
+  renderList();
+  return { el: h("div", { class: "archive-page" }, list, preview, failure, status), refresh(owner) {
+    control.checked = state.autoArchive;
+    if (!selected) { if (!owner) renderList(); return; }
+    const agent = agentOf(selected);
+    if (!agent?.archivedAt) back();
+    else if (owner && owner === agent.mainSessionId) refreshTranscripts(agent);
+  } };
+}
+
 let revision = 0;
 export function showSettings(key = "general", refresh = true) {
   const current = ++revision;
+  archivePage = undefined;
   if (!state.workspace && !GLOBAL_KEYS.includes(key)) key = "general";
   state.settings = key;
   const failure = h("p", { class: "error", role: "alert" });
@@ -184,6 +272,10 @@ export function showSettings(key = "general", refresh = true) {
     h("div", { class: "backend-list" }, arkCard())];
   if (key === "tools") content = pluginsSection("global");
   if (key === "workspaceTools") content = pluginsSection("project");
+  if (key === "archived") {
+    archivePage = archivedConversations();
+    content = [archivePage.el];
+  }
   if (key === "workspace") {
     content = [section(t("settings.workspaceInfo"),
       field(t("common.name"), h("div", { class: "readonly" }, state.workspace.name)),

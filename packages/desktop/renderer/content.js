@@ -55,6 +55,12 @@ export function copyButton(readText, label) {
 /** 对话和文档共用；文档里的代码块可以单独复制。 */
 export function markdownView(text, openLink, className = "md", copyCode = true) {
   const el = h("div", { class: className, html: markdownHtml(text) });
+  if (!openLink) {
+    for (const link of el.querySelectorAll("a[href]")) {
+      if (!link.dataset.fileHref && link.getAttribute("href").startsWith("#")) continue;
+      link.removeAttribute("href");
+    }
+  }
   const followLink = (container) => (event) => {
     const link = event.target.closest("a");
     if (!link || !container.contains(link)) return;
@@ -124,7 +130,7 @@ function partNode(block) {
 export function contentView(content, openLink) {
   const el = h("div", { class: "content" }, ...content.map((block) => {
     if (block.type === "text") return markdownView(block.text, openLink, "md", false);
-    if (block.type === "resource_link") return h("button", { type: "button", class: "part chip file-ref", title: fileTitle(block.uri), html: ICON.file, onclick: () => openLink?.(block.uri, el) }, block.name);
+    if (block.type === "resource_link" && openLink) return h("button", { type: "button", class: "part chip file-ref", title: fileTitle(block.uri), html: ICON.file, onclick: () => openLink(block.uri, el) }, block.name);
     return partNode(block);
   }));
   return el;

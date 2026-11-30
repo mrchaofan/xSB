@@ -16,7 +16,7 @@ import path from "node:path";
 import { hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState, WorkflowView } from "@xsb/protocol";
-import { Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
@@ -60,6 +60,7 @@ export class Workspace {
   private hidden = false;
   private workflows = new Map<string, WorkflowView>();
   private agents = new Map<string, AgentInfo>();
+  private archiveSettings = { autoArchive: true };
 
   /** The backend of the agent whose main conversation `sessionId` is. */
   backendOf(sessionId: string): string | undefined {
@@ -135,6 +136,10 @@ export class Workspace {
       this.emit({agentId, controls});
     });
     conn.onNotification(Agents.update, (p) => this.onAgent(p.agent));
+    conn.onNotification(ConversationArchive.changed, ({ autoArchive }) => {
+      this.archiveSettings = { autoArchive };
+      this.emit(this.archiveSettings);
+    });
     conn.onNotification(Agents.removed, (p) => this.onAgentRemoved(p.id));
     conn.onNotification(Workflow.update, ({ workflow }: { workflow: WorkflowView }) => {
       const prior = this.workflows.get(workflow.sessionId);
@@ -227,11 +232,15 @@ export class Workspace {
     const unchanged = (versions: Map<string, number>, before: Map<string, number>, id: string): boolean =>
       (versions.get(id) ?? 0) === (before.get(id) ?? 0);
     const priorFlows = new Map(this.workflows);
+    const priorArchiveSettings = this.archiveSettings;
     await Promise.all([
+      this.conn.request<{ autoArchive: boolean }>(ConversationArchive.get, {}).then(settings => {
+        if (this.archiveSettings === priorArchiveSettings) this.archiveSettings = settings;
+      }),
       this.conn.request<{ workflows: WorkflowView[] }>(Workflow.list).then(({workflows}) => {
         for (const flow of workflows) if (priorFlows.get(flow.sessionId) === this.workflows.get(flow.sessionId)) this.workflows.set(flow.sessionId,flow);
       }),
-      this.conn.request<{ agents: AgentInfo[] }>(Agents.list).then(({ agents }) => {
+      this.conn.request<{ agents: AgentInfo[] }>(Agents.list, { includeArchived: true }).then(({ agents }) => {
         const ids = new Set(agents.map(agent => agent.id));
         for (const id of this.agents.keys()) if (!ids.has(id) && unchanged(this.agentVersions, agentVersions, id)) this.onAgentRemoved(id);
         for (const agent of agents) if (unchanged(this.agentVersions, agentVersions, agent.id)) this.onAgent(agent);
@@ -252,6 +261,7 @@ export class Workspace {
     this.markReady();
     return {
       workspace: { name: path.basename(this.paths.project), path: this.paths.project, id: this.paths.projectId, previousPaths: this.paths.previousRoots },
+      autoArchive: this.archiveSettings.autoArchive,
       agents: [...this.agents.values()],
       tasks: [...this.tasks.values()],
       artifacts: [...this.artifacts.values()],
@@ -918,6 +928,15 @@ export class Workspace {
   async renameConversation(agentId: string, title: string): Promise<AgentInfo> {
     const { agent } = await this.conn.request<{ agent: AgentInfo }>(Agents.set, { agentId, title });
     this.onAgent(agent);
+    return agent;
+  }
+
+  setAutoArchive(autoArchive: boolean): Promise<{ autoArchive: boolean }> {
+    return this.conn.request(ConversationArchive.set, { autoArchive });
+  }
+
+  async setConversationArchived(agentId: string, archived: boolean): Promise<AgentInfo> {
+    const { agent } = await this.conn.request<{ agent: AgentInfo }>(ConversationArchive.update, { agentId, archived });
     return agent;
   }
 

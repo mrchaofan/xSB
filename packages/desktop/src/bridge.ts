@@ -83,6 +83,7 @@ export type { ArkModel, ArkPlan, ArkStatus } from "./ark.ts";
 export type Snapshot = {
   workflows: Record<string,WorkflowView>;
   workspace: { name: string; path: string; id?: string; previousPaths?: string[] };
+  autoArchive: boolean;
   backends: BackendView[];
   agents: AgentInfo[];
   tasks: Task[];
@@ -104,6 +105,7 @@ export type Event =
   | { agentId: string; controls: ComposerState }
   | { workflow: WorkflowView }
   | { agent: AgentInfo }
+  | { autoArchive: boolean }
   | { removedAgent: string }
   | { task: Task }
   | { artifact: Artifact }

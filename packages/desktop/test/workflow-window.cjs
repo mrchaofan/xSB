@@ -279,6 +279,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   win.webContents.reload();
   await loaded;
   await until(() => has(panel + " .editor .file-ref"), "window reload restores task and file reference draft");
+  await until(() => has(divider + "[aria-valuemax]"), "restored graph measured by ResizeObserver");
   const restoredHeight = await mapHeight();
   assert.ok(restoredHeight >= await bound("min") - 1 && restoredHeight <= await bound("max") + 1, "the restored graph is within its resize limits");
   assert.deepEqual(await startLines(), startsBeforeReload, "reloading the transcript preserves start messages once each");

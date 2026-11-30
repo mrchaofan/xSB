@@ -248,6 +248,7 @@ export class Delivery {
     this.inserted.set(messageId, { done: waiting, client });
     try {
       this.hub.state.atomic(() => {
+        this.hub.archive.newInput(session);
         session.accept(messageId, { ...origin, messageId }, prompt, client);
         const open = kernel.userTask(session.id);
         if (open) {

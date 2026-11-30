@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Agents, Boundaries, Connection, History, Question, RunExt, TurnExt, Workflow } from "@xsb/protocol";
+import { Agents, ConversationArchive, Boundaries, Connection, History, Question, RunExt, TurnExt, Workflow } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
@@ -118,6 +118,8 @@ test("an approval settled by another attached client withdraws the original card
   }));
   await send("!perm");
   await until(() => signal && choose);
+  await assert.rejects(client.request(ConversationArchive.update, { agentId: session.agentId, archived: true }),
+    (error: any) => error.data?.reason === "archive_busy");
   choose!();
   await until(() => signal!.aborted && !session.busy);
   assert.ok(updates.some(u => u.content?.text?.includes("perm: selected yes")));
@@ -231,6 +233,8 @@ test("async forms stay independently answerable after idle; only the adapter sta
   client.onRequest("elicitation/create", () => new Promise(r => replies.push(r)));
   await send(Array(2).fill("!elicitAsync " + JSON.stringify(form)).join("\n"));
   await until(() => replies.length === 2 && !session.busy);
+  await assert.rejects(client.request(ConversationArchive.update, { agentId: session.agentId, archived: true }),
+    (error: any) => error.data?.reason === "archive_busy", "an async question still needs a person after idle");
   replies[1]({ action: "decline" });
   replies[0]({ action: "accept", content: { question_0: "pg" } });
   await until(() => updates.some(u => u.content?.text?.includes("native answer:")));
