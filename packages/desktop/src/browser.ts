@@ -35,7 +35,7 @@ import type { BrowserContextSource } from "./browser-context.ts";
 import type { ToolContextState } from "@xsb/protocol";
 import { holdDebugger, injectedCommand } from "./page-input.ts";
 
-/** The pipe's first message: where its agent works, which says whose side panel the pages go to. */
+/** The pipe's first message identifies its Hub and working directory. */
 export const ATTACH = "_xsb/attach";
 export const SOCKET_ENV = "XSB_BROWSER_SOCKET";
 
@@ -354,6 +354,7 @@ export type BrowserTarget = { pages: Pages; project: string; sessionOf?: (agentI
 export class BrowserSession {
   private tabs = new Map<string, Tab>();
   private current?: string;
+  private project?: string;
   private pages?: Pages;
   private sessionOf?: BrowserTarget["sessionOf"];
   private downloads?: BrowserDownloads;
@@ -390,7 +391,7 @@ export class BrowserSession {
   }
 
   private prune(): void {
-    for (const [id, tab] of this.tabs) if (tab.contents.isDestroyed()) this.tabs.delete(id);
+    for (const [id, tab] of this.tabs) if (tab.contents.isDestroyed() || this.pages?.contents(id) !== tab.contents) this.tabs.delete(id);
     if (!this.current || !this.tabs.has(this.current)) this.current = [...this.tabs.keys()].at(-1);
   }
 
@@ -402,8 +403,9 @@ export class BrowserSession {
   }
 
   private adopt(id: string): Tab {
-    const contents = this.pages!.focus(id, false);
-    const tab = { id, contents, driven: new Driven(contents, (on) => this.pages!.setAgentControl(id, on)) };
+    const pages = this.pages!;
+    const contents = pages.focus(id, false);
+    const tab = { id, contents, driven: new Driven(contents, (on) => pages.setAgentControl(id, on)) };
     this.tabs.set(id, tab);
     this.current = id;
     this.opened.push(id);
@@ -411,11 +413,17 @@ export class BrowserSession {
   }
 
   private prepare(): void {
-    if (!this.pages) {
-      const target = this.pagesFor(this.cwd);
-      if (!target) throw new Error("the xsb app has no window open for this workspace, so there is no side-panel browser to use. Tell the user to open the workspace in the xsb app; do not switch to another browser unless they ask for one.");
+    const target = this.pagesFor(this.cwd);
+    if (!target || (this.project !== undefined && target.project !== this.project)) throw new Error("the xsb app has no window open for this workspace, so there is no side-panel browser to use. Tell the user to open the workspace in the xsb app; do not switch to another browser unless they ask for one.");
+    // A Hub (and its MCP connection) can outlive its window. Reopening the same project gets a fresh panel.
+    if (this.pages !== target.pages) {
+      this.tabs.clear();
+      this.current = undefined;
       this.pages = target.pages;
-      this.sessionOf = target.sessionOf;
+    }
+    this.sessionOf = target.sessionOf;
+    if (!this.downloads) {
+      this.project = target.project;
       this.downloads = new BrowserDownloads(target.project);
       if (this.contextState) this.downloads.setContext(this.contextState);
     }
@@ -511,7 +519,7 @@ export class BrowserSession {
       const allowed = name === "browser_downloads_list" ? ["from"] : ["id"];
       if (Object.keys(args).some((key) => !allowed.includes(key))) throw new Error(`${name} only accepts ${allowed.join(", ")}; it is a nonblocking query`);
       if (!this.contextState) throw new Error("runtime turn identity is unavailable; start the browser through the xsb agent launcher");
-      this.prepare();
+      if (!this.downloads) this.prepare();
       if (name === "browser_downloads_list") return text(JSON.stringify(this.records(args.from ?? 0)));
       if (typeof args.id !== "string" || !args.id || !this.downloads) throw new Error("a download id from the current turn is required");
       return text(JSON.stringify(this.downloads.progress(args.id)));
@@ -576,8 +584,8 @@ export class BrowserSession {
   }
 }
 
-/** The app serves tools; the stdio launcher only attaches the agent's working directory. */
-export function serveBrowser(socketPath: string, pagesFor: (cwd: string) => BrowserTarget | undefined): net.Server {
+/** The app serves tools; the launcher attaches the Hub's tool context, or just a cwd for older launchers. */
+export function serveBrowser(socketPath: string, pagesFor: (cwd: string, contextSocket?: string) => BrowserTarget | undefined): net.Server {
   fs.rmSync(socketPath, { force: true });
   const server = net.createServer((socket) => {
     const conn = new Connection(socket, socket, "browser");
@@ -586,8 +594,10 @@ export function serveBrowser(socketPath: string, pagesFor: (cwd: string) => Brow
     let tail: Promise<unknown> = Promise.resolve();
     void conn.closed.then(() => browser?.release()).catch(e => console.error("Releasing browser pages:", errorMessage(e)));
     conn.onNotification(ATTACH, (p) => {
-      if (!browser && typeof p.cwd === "string" && p.cwd) browser = new BrowserSession(p.cwd, pagesFor,
-        typeof p.contextSocket === "string" && typeof p.contextToken === "string" ? new BrowserContext(p.contextSocket, p.contextToken) : undefined);
+      if (browser || typeof p.cwd !== "string" || !p.cwd) return;
+      if (p.contextSocket === undefined && p.contextToken === undefined) browser = new BrowserSession(p.cwd, pagesFor);
+      else if (typeof p.contextSocket === "string" && p.contextSocket && typeof p.contextToken === "string" && p.contextToken)
+        browser = new BrowserSession(p.cwd, cwd => pagesFor(cwd, p.contextSocket), new BrowserContext(p.contextSocket, p.contextToken));
     });
     conn.onRequest("initialize", (p) => ({ protocolVersion: p.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "xsb-browser-mcp", version: "0.2.0" }, instructions: BROWSER_INSTRUCTIONS }));
     conn.onRequest("ping", () => ({}));

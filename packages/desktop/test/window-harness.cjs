@@ -19,8 +19,10 @@ if (!process.versions.electron) {
     if (child.error) throw child.error;
     process.exitCode = child.status ?? 1;
   } finally {
-    const info = path.join(scratch, "project", ".xsb2", "run", "hub.json");
-    if (fs.existsSync(info)) {
+    for (const entry of fs.readdirSync(scratch, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const info = path.join(scratch, entry.name, ".xsb2", "run", "hub.json");
+      if (!fs.existsSync(info)) continue;
       try {
         process.kill(JSON.parse(fs.readFileSync(info, "utf8")).pid);
       } catch {}
@@ -51,37 +53,41 @@ fs.writeFileSync(
 process.argv.splice(2, Infinity, workspace);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let win;
-async function until(check, label) {
+async function until(check, label, target = win) {
   for (let n = 0; n < 200; n++) {
     const v = await check();
     if (v) return v;
     await wait(100);
   }
-  throw Error("Timeout " + label + " " + (win ? await js("document.body.innerText.slice(0,3000)") : "no window"));
+  throw Error("Timeout " + label + " " + (target && !target.isDestroyed() ? await target.webContents.executeJavaScript("document.body.innerText.slice(0,3000)") : "no window"));
 }
-const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw new Error(code + " → " + error.message); });
 const q = (sel) => "document.querySelector(" + JSON.stringify(sel) + ")";
-const click = (sel) => js(q(sel) + ".click()");
-const draft = async (lane, msg) => {
-  await js(
-    "(()=>{const e=" +
-      q(lane + " .editor") +
-      "; e.focus(); e.textContent=" +
-      JSON.stringify(msg) +
-      '; e.dispatchEvent(new InputEvent("input",{bubbles:true}));})()',
-  );
-};
-const send = async (lane, msg) => {
-  await draft(lane, msg);
-  await click(lane + " .send");
-};
-const has = (sel) => js("!!" + q(sel));
-const untilJS = (expr, label) => until(() => js(expr), label);
+function inWindow(target) {
+  const js = (code) => target.webContents.executeJavaScript(code).catch(error => { throw new Error(code + " → " + error.message); });
+  const click = (sel) => js(q(sel) + ".click()");
+  const draft = async (lane, msg) => {
+    await js(
+      "(()=>{const e=" +
+        q(lane + " .editor") +
+        "; e.focus(); e.textContent=" +
+        JSON.stringify(msg) +
+        '; e.dispatchEvent(new InputEvent("input",{bubbles:true}));})()',
+    );
+  };
+  const send = async (lane, msg) => {
+    await draft(lane, msg);
+    await click(lane + " .send");
+  };
+  const has = (sel) => js("!!" + q(sel));
+  const untilJS = (expr, label) => until(() => js(expr), label, target);
+  return { js, click, draft, send, has, untilJS };
+}
 (async () => {
   await import(pathToFileURL(path.join(root, "packages/desktop/dist/app/main.js")).href);
   win = await until(() => BrowserWindow.getAllWindows()[0], "window");
-  await untilJS('document.querySelector("#ws-name")?.textContent==="project"', "workspace");
-  await body({ win, js, q, click, draft, send, has, until, untilJS, workspace, root });
+  const ui = inWindow(win);
+  await ui.untilJS('document.querySelector("#ws-name")?.textContent==="project"', "workspace");
+  await body({ win, q, until, workspace, root, inWindow, ...ui });
 })().then(
   () => app.exit(0),
   (e) => {

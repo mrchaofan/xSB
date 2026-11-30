@@ -379,3 +379,54 @@ test("MCP advertises only list/progress downloads APIs and serializes its page a
   ]);
   assert.match(read(first), /pageId: p1/); assert.match(read(second), /pageId: p2/);
 });
+
+test("the MCP server routes a credentialed launcher by its Hub socket", async t => {
+  const project = temp(t), cwd = path.join(project, "agent");
+  const contextSocket = path.join(project, "hub.sock"), browserSocket = path.join(project, "browser.sock");
+  const runtime = new Context(), pages = new FakePages();
+  const hub = net.createServer(socket => {
+    const context = new Connection(socket, socket);
+    context.onRequest(ToolContext.attach, ({ token }) => { assert.equal(token, "readonly"); return runtime.state; });
+    context.onRequest(ToolContext.current, () => runtime.state);
+  });
+  hub.listen(contextSocket);
+  await once(hub, "listening");
+  const server = serveBrowser(browserSocket, (dir, socket) => {
+    assert.equal(dir, cwd);
+    assert.equal(socket, contextSocket);
+    return { project, pages: pages as any };
+  });
+  await once(server, "listening");
+  const socket = net.connect(browserSocket), peer = new Connection(socket, socket);
+  t.after(async () => {
+    peer.close();
+    await Promise.all([server, hub].map(listener => new Promise<void>(resolve => listener.close(() => resolve()))));
+  });
+  peer.notify(ATTACH, { cwd, contextSocket, contextToken: "readonly" });
+  const result = await peer.request("tools/call", { name: "browser_downloads_list" });
+  assert.equal(JSON.parse(read(result)).directory, path.join(project, ".xsb2", "downloads"));
+});
+
+test("a live Hub can reopen its browser in a fresh window and keep the turn's downloads", async t => {
+  const project = temp(t), other = temp(t), context = new Context();
+  const old = new FakePages(), fresh = new FakePages();
+  let target: { project: string; pages: FakePages } | undefined = { project, pages: old };
+  const browser = new BrowserSession(project, () => target as any, context);
+  t.after(() => browser.release());
+  const invoke = (name: string, args = {}) => browser.call(name, args, signal());
+  await invoke("browser_open", { url: "one.example" });
+  const transfer = new Item();
+  old.entries.get("p1").options.downloads.accept(event, transfer, "p1");
+  transfer.finish();
+  old.call("p1", "close");
+  target = undefined;
+  assert.equal((await invoke("browser_navigate", { url: "closed.example" })).isError, true);
+  target = { project: other, pages: fresh };
+  assert.equal((await invoke("browser_navigate", { url: "wrong.example" })).isError, true);
+  assert.equal(fresh.counter, 0);
+  target = { project, pages: fresh };
+  assert.equal((await invoke("browser_navigate", { url: "reopened.example" })).isError, undefined);
+  assert.equal(fresh.entries.get("p1").url, "https://reopened.example/");
+  assert.equal(JSON.parse(read(await invoke("browser_downloads_list"))).total, 1);
+  assert.equal(old.entries.size, 0);
+});

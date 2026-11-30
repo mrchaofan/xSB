@@ -282,6 +282,7 @@ export const TEXT = {
 
     // 左栏
     "rail.label": "工作区会话",
+    "rail.newWorkspaceWindow": "新建工作区窗口",
     "task.initiator.user": "你",
     "task.initiator.system": "系统",
 
@@ -857,6 +858,7 @@ export const TEXT = {
 
     // Sidebar
     "rail.label": "Workspace sessions",
+    "rail.newWorkspaceWindow": "New workspace window",
     "task.initiator.user": "You",
     "task.initiator.system": "System",
 

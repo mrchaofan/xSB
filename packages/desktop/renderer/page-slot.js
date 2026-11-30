@@ -10,7 +10,7 @@ import { t } from "./i18n.js";
 let active;     // { id, element, focus(), stop() }
 
 /** container 里显示 page；page 打不开时显示原因。focus：用户打开的网页，摆好后把键盘交给它。container 换成别的内容，就是不再显示它。 */
-export function showWeb(container, page, focus = false) {
+export function showWeb(container, page, focus = false, tabId = page.id) {
   if (page.error) {
     active?.stop();
     return fill(container, h("div", { class: "web-note" },
@@ -18,11 +18,12 @@ export function showWeb(container, page, focus = false) {
       h("button", { class: "btn", onclick: () => xsb.page(page.id, "reload") }, t("web.reload"))));
   }
   if (active?.id === page.id && active.element.parentElement === container) {
+    active.element.dataset.tabId = tabId;
     if (focus) active.focus();
     return;
   }
   active?.stop();
-  const element = h("div", { class: "page-slot" });
+  const element = h("div", { class: "page-slot", "data-page-id": page.id, "data-tab-id": tabId });
   fill(container, element);
   active = slot(page.id, element, focus);
 }

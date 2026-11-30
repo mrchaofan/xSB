@@ -114,11 +114,11 @@ export class Hub {
   private failedStorage?: Promise<void>;
   private maintenanceScheduled = false;
 
-  constructor(project: string) {
+  constructor(project: string, siblingRoots: string[] = []) {
     this.paths = new Paths(project);
     const store = new Store(this.paths.dir);
     const legacy = fs.existsSync(path.join(this.paths.dir, "project.json")) ? undefined : store.read("conversations/agents.jsonl").map(r => r.agent).find(a => a?.conversation && typeof a.workspace === "string")?.workspace;
-    this.paths.prepare(legacy);
+    this.paths.prepare(legacy, siblingRoots);
     this.state = new State(store, this.paths);
     this.state.load();
     this.resumeCleanup();

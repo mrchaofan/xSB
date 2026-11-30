@@ -17,7 +17,7 @@ import { $, ICON, fill, h } from "./dom.js";
 import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
 import { clock, t } from "./i18n.js";
-import { sessionPages, onPage, onPageRemoved, renderSide, selectTab } from "./pages.js";
+import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab } from "./pages.js";
 import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
 import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from "./preferences.js";
 import { confirmDialog, openDialog } from "./form.js";
@@ -89,7 +89,11 @@ function upsert(list, item, key = "id") {
  * 选好工作区之前窗口不能用；也可以从菜单"文件 › 打开文件夹…"打开（main.ts 的 openFolder）。
  */
 function renderWelcome(candidate, error) {
-  const open = (path) => xsb.open(path).then(start, (e) => renderWelcome(candidate, e.message));
+  const open = async (path) => {
+    try {
+      if (await xsb.open(path)) await start();
+    } catch (e) { renderWelcome(candidate, e.message); }
+  };
   const pick = async () => {
     const folder = await xsb.pickFolder();
     if (folder?.initialized) open(folder.path); else if (folder) renderWelcome(folder);
@@ -881,7 +885,7 @@ export async function renderArtifact(force = false) {
   try {
     if (htmlPreview) {
       const page = await embed(artifact.url);
-      if (request === artifactRender && !$("#side-artifacts").hidden) showWeb(body, page);
+      if (request === artifactRender && !$("#side-artifacts").hidden) showWeb(body, page, false, state.tab);
       return;
     }
     fill(body, h("div", { class: "catalog-empty", role: "status" }, t("artifact.loading")));
@@ -903,6 +907,7 @@ export async function renderArtifact(force = false) {
 // ---------- 窗口级交互 ----------
 
 $("#ws").onclick = () => showSettings(state.workspace ? "workspace" : "general");
+$("#new-workspace-window").onclick = () => xsb.newWindow();
 $("#settings").onclick = () => showSettings();
 /** 与中枢的连接是否还在，画成工作区名字旁的圆点。 */
 function showHub(up, why) {
@@ -912,8 +917,10 @@ function showHub(up, why) {
   dot.setAttribute("aria-label", dot.title);
 }
 // 断了的时候点圆点：重新打开这个工作区（中枢没在运行就启动它），再按最新的状态重画。
-$("#hub").onclick = () => {
-  if ($("#hub").dataset.up === "false") xsb.open(state.workspace.path).then(start, (e) => showHub(false, e.message));
+$("#hub").onclick = async () => {
+  if ($("#hub").dataset.up !== "false") return;
+  try { if (await xsb.open(state.workspace.path)) await start(); }
+  catch (e) { showHub(false, e.message); }
 };
 /**
  * 新建会话：不选后端，用默认的那个（最近一个会话的后端，否则第一个已安装的）；要换就在输入框里换。
@@ -1151,8 +1158,9 @@ xsb.on((event) => {
     const entry = event.entryId && state.transcripts[event.showAgent]?.find(e => e.id === event.entryId);
     focusLane(event.showAgent, entry);
   }
-  // 应用菜单：设置；文件 › 打开文件夹… 换了这个窗口的工作区。
+  // 应用菜单打开设置或在欢迎窗口中打开工作区。
   else if (event.openSettings) showSettings();
+  else if (event.closeTabOrWindow) closeTabOrWindow(event.pageId);
   else if (event.workspaceChanged) { closeSettings(); start(); }
   else if ("activity" in event) {
     if (event.activity) state.activities[event.agentId] = event.activity; else delete state.activities[event.agentId];

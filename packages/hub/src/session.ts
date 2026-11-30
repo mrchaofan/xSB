@@ -588,7 +588,7 @@ export class LiveSession {
     const checkpoint = renewal && !fresh && !lostContext ? this.handoff(renewal) : undefined;
     const checkpointRef = checkpoint === undefined ? undefined : contextRef(this.hub.paths, this.agentId, checkpoint).ref;
     this.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, used: undefined, contextSize: undefined,
-      contextEpoch: (this.rec.contextEpoch ?? 0) + 1,
+      contextEpoch: (this.rec.contextEpoch ?? 0) + 1, completedCompactions: undefined,
       ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
       ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
     backend.open(created.sessionId, this);
@@ -656,8 +656,8 @@ export class LiveSession {
   }
 
   /** Record, and show, where what the model sees of this session starts anew. */
-  private boundary(boundary: Boundary): void {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } } as SessionUpdate);
+  private boundary(boundary: Boundary, sessionPatch?: Partial<SessionRec>): void {
+    this.emit({ sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } }, undefined, sessionPatch);
     // A new backend session has none of what the old one held; a compaction keeps the session and its summary.
     if (boundary.kind !== "compacted") this.hub.kernel.hooks.emit("acp.session_renewed", { agentId: this.agentId, sessionId: this.id });
   }
@@ -670,8 +670,11 @@ export class LiveSession {
   private renewIfLong(error?: unknown): void {
     const overflow = error !== undefined && contextOverflow(error);
     const limit = this.contextLimit();
-    if (!overflow && Math.max(this.used ?? 0, this.estimated) < limit) return;
-    this.hub.log(`${this.agentId}/${this.id}: ${overflow ? "backend rejected the context as too long" : `${this.used ?? this.estimated} ${this.used === undefined ? "estimated " : ""}tokens of context`}; its next turn starts a new backend session`);
+    const occupied = Math.max(this.used ?? 0, this.estimated);
+    if (!overflow && occupied < limit) return;
+    const reason = overflow ? "backend rejected the context as too long" :
+      `turn-end context of ${occupied} tokens reached the local renewal limit of ${limit} (reported ${this.used ?? "unknown"}, estimated ${this.estimated})`;
+    this.hub.log(`${this.agentId}/${this.id}: ${reason}. The next turn starts a new backend session.`);
     if (this.rec.backendSessionId) this.backend?.close?.(this.rec.backendSessionId);
     this.hub.backends.stop(this.agentId);
     this.hub.rotateBridge(this);
@@ -787,7 +790,7 @@ export class LiveSession {
     const oldBackend = this.backend, oldSessionId = this.rec.backendSessionId;
     const boundary: Boundary = { kind: "cleared", handoff: false };
     const next: SessionRec = {
-      ...this.rec, backendSessionId: undefined, renew: undefined, used: undefined, contextSize: undefined,
+      ...this.rec, backendSessionId: undefined, renew: undefined, used: undefined, contextSize: undefined, completedCompactions: undefined,
       contextRecovery: undefined, contextExecution: undefined, contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined, updatedAt: now()
     };
     const update: SessionUpdate = { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } } as SessionUpdate;
@@ -968,11 +971,22 @@ export class LiveSession {
         }
         break;
       case "compaction_update":
-        // The backend compacted the conversation itself: from here the model has its summary of what came before.
         if (update.status === "completed") {
-          this.forget();
+          const rec = this.hub.state.sessions.get(this.id) ?? this.rec;
+          const epoch = rec.contextEpoch ?? 0;
+          const ids = rec.completedCompactions?.epoch === epoch ? rec.completedCompactions.ids : [];
+          const id = typeof update.compactionId === "string" && update.compactionId;
+          // Adapters may enrich a completion later. Keep forwarding those updates without applying the boundary twice.
+          if (id && ids.includes(id)) break;
+          this.forgetGiven();
+          this.used = undefined;
+          this.estimated = this.standingTokens;
+          this.boundary({ kind: "compacted", backend: this.hub.agent(this.agentId).backend, handoff: false }, {
+            used: undefined, contextSize: this.contextSize,
+            ...(id ? { completedCompactions: { epoch, ids: [...ids, id] } } : {}),
+          });
           this.snapshotHints(true);
-          this.boundary({ kind: "compacted", backend: this.hub.agent(this.agentId).backend, handoff: false });
+          this.notifyControls();
         }
         break;
       case "usage_update":
@@ -1050,10 +1064,10 @@ export class LiveSession {
   }
 
   /** Record an update and show it to every attached client but `except`. */
-  emit(update: SessionUpdate, except?: Client): void {
+  emit(update: SessionUpdate, except?: Client, sessionPatch?: Partial<SessionRec>): void {
     const file = Paths.transcript(this.agentId, this.id);
     const question = update._meta?.[Question.key] as Question | undefined;
-    const durable = update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
+    const durable = !!sessionPatch || update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
       !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!question || !!update._meta?.[ConversationEvent.key];
     const eventId = newId("event");
     const record = { ts: now(), eventId, update,
@@ -1063,8 +1077,10 @@ export class LiveSession {
     if (indexed && indexed.openForms) {
       const openForms = indexed.openForms.filter(form => form.id !== question.id);
       if (question.state === "open") openForms.push(question);
-      this.save({ openForms, updatedAt: indexed.updatedAt }, { file, rec: record });
-    } else if (durable) this.hub.state.commit([{ file, rec: record }]);
+      sessionPatch = { ...sessionPatch, openForms, updatedAt: indexed.updatedAt };
+    }
+    if (sessionPatch) this.save(sessionPatch, { file, rec: record });
+    else if (durable) this.hub.state.commit([{ file, rec: record }]);
     else this.hub.state.store.append(file, record, false);
     this.hub.state.afterCommit(() => {
       // WAL tags change physical line lengths. Resolve durable image cursors after the whole transaction landed.
@@ -1450,8 +1466,12 @@ export class LiveSession {
       turn.started = false;
       return this.end({ stopReason: "error", failure: error });
     }
-    if (!turn.inserted && !turn.recovering && !this.prefaces.length && !context.length && (this.used ?? 0) > 0 && this.estimated + tokens + policy.reserveTokens > this.contextLimit()) {
-      return void this.recover(turn, new Error("Context window exceeded before submission"), false);
+    if (!turn.inserted && !turn.recovering && !this.prefaces.length && !context.length && (this.used ?? 0) > 0) {
+      const limit = this.contextLimit();
+      const projected = this.estimated + tokens + policy.reserveTokens;
+      if (projected > limit) return void this.recover(turn, new Error(
+        `Before submission, projected context of ${projected} tokens exceeds the local renewal limit of ${limit} ` +
+        `(estimated ${this.estimated} + input ${tokens} + reserve ${policy.reserveTokens}, last reported ${this.used})`), false);
     }
     // They go with this batch; they are spent once it is in (`landed`), and come back if it is not (`refused`).
     const carried = this.prefaces;

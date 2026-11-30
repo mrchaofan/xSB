@@ -53,7 +53,7 @@ export class Paths {
     this.dir = path.join(this.project, DIR);
   }
 
-  prepare(legacyRoot?: string): void {
+  prepare(legacyRoot?: string, siblingRoots: string[] = []): void {
     if (this.dir === globalDir()) throw new Error("The global configuration directory must differ from the project data directory");
     const file = path.join(this.dir, "project.json");
     const read = (): ProjectIdentity => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { version: 1, id: randomUUID(), root: legacyRoot ?? this.project, previousRoots: [] };
@@ -63,7 +63,31 @@ export class Paths {
     this.identity = updateJsonFile(file, read, value => {
       validate(value);
       this.moved = value.root !== this.project;
-      return { ...value, root: this.project, previousRoots: [...new Set([...value.previousRoots, ...(this.moved ? [value.root] : [])])] };
+      const previousRoots = [...new Set([...value.previousRoots, ...(this.moved ? [value.root] : [])])];
+      // Older releases treated copies as moves. A prior location that still owns the UUID in a
+      // separate data directory establishes a copy, even after the copy has already been opened.
+      const here = fs.realpathSync.native(this.dir);
+      const pointsTo = (root: string, data: string): boolean => {
+        try { return path.relative(data, fs.realpathSync.native(path.join(root, DIR))) === ""; }
+        catch { return false; }
+      };
+      // If the original is gone, the desktop can also name another project it is opening. Verify
+      // that directory and its on-disk UUID here, even if its own Hub has not yet updated its root.
+      const copied = [...new Set([...previousRoots, ...siblingRoots])].some(root => {
+        try {
+          const other = fs.realpathSync.native(path.join(root, DIR));
+          if (!path.relative(here, other)) return false;
+          const owner: ProjectIdentity = JSON.parse(fs.readFileSync(path.join(other, "project.json"), "utf8"));
+          validate(owner);
+          if (owner.id !== value.id) return false;
+          if (siblingRoots.includes(root)) {
+            // A copy opened just before its source may still have the original UUID on disk.
+            return ![owner.root, ...owner.previousRoots].some(origin => pointsTo(origin, here));
+          }
+          return pointsTo(owner.root, other);
+        } catch { return false; }
+      });
+      return { ...value, id: copied ? randomUUID() : value.id, root: this.project, previousRoots };
     }, validate);
   }
 

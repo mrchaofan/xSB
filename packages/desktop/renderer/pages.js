@@ -114,18 +114,52 @@ function dragToReorder(list) {
 // 用户关闭网页的请求由主进程回报；收到后允许相邻网页接过焦点。
 const closingPages = new Set();
 
+function adjacentTab(id) {
+  const ids = tabIds(), index = ids.indexOf(id);
+  return ids[index + 1] ?? ids[index - 1] ?? null;
+}
+
+// Clicking plain text or redrawing a focused button can leave the document body active.
+const sideTarget = element => element?.closest?.("#tabs .tab, #tabs, .side");
+let lastSideTarget;
+for (const type of ["pointerdown", "focusin"]) {
+  document.addEventListener(type, event => { lastSideTarget = sideTarget(event.target); }, true);
+}
+
+/** The main process supplies the actual page ID when one of its native views has focus. */
+export function closeTabOrWindow(pageId) {
+  let id;
+  if (pageId !== undefined) {
+    if (pageOf(pageId)) id = pageId;
+    else {
+      const slot = $("#side-artifacts:not([hidden]) .page-slot");
+      if (slot?.dataset.pageId === pageId && slot.dataset.tabId === state.tab && slot.checkVisibility()) id = state.tab;
+    }
+    if (!id) return; // The focused native view has already gone away.
+  } else {
+    const focus = document.activeElement;
+    const target = focus === document.body ? lastSideTarget : sideTarget(focus);
+    if (target && $("#tabs").checkVisibility() && !document.querySelector("dialog[open]")) {
+      id = (target.isConnected ? target.dataset.id : null) ?? state.tab;
+    }
+    if (!id) return void xsb.closeWindow();
+  }
+  closeTab(id, true);
+}
+
 /** 关掉一个标签；关的是当前标签时，选中它旁边的那个，一个都不剩就回到启动页。 */
-function closeTab(id) {
+function closeTab(id, keepFocus = false) {
+  const next = state.tab === id ? adjacentTab(id) : state.tab;
+  if (keepFocus && next) $(`#tabs .tab[data-id="${CSS.escape(next)}"]`)?.focus({ preventScroll: true });
   if (pageOf(id)) {
     closingPages.add(id);
     void xsb.page(id, "close").catch(() => closingPages.delete(id));
     return;
   }
-  const ids = tabIds(), index = ids.indexOf(id);
   if (id === "workflow") state.workflowTab = false;
   else if (id === "catalog") state.catalogTab = false;
   else state.artifactTabs = state.artifactTabs.filter((tab) => tab.id !== id);
-  if (state.tab === id) selectTab(ids[index + 1] ?? ids[index - 1] ?? null);
+  if (state.tab === id) selectTab(next);
   else renderSide();
 }
 
@@ -220,7 +254,7 @@ export function renderSide(focusPage = false) {
   const closeButton = (onclick) => h("button", { class: "icon-btn", title: t("tabs.close"), "aria-label": t("tabs.close"), html: ICON.close,
     onclick: (e) => { if (e.detail > 0) frozenWidth ??= e.currentTarget.closest(".tab").getBoundingClientRect().width; onclick(); } });
   // 标签像 Chromium 的标签条一样随数量变窄（styles.css 的 .tab 容器查询）：先藏起非当前标签的关闭按钮，再只留图标。
-  const tab = (id, icon, label, title, close, extra = {}) => h("div", { class: "tab", "data-id": id, "aria-current": String(state.tab === id), title,
+  const tab = (id, icon, label, title, close, extra = {}) => h("div", { class: "tab", tabindex: "-1", "data-id": id, "aria-current": String(state.tab === id), title,
     oncontextmenu: (e) => tabMenu(e, id), ...extra },
     h("button", { class: "tab-main", onclick: () => selectTab(id) }, icon, h("span", { class: "tab-title" }, label)),
     closeButton(close));
@@ -331,12 +365,12 @@ export function onPageRemoved(id) {
   const userClosed = closingPages.delete(id);
   const index = state.pages.findIndex((p) => p.id === id);
   if (index < 0) return;
-  const localIndex = sessionPages().findIndex(p => p.id === id);
+  const local = !!pageOf(id);
+  const next = state.tab === id ? adjacentTab(id) : null;
   state.pages.splice(index, 1);
-  if (localIndex < 0) return;
+  if (!local) return;
   if (state.tab !== id) return renderSide();
-  const pages = sessionPages();
-  selectTab((pages[localIndex] ?? pages[localIndex - 1])?.id ?? state.artifactTabs.at(-1)?.id ?? null, userClosed);
+  selectTab(next, userClosed);
 }
 
 const act = (op) => () => xsb.page(state.tab, op);

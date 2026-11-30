@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-import { hubSocket, initProject } from "@xsb/hub";
+import { findProject, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState, WorkflowView } from "@xsb/protocol";
 import { Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
@@ -101,11 +101,11 @@ export class Workspace {
    * Open the project's workspace, making the folder a project first if it is none.
    * `language` is the one the user reads, and `say` words an error in it.
    */
-  static async open(paths: Paths, env: NodeJS.ProcessEnv, language: Language, say: (e: unknown) => string, emit: Emit, notify: Notify, interactions: DesktopInteractions = {}): Promise<Workspace> {
+  static async open(paths: Paths, env: NodeJS.ProcessEnv, language: Language, say: (e: unknown) => string, emit: Emit, notify: Notify, interactions: DesktopInteractions = {}, siblingRoots: string[] = []): Promise<Workspace> {
     if (!fs.existsSync(paths.dir)) initProject(paths);
     // The app's own hub: started for this process and stopped with it (a hub an earlier app left is replaced), with
     // the environment of the app's child processes (`env`, clis.ts): it finds the agents' programs on its PATH.
-    const socket = await hubSocket(paths, true, env);
+    const socket = await hubSocket(paths, true, env, siblingRoots);
     const conn = new Connection(socket, socket, "hub");
     // Requests may arrive in the same stream chunk as initialize's response.
     const workspace = new Workspace(paths, conn, say, emit, notify, interactions);
@@ -214,12 +214,18 @@ export class Workspace {
     return agent?.workflowOwner ?? agent?.mainSessionId;
   }
 
-  /** Whether this directory is where one of the workspace's agents works, or is inside the project. */
-  worksIn(dir: string): boolean {
-    // The same directory can be named in two ways (on macOS, /tmp is /private/tmp).
-    const real = (name: string): string => (fs.existsSync(name) ? fs.realpathSync.native(name) : path.resolve(name));
-    const inside = (parent: string): boolean => !path.relative(real(parent), real(dir)).startsWith("..");
-    return [...this.agents.values()].some((agent) => real(agent.workspace) === real(dir)) || inside(this.paths.project);
+  /** Each Hub gives its browser launcher its own tool-context socket. Older launchers provide only their cwd. */
+  static forBrowser(projects: Iterable<Workspace>, cwd: string, contextSocket?: string): Workspace | undefined {
+    const known = [...projects];
+    if (contextSocket !== undefined) return known.find(w => w.paths.socket("mcp") === contextSocket);
+    const real = (dir: string): string => {
+      try { return fs.realpathSync.native(dir); } catch { return path.resolve(dir); }
+    };
+    const dir = real(cwd);
+    const root = findProject(dir);
+    const matches = known.filter(w => w.paths.project === root || [...w.agents.values()].some(agent => real(agent.workspace) === dir));
+    if (matches.length > 1) throw new Error("Several xsb workspaces use this directory. Restart the agent with the current browser launcher to select its workspace.");
+    return matches[0];
   }
 
   /** Everything of the workspace that the window shows at first. What changes afterwards arrives as events. */
