@@ -1046,13 +1046,67 @@ test("a first prompt the backend refuses for another reason than a stop keeps it
   assert.match(prompts.at(-1)!, /\[handoff\] what came before/, "and the next one carries it again");
 });
 
-test("the backend's own compaction leaves a boundary in the transcript: what is above, the model has only as its summary", async (t) => {
+test("native compaction progress and enriched completion describe one boundary per ID", async (t) => {
   const { session, state, give, settle, A, B } = setup(t);
   give(A, B, "work"); await settle();
-  session.onBackendUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" } as any);
-  session.onBackendUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" } as any);
-  const marks = state.store.read(Paths.transcript(B.agentId, B.sessionId)).map((r: any) => r.update?._meta?.["dev.xsb/boundary"]).filter(Boolean);
-  assert.deepEqual(marks.map((m: any) => [m.kind, m.handoff]), [["compacted", false]], "one boundary, once it completed");
+  const completed = { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" };
+  session.onBackendUpdate({ ...completed, status: "in_progress" });
+  session.onBackendUpdate(completed);
+  session.onBackendUpdate({ sessionUpdate: "usage_update", used: 2500, size: 200000 });
+  session.onBackendUpdate({ ...completed, summary: [text("retained summary")] });
+  const updates = () => state.store.read(Paths.transcript(B.agentId, B.sessionId)).map(r => r.update);
+  const boundaries = () => updates().flatMap(u => u._meta?.[Boundaries.key] ?? []);
+  assert.deepEqual(boundaries().map(b => [b.kind, b.handoff]), [["compacted", false]]);
+  assert.equal(session.composerState().used, 2500, "duplicate completion preserves the new usage");
+  assert.ok(updates().some(u => u.summary?.[0]?.text === "retained summary"), "the enriched ACP update reaches history");
+
+  session.onBackendUpdate({ ...completed, compactionId: "c2" });
+  assert.equal(boundaries().length, 2, "a terminal-only report can introduce another compaction");
+});
+
+test("native compaction discards pre-compaction usage across idle and restart and keeps the model window", async t => {
+  const { session, state, hub, settle, idle } = setup(t);
+  const prompt = (input: string) => session.enqueue({ origin: { kind: "user" }, prompt: [text(input)] }).inserted.promise;
+  await prompt("first turn");
+  const backendId = session.rec.backendSessionId!;
+  session.onBackendUpdate({ sessionUpdate: "usage_update", used: 12000, size: 80000 });
+  idle(); await settle();
+  assert.equal(session.rec.used, 12000, "the earlier usage was persisted");
+
+  await prompt("second turn");
+  session.onBackendUpdate({ sessionUpdate: "usage_update", used: 160000, size: 200000 });
+  session.onBackendUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+  idle(); await settle();
+  assert.equal(session.rec.backendSessionId, backendId, "old occupancy cannot renew a compacted backend");
+  assert.equal(session.rec.renew, undefined);
+  const reopened = new LiveSession(hub, state.sessions.get(session.id)!);
+  assert.equal(reopened.composerState().used, undefined, "a restart cannot restore the pre-compaction measurement");
+  assert.equal(reopened.composerState().size, 200000);
+
+  await prompt("third turn");
+  session.onBackendUpdate({ sessionUpdate: "usage_update", used: 24000, size: 30000 });
+  idle(); await settle();
+  assert.equal(session.rec.renew, true, "a fresh usage report still enforces a small context window");
+});
+
+test("native compaction IDs survive a Hub restart and are scoped to the backend conversation", async t => {
+  const first = setup(t);
+  await first.session.enqueue({ origin: { kind: "user" }, prompt: [text("work")] }).inserted.promise;
+  const id = first.session.rec.backendSessionId!;
+  const completed = { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" };
+  first.session.onBackendUpdate(completed, id);
+  first.idle(); await first.settle();
+
+  const next = setup(t, first.dir);
+  const count = () => next.state.store.read(Paths.transcript(next.B.agentId, next.B.sessionId))
+    .filter(r => r.update._meta?.[Boundaries.key]?.kind === "compacted").length;
+  next.session.onBackendUpdate(completed, id);
+  assert.equal(count(), 1, "the resumed backend can repeat an old completion");
+
+  next.session.clear();
+  await next.session.enqueue({ origin: { kind: "user" }, prompt: [text("new conversation")] }).inserted.promise;
+  next.session.onBackendUpdate(completed, next.session.rec.backendSessionId);
+  assert.equal(count(), 2, "the replacement backend can reuse the same compaction ID");
 });
 
 test("a turn that fails with input given and unanswered fences the backend before the input is given again", async (t) => {

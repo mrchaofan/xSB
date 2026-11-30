@@ -55,6 +55,8 @@ export type SessionRec = {
   contextSize?: number;
   contextRenewAt?: number;
   contextEpoch?: number;
+  /** Native completions already applied in this backend context, including across a resume. */
+  completedCompactions?: { epoch: number; ids: string[] };
   /** Historical MCP question ID, cleared on startup after upgrade. */
   question?: string;
   /** Native ACP forms whose RPCs must be closed in history after a crash. Absent on pre-index sessions. */
