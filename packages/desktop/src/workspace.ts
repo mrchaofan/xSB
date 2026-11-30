@@ -90,6 +90,7 @@ export class Workspace {
   private replaying = false;
   private historyUpdates = new Map<string, SessionUpdate[]>();
   private historyCursors = new Map<string, number | null>();
+  private deferredHistory = new Set<string>();
   private historyLoading = new Map<string, Promise<TranscriptPage>>();
   /** While older pages remain, distinguish turns seen from their start from late fragments. */
   private historyTurns = new Map<string, Map<string, boolean>>();
@@ -241,7 +242,7 @@ export class Workspace {
         this.tasks = next;
       }),
     ]);
-    // Attaching to a session replays its history; the snapshot is complete once every replay is.
+    // Establish each subscription before the snapshot, including for conversations outside the window.
     await Promise.allSettled(this.mains.values());
     await this.restoreOutbox();
     for (const agentId of this.growing.keys()) this.settle(agentId);
@@ -258,6 +259,7 @@ export class Workspace {
       transcripts: Object.fromEntries(this.transcripts),
       activities: Object.fromEntries(this.activities),
       history: Object.fromEntries(this.historyCursors),
+      deferredHistory: Object.fromEntries(Array.from(this.deferredHistory, id => [id, true])),
       partialTurnIds: Object.fromEntries([...this.transcripts.keys()].map(id => [id, this.partialTurnIds(id)])),
     };
   }
@@ -276,7 +278,7 @@ export class Workspace {
     if (!this.transcripts.has(agent.id)) this.transcripts.set(agent.id, []);
     // A history that cannot be read is said so, where it would have been shown.
     const failed = (e: unknown): void => this.put(agent.id, { id: this.newId(), kind: "error", turnId: null, text: this.why(e) });
-    if (agent.mainSessionId && !this.mains.has(agent.id)) this.session(agent).catch(failed);
+    if (agent.mainSessionId && !this.mains.has(agent.id)) this.session(agent, !this.live).catch(failed);
     if (agent.state === "idle") {
       this.settle(agent.id);
       this.does(agent.id, null);
@@ -327,42 +329,34 @@ export class Workspace {
     // Invalidate a pending history page too: it must not restore a removed agent.
     this.agentVersions.set(id, (this.agentVersions.get(id) ?? 0) + 1);
     for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) this.sessionAgent.delete(sessionId);
-    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.tools, this.historyUpdates, this.historyCursors, this.historyTurns]) perAgent.delete(id);
+    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.tools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
     this.emit({ removedAgent: id });
   }
 
-  /** The agent's main session with this client attached, created if the agent has none. */
-  private session(agent: AgentInfo): Promise<string> {
-    let session = this.mains.get(agent.id);
-    if (!session) {
-      const setup = { cwd: agent.workspace, mcpServers: [] };
-      if (agent.mainSessionId) {
-        // The first page attaches atomically; subsequent live updates may arrive before its promise resolves.
-        this.sessionAgent.set(agent.mainSessionId, agent.id);
-        this.historyUpdates.set(agent.id, []);
-        const version = this.agentVersions.get(agent.id);
-        session = Promise.resolve().then(() => this.conn.request<HistoryPage>(History.page, { sessionId: agent.mainSessionId })).then((page) => {
-          if (this.sessionAgent.get(agent.mainSessionId!) !== agent.id) return agent.mainSessionId!;
-          this.historyUpdates.set(agent.id, [...page.updates, ...(this.historyUpdates.get(agent.id) ?? [])]);
-          this.historyCursors.set(agent.id, page.cursor);
-          this.rebuildHistory(agent.id);
-          if (this.agentVersions.get(agent.id) === version) this.onAgent(page.agent);
-          // A node can ask for attention before its first history page arrives.
-          // Publish the rebuilt conversation together with any live requests it now contains.
-          this.emit({ agentId: agent.id, transcript: {
-            entries: this.transcripts.get(agent.id)!, cursor: page.cursor, partialTurnIds: this.partialTurnIds(agent.id),
-          } });
-          // The main chat may already show Files when a newly discovered task is attached.
-          // Its earlier edits arrived through history, where individual refreshes are suppressed.
-          this.emit({ filesChanged: agent.workflowOwner ?? agent.mainSessionId! });
-          return agent.mainSessionId!;
-        });
-      } else {
-        throw Error("This agent has no started session");
-      }
-      this.mains.set(agent.id, session);
-      session.catch(() => this.mains.delete(agent.id));
-    }
+  /** Attach at the end of the log for a workspace snapshot, or with a page for a newly discovered agent. */
+  private session(agent: AgentInfo, attachOnly = false): Promise<string> {
+    const existing = this.mains.get(agent.id);
+    if (existing) return existing;
+    const sessionId = agent.mainSessionId;
+    if (!sessionId) throw Error("This agent has no started session");
+    // Live updates may arrive before the attachment's promise resolves.
+    this.sessionAgent.set(sessionId, agent.id);
+    this.historyUpdates.set(agent.id, []);
+    const version = this.agentVersions.get(agent.id);
+    const session = Promise.resolve().then(() => this.conn.request<HistoryPage>(History.page, { sessionId, attachOnly })).then(page => {
+      if (this.sessionAgent.get(sessionId) !== agent.id) return sessionId;
+      this.historyUpdates.set(agent.id, [...page.updates, ...(this.historyUpdates.get(agent.id) ?? [])]);
+      this.historyCursors.set(agent.id, page.cursor);
+      if (page.deferred && page.cursor != null) this.deferredHistory.add(agent.id);
+      this.rebuildHistory(agent.id);
+      if (this.agentVersions.get(agent.id) === version) this.onAgent(page.agent);
+      // A newly discovered node can already have edits, questions or live permission requests.
+      this.emit({ agentId: agent.id, transcript: this.transcriptPage(agent.id) });
+      this.emit({ filesChanged: agent.workflowOwner ?? sessionId });
+      return sessionId;
+    });
+    this.mains.set(agent.id, session);
+    session.catch(() => { if (this.mains.get(agent.id) === session) this.mains.delete(agent.id); });
     return session;
   }
 
@@ -386,8 +380,9 @@ export class Workspace {
   }
 
   private rebuildHistory(agentId: string): void {
-    // Permissions arrive on a separate RPC, even while a new node's first page is loading.
-    const permissions = this.transcripts.get(agentId)?.filter(entry => entry.kind === "permission") ?? [];
+    // Local inputs and permission requests may exist before any saved page has been read.
+    const local = this.transcripts.get(agentId)?.filter(entry => entry.kind === "permission" || entry.kind === "input" &&
+      (entry.unsent || entry.pending && this.pending.has(entry.id.slice(entry.id.indexOf(":") + 1)))) ?? [];
     this.transcripts.set(agentId, []);
     this.growing.delete(agentId);
     if (this.historyCursors.get(agentId) != null) this.historyTurns.set(agentId, new Map());
@@ -398,7 +393,9 @@ export class Workspace {
       if (sessionId) for (const update of this.historyUpdates.get(agentId) ?? []) this.onUpdate(sessionId, update);
       // A long-lived async form's opening record can precede the loaded history page.
       for (const pending of this.nativeQuestions.values()) if (pending.agentId === agentId) this.put(agentId, pending.entry);
-      for (const entry of permissions) this.put(agentId, entry);
+      for (const entry of local) {
+        if (entry.kind === "permission" || !this.inputEntry(agentId, entry.id)) this.put(agentId, entry);
+      }
       if (this.agents.get(agentId)?.state === "idle") {
         this.settle(agentId);
         this.finishTools(agentId);
@@ -406,22 +403,28 @@ export class Workspace {
     } finally { this.replaying = false; }
   }
 
-  /** Prepend one older page; concurrent clicks share the same request. */
-  history(agentId: string): Promise<TranscriptPage> {
+  private transcriptPage(agentId: string): TranscriptPage {
+    return { entries: this.transcripts.get(agentId) ?? [], cursor: this.historyCursors.get(agentId) ?? null,
+      partialTurnIds: this.partialTurnIds(agentId), ...(this.deferredHistory.has(agentId) && { deferred: true }) };
+  }
+
+  /** Prepend one page. Opening a lane requests only its first page, even when reopened during a read. */
+  history(agentId: string, initialOnly = false): Promise<TranscriptPage> {
     const prior = this.historyLoading.get(agentId);
     if (prior) return prior;
     const cursor = this.historyCursors.get(agentId) ?? null;
     const sessionId = this.agents.get(agentId)?.mainSessionId;
-    if (cursor === null || !sessionId) return Promise.resolve({ entries: this.transcripts.get(agentId) ?? [], cursor: null, partialTurnIds: [] });
+    if (cursor === null || !sessionId || initialOnly && !this.deferredHistory.has(agentId)) return Promise.resolve(this.transcriptPage(agentId));
     const loading = this.conn.request<HistoryPage>(History.page, { sessionId, before: cursor }).then((page) => {
+      if (this.sessionAgent.get(sessionId) !== agentId) return this.transcriptPage(agentId);
       this.historyUpdates.set(agentId, [...page.updates, ...(this.historyUpdates.get(agentId) ?? [])]);
       this.historyCursors.set(agentId, page.cursor);
-      const pending = (this.transcripts.get(agentId) ?? []).filter(entry => entry.kind === "input" &&
-        (entry.unsent || (entry.pending && this.pending.has(entry.id.slice(entry.id.indexOf(":") + 1)))));
+      this.deferredHistory.delete(agentId);
       this.rebuildHistory(agentId);
-      pending.forEach(entry => this.put(agentId, entry));
-      return { entries: this.transcripts.get(agentId) ?? [], cursor: page.cursor, partialTurnIds: this.partialTurnIds(agentId) };
-    }).finally(() => this.historyLoading.delete(agentId));
+      const transcript = this.transcriptPage(agentId);
+      this.emit({ agentId, transcript });
+      return transcript;
+    }).finally(() => { if (this.historyLoading.get(agentId) === loading) this.historyLoading.delete(agentId); });
     this.historyLoading.set(agentId, loading);
     return loading;
   }

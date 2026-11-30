@@ -38,6 +38,7 @@ export const state = {
   tabOrder: [],         // 侧栏标签被拖出的顺序（标签 id）
   artifactTabs: [],     // { id, artifactId, mode }：每份打开的文件独立保留查看方式
   history: {},
+  deferredHistory: null,
   partialTurnIds: {},
   transcripts: {},      // agentId -> Entry[]
   open: [],             // 当前打开的主会话。任务会话由工作流标签中的节点选择决定
@@ -359,6 +360,7 @@ function openLane(agentId, panel, readonly) {
   renderRail();
   const scroller = lane.querySelector(".transcript");
   scroller.scrollTop = scroller.scrollHeight;
+  if (state.deferredHistory?.[agentId]) void loadHistory(agentId);
 }
 
 /** 对话的图标：点栏头的头像，从内置的图里选一个，立即保存到中枢。 */
@@ -383,17 +385,27 @@ function pickIcon(agentId, anchor) {
   menu.showPopover();
 }
 
+// The desktop sends the rebuilt page on the same event stream as live entries.
+// Applying a second copy from the IPC response could overwrite a newer update.
+async function requestHistory(agentId, initialOnly) {
+  if (xsb.showHistory) return xsb.showHistory(agentId, initialOnly);
+  const workspace = state.workspace;
+  const page = await xsb.history(agentId);
+  if (state.workspace === workspace) showHistory(agentId, page);
+}
+
 async function loadHistory(agentId) {
   const lane = laneOf(agentId);
   if (!lane) return;
   const button = lane.querySelector(".history-more");
   if (button.disabled) return;
+  button.hidden = false;
   button.disabled = true;
   button.textContent = t("history.loading");
   try {
-    showHistory(agentId, await xsb.history(agentId));
+    await requestHistory(agentId, !!state.deferredHistory?.[agentId]);
   } catch (e) {
-    button.textContent = e.message;
+    button.textContent = t("history.retry", { error: e.message });
     return;
   } finally { button.disabled = false; }
   button.textContent = t("history.more");
@@ -402,6 +414,9 @@ async function loadHistory(agentId) {
 function showHistory(agentId, page) {
   const agent = agentOf(agentId);
   if (!agent) return;
+  const initial = !!state.deferredHistory?.[agentId];
+  if (page.deferred) (state.deferredHistory ??= {})[agentId] = true;
+  else if (state.deferredHistory) delete state.deferredHistory[agentId];
   state.transcripts[agentId] = page.entries;
   state.history[agentId] = page.cursor;
   state.partialTurnIds[agentId] = page.partialTurnIds;
@@ -410,11 +425,13 @@ function showHistory(agentId, page) {
     const scroller = lane.querySelector(".transcript");
     const height = scroller.scrollHeight;
     const top = scroller.scrollTop;
+    const followLatest = initial && pinnedToBottom(scroller);
     lane.querySelector(".entries").replaceChildren(...page.entries.map(entry => entryNode(agentId, entry)));
     lane.turnMarkers.sync();
     syncAsk(agentId);
-    lane.querySelector(".history-more").hidden = page.cursor == null;
-    scroller.scrollTop = top + scroller.scrollHeight - height;
+    lane.querySelector(".history-more").hidden = !page.deferred && page.cursor == null;
+    scroller.scrollTop = followLatest ? scroller.scrollHeight : top + scroller.scrollHeight - height;
+    if (page.deferred) void loadHistory(agentId);
   }
   if (agent.workflowOwner === rootSession()) syncWorkflowRequests();
 }
@@ -857,13 +874,32 @@ const defaultBackend = () => {
   const last = [...state.agents].filter((a) => !a.workflowOwner).sort((x, y) => (y.createdAt ?? "").localeCompare(x.createdAt ?? ""))[0];
   return last?.backend ?? state.backends.find((b) => b.installed)?.name ?? state.backends[0]?.name;
 };
+let creatingFor;
 async function newSession() {
-  if (!state.workspace) return;
-  const unused = state.agents.find((a) => !a.workflowOwner && !(state.transcripts[a.id] ?? []).length);
-  if (unused) return focusLane(unused.id);
-  const agent = await xsb.newSession(defaultBackend());
-  onAgent(await xsb.setAvatar(agent.id, AVATARS[Math.floor(Math.random() * AVATARS.length)].id));
-  focusLane(agent.id);
+  const workspace = state.workspace;
+  if (!workspace || creatingFor === workspace) return;
+  creatingFor = workspace;
+  try {
+    for (const agent of state.agents) {
+      if (agent.workflowOwner || agent.conversed || state.transcripts[agent.id]?.length) continue;
+      if (state.deferredHistory?.[agent.id]) {
+        // A session can have pending inputs, errors or publications before its first model turn.
+        try { await requestHistory(agent.id, true); } catch { /* Keep an unreadable conversation. */ }
+        if (state.workspace !== workspace) return;
+        const current = agentOf(agent.id);
+        if (!current || current.conversed || state.deferredHistory[agent.id] || state.transcripts[agent.id]?.length) continue;
+      }
+      // A new agent can appear before its subscription confirms its first cursor.
+      if (state.deferredHistory && agent.mainSessionId && state.history[agent.id] !== null) continue;
+      return focusLane(agent.id);
+    }
+    const agent = await xsb.newSession(defaultBackend());
+    if (state.workspace !== workspace) return;
+    const updated = await xsb.setAvatar(agent.id, AVATARS[Math.floor(Math.random() * AVATARS.length)].id);
+    if (state.workspace !== workspace) return;
+    onAgent(updated);
+    focusLane(agent.id);
+  } finally { if (creatingFor === workspace) creatingFor = null; }
 }
 $("#new-agent").onclick = () => newSession().catch((e) => fill($("#blank"), h("p", { class: "error" }, e.message)));
 export const rootSession = () => agentOf(state.open[0])?.mainSessionId;
@@ -1092,7 +1128,7 @@ xsb.on((event) => {
 /** 读一次快照并画出整个窗口。打开工作区之后再调用一次。 */
 export async function start() {
   rememberSide();
-  Object.assign(state, { activities: {}, workflows:{}, partialTurnIds: {} }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, workflowTab: false, catalogTab: false, tabOrder: [], artifactTabs: [] });
+  Object.assign(state, { activities: {}, workflows:{}, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, workflowTab: false, catalogTab: false, tabOrder: [], artifactTabs: [] });
   catalogScroll = 0;
   $("#artifact-body").scrollTop = 0;
   fileList = null;

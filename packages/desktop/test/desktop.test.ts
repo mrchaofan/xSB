@@ -316,6 +316,22 @@ test("history failures are visible in the agent transcript", async () => {
   ws.close();
 });
 
+test("a deferred page arriving after deletion cannot restore a conversation", async () => {
+  const peer = new Peer(), a = { ...agent("a"), mainSessionId: "s" };
+  snapshot(peer, [a]);
+  const page = Promise.withResolvers();
+  peer.requests.set(History.page, ({ attachOnly }) => attachOnly ? { agent: a, updates: [], cursor: 120, deferred: true } : page.promise);
+  const ws = workspace(peer);
+  await ws.load();
+  const loading = ws.history(a.id, true);
+  peer.emit(Agents.removed, { id: a.id });
+  page.resolve({ agent: a, updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "old" } }], cursor: null });
+  assert.deepEqual((await loading).entries, []);
+  snapshot(peer);
+  assert.deepEqual((await ws.load()).transcripts, {});
+  ws.close();
+});
+
 test("idle after an abnormal end clears waiting, streaming output and unfinished tools", async () => {
   const peer = new Peer();
   snapshot(peer, [agent("a")]);
@@ -670,6 +686,26 @@ function sending(t: any) {
   return { dir, peer, open };
 }
 const inputs = (snap: any) => snap.transcripts.a.filter((e: any) => e.kind === "input");
+
+test("opening deferred history preserves unsent inputs and settles those with saved receipts", async t => {
+  const { dir, peer, open } = sending(t);
+  const outbox = path.join(dir, ".xsb2", "desktop");
+  fs.mkdirSync(outbox, { recursive: true });
+  const item = { agentId: "a", content: [{ type: "text", text: "outbox" }] };
+  fs.writeFileSync(path.join(outbox, "outbox.json"), JSON.stringify({ local: item, received: item }));
+  // The outbox status is unknown until a saved receipt for one of the inputs is read.
+  const a = { ...agent("a"), mainSessionId: "s" };
+  peer.requests.set(History.page, ({ attachOnly }) => attachOnly
+    ? { agent: a, updates: [], cursor: 100, deferred: true }
+    : { agent: a, updates: [{ sessionUpdate: "user_message_chunk", messageId: "received", content: item.content[0] }], cursor: null });
+  peer.requests.set(Ledger.status, () => ({ states: { local: "unknown", received: "unknown" } }));
+  const ws = open();
+  assert.equal(inputs(await ws.load()).filter(entry => entry.unsent).length, 2);
+  const page = await ws.history("a", true);
+  assert.deepEqual(page.entries.map(entry => [entry.id, !!entry.unsent]), [["s:received", false], ["s:local", true]]);
+  assert.deepEqual(Object.keys(ws["readOutbox"]()), ["local"]);
+  ws.close();
+});
 
 test("assistant-only input stays out of the task chat while queued, inserted, or discarded", async (t) => {
   const { peer, open } = sending(t);

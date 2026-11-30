@@ -249,7 +249,7 @@ test("successful native file changes across a conversation survive paging, renam
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("desktop loads pages over a real hub connection and receives live images as references", async () => {
+test("desktop subscribes without reading histories, pages the visible chat and receives live images as references", async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-wire-")));
   const previousHome = process.env.XSB_HOME;
   process.env.XSB_HOME = path.join(dir, "home");
@@ -259,6 +259,12 @@ test("desktop loads pages over a real hub connection and receives live images as
   let ws: Workspace | undefined;
   try {
     const session = hub.createConversation("codex");
+    const other = hub.createConversation("codex");
+    const otherFile = path.join(paths.dir, Paths.transcript(other.agentId, other.id));
+    fs.mkdirSync(path.dirname(otherFile), { recursive: true });
+    const saved = { update: { sessionUpdate: "user_message_chunk", messageId: "offscreen", content: text("older input") } };
+    // The next live append will replace this crash tail. Attachment must stop at the last complete line.
+    fs.writeFileSync(otherFile, JSON.stringify(saved) + '\n{"partial":"' + "x".repeat(1024));
     session.save({ backend: "codex", backendSessionId: "existing-backend-session" });
     const run = (i: number, state: string) => ({ [RunExt.key]: { id: `r${i}`, turnId: `t${i}`, state } });
     for (let i = 0; i < 25; i++) {
@@ -271,6 +277,7 @@ test("desktop loads pages over a real hub connection and receives live images as
     session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id: "async", state: "answered", turnId: "t14", questions: [] } } });
     session.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: "failed-to-start", message: "Failed to start" } } });
     await hub.start();
+    const reads = t.mock.method(hub.state.store, "readBackwardEntries");
     const transcriptFile = path.join(paths.dir, Paths.transcript(session.agentId, session.id));
     const originalSession = JSON.stringify(session.rec);
     const changes: string[][] = [];
@@ -278,9 +285,18 @@ test("desktop loads pages over a real hub connection and receives live images as
       if ("partialTurnIds" in event) changes.push(event.partialTurnIds);
     }, () => {});
     const loaded = await ws.load();
-    assert.equal(loaded.transcripts[session.agentId].filter(e => e.kind === "input").length, 9, "the failure-only turn fills the tenth slot");
-    assert.notEqual(loaded.history[session.agentId], null);
-    assert.deepEqual(loaded.partialTurnIds[session.agentId], ["t1", "t2", "t14"]);
+    assert.equal(reads.mock.callCount(), 0);
+    assert.deepEqual(Object.keys(loaded.deferredHistory).sort(), [session.agentId, other.agentId].sort());
+    assert.deepEqual(loaded.transcripts[session.agentId], []);
+    other.emit({ sessionUpdate: "user_message_chunk", messageId: "live", content: text("during attachment") });
+    const first = await ws.history(session.agentId, true);
+    assert.equal(first.entries.filter(e => e.kind === "input").length, 9, "the failure-only turn fills the tenth slot");
+    assert.notEqual(first.cursor, null);
+    assert.deepEqual(first.partialTurnIds, ["t1", "t2", "t14"]);
+    await ws.history(session.agentId, true);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [Paths.transcript(session.agentId, session.id)]);
+    const background = await ws.history(other.agentId, true);
+    assert.deepEqual(background.entries.map(e => e.id), [other.id + ":offscreen", other.id + ":live"]);
     session.emit({ sessionUpdate: "agent_message_chunk", content: text("Another late update"), _meta: run(3, "idle") });
     await ws.backends();
     assert.deepEqual(changes.at(-1), ["t1", "t2", "t14", "t3"]);

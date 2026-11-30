@@ -203,7 +203,8 @@
     openArtifact: async () => structuredClone(art),
     revealArtifact: async () => {},
     refreshArtifact: async () => {},
-    history: async (id) => ({ entries: structuredClone(data.transcripts[id]), cursor: null }),
+    history: async (id) => ({ entries: structuredClone(data.transcripts[id]), cursor: null, partialTurnIds: [] }),
+    showHistory: async (id) => emit({ agentId: id, transcript: await window.xsb.history(id) }),
     newSession: async (backend, title) => {
       const a = agent("chat" + ++sequence, title || label("新会话", "New session"), backend);
       data.agents.push(a);

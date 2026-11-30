@@ -44,7 +44,7 @@ export type Entry = { id: string } & (
   | { kind: "boundary"; boundary: Boundary }
 );
 
-export type TranscriptPage = { entries: Entry[]; cursor: number | null; partialTurnIds: string[] };
+export type TranscriptPage = { entries: Entry[]; cursor: number | null; partialTurnIds: string[]; deferred?: true };
 
 /**
  * What an agent is doing right now, while it has a turn running: waiting for its model to answer, thinking,
@@ -89,6 +89,8 @@ export type Snapshot = {
   artifacts: Artifact[];
   transcripts: Record<string, Entry[]>;
   history: Record<string, number | null>;
+  /** Subscribed conversations whose saved first page is read when opened. */
+  deferredHistory: Record<string, true>;
   /** Turns with only late records on the loaded pages. */
   partialTurnIds: Record<string, string[]>;
   /** Agent id -> what it is doing, for those with a turn running. */

@@ -91,13 +91,28 @@ export class Elicitations {
 
   /** A request cannot survive the process that owned its original JSON-RPC id. */
   restart(): void {
+    const { state } = this.hub;
+    const legacy = new Map<string, Question[]>();
     for (const session of this.hub.live.values()) {
-      const questions = new Map<string, any>();
-      for (const row of this.hub.state.store.read(Paths.transcript(session.agentId, session.id))) {
-        const q = row.update?._meta?.[Question.key];
-        if (q?.source === "acp") questions.set(q.id, q);
+      if (session.rec.openForms) continue;
+      // A pre-index transcript is scanned once. Only the latest state of each native form matters.
+      const open: Question[] = [];
+      const seen = new Set<string>();
+      const file = Paths.transcript(session.agentId, session.id);
+      for (const { record } of state.store.readBackwardEntries(file, state.store.completeBytes(file))) {
+        const q = record.update?._meta?.[Question.key] as Question | undefined;
+        if (q?.source !== "acp" || seen.has(q.id)) continue;
+        seen.add(q.id);
+        if (q.state === "open") open.push(q);
       }
-      for (const q of questions.values()) if (q.state === "open") session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { ...q, state: "cancelled" } } });
+      legacy.set(session.id, open.reverse());
+    }
+    if (legacy.size) {
+      state.indexOpenForms(legacy);
+      for (const id of legacy.keys()) this.hub.session(id).rec = state.sessions.get(id)!;
+    }
+    for (const session of this.hub.live.values()) {
+      for (const q of session.rec.openForms!) session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { ...q, state: "cancelled" } } });
     }
   }
 

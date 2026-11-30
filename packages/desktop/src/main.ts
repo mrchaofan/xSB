@@ -47,7 +47,6 @@ let ark: Ark;
 
 /** The hub's backends, with which of them lack their program. */
 async function backends(workspace?: Workspace): Promise<BackendView[]> {
-  await clis.refresh();
   const list = workspace ? await workspace.backends() : describeBackends(clis.path()).map((b) => ({ name: b.name, command: [b.command, ...b.args].join(" "), installed: b.installed }));
   return list.map((b) => {
     const cli = wrapped(b.command.split(" ")[0]);
@@ -632,15 +631,18 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
     case "overlayDone":
       if (host.overlay.owns(event.sender) && Number.isSafeInteger(args[0])) host.overlay.done(args[0], args[1]);
       return;
-    case "load":
-      return workspace
-        ? workspace.load().then(async (snapshot) => ({ ...snapshot, backends: await backends(workspace), pages: pages.list() }))
-        : { workspace: null, recent: recent() };
+    case "load": {
+      if (!workspace) return { workspace: null, recent: recent() };
+      // The launchers are ready at app startup. Take the workspace snapshot last so live events follow it.
+      const available = await backends(workspace);
+      return { ...await workspace.load(), backends: available, pages: pages.list() };
+    }
     case "pickFolder":
       return pickFolder(win);
     case "open":
       return openWorkspace(win, args[0]);
     case "backends":
+      await clis.refresh();
       return backends(workspace);
     case "locateProgram":
       return locateProgram(win, args[0]);
@@ -708,6 +710,11 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return toolsChanged("global", workspace);
   }
   if (!workspace) throw new Error("this window has no workspace open");
+  if (method === "showHistory") {
+    // The page is sent once as a transcript event, ordered before subsequent live edits.
+    await workspace.history(args[0], args[1] === true);
+    return;
+  }
   // A message's id is the workspace's to choose: the renderer sends content, or names an entry to send again.
   if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
   if (method === "send") return workspace.send(args[0], args[1], typeof args[2] === "string" ? args[2] : undefined);
