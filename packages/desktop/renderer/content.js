@@ -202,11 +202,32 @@ export function createEditor(onEnter, onChange = () => {}, onAnnotationsRemoved 
     const selection = getSelection();
     if (selection.rangeCount && el.contains(selection.anchorNode)) caret = selection.getRangeAt(0).cloneRange();
   });
-  function token(block) {
+
+  // Chromium 用末尾的一个 LF 或 <br> 定位光标，读取草稿时跳过这个占位。
+  function trailingBreak() {
+    let node = el.lastChild;
+    while (node?.nodeType === Node.TEXT_NODE && !node.length) node = node.previousSibling;
+    if (node?.nodeName === "BR" || (node?.nodeType === Node.TEXT_NODE && node.data.endsWith("\n"))) return node;
+  }
+
+  // 手工编辑前移走占位，编辑后若以换行结尾，为最后的空行补回光标位置。
+  function editContents(change) {
+    const placeholder = trailingBreak();
+    if (placeholder?.nodeType === Node.TEXT_NODE) placeholder.deleteData(placeholder.length - 1, 1);
+    else placeholder?.remove();
+    change();
+    if (trailingBreak()) el.append(document.createElement("br"));
+  }
+
+  function editorNode(block) {
+    if (block.type === "text") return document.createTextNode(block.text);
     const node = partNode(block);
     node.contentEditable = "false";
     blocks.set(node, block);
-    if (block.type === "resource_link" || block.type === "skill") node.append(h("button", { class: "remove-ref", tabindex: "-1", type: "button", "aria-label": t("composer.remove"), title: t("composer.remove"), html: ICON.close, onclick: () => { node.remove(); el.focus(); onChange(); } }));
+    if (block.type === "resource_link" || block.type === "skill") node.append(h("button", {
+      class: "remove-ref", tabindex: "-1", type: "button", "aria-label": t("composer.remove"), title: t("composer.remove"), html: ICON.close,
+      onclick: () => { editContents(() => node.remove()); el.focus(); onChange(); },
+    }));
     return node;
   }
 
@@ -233,12 +254,14 @@ export function createEditor(onEnter, onChange = () => {}, onAnnotationsRemoved 
       selection.removeAllRanges();
       selection.addRange(range);
     }
-    range.deleteContents();
-    for (const block of content) {
-      const node = block.type === "text" ? document.createTextNode(block.text) : token(block);
-      range.insertNode(node);
-      range.setStartAfter(node);
-    }
+    editContents(() => {
+      range.deleteContents();
+      for (const block of content) {
+        const node = editorNode(block);
+        range.insertNode(node);
+        range.setStartAfter(node);
+      }
+    });
     range.collapse(true);
     selection.removeAllRanges();
     selection.addRange(range);
@@ -255,13 +278,14 @@ export function createEditor(onEnter, onChange = () => {}, onAnnotationsRemoved 
 
   function readText(trim) {
     let content = [];
+    const placeholder = trailingBreak();
     const addText = text => { if (text) content = append(content, { type: "text", text }); };
     function walk(parent) {
       for (const node of parent.childNodes) {
         const block = blocks.get(node);
         if (block) content = append(content, block);
-        else if (node.nodeType === Node.TEXT_NODE) addText(node.textContent);
-        else if (node.nodeName === "BR") { if (parent.childNodes.length > 1) addText("\n"); }
+        else if (node.nodeType === Node.TEXT_NODE) addText(node === placeholder ? node.data.slice(0, -1) : node.data);
+        else if (node.nodeName === "BR") { if (node !== placeholder && parent.childNodes.length > 1) addText("\n"); }
         else {
           if (node.previousSibling && /^(DIV|P)$/.test(node.nodeName)) addText("\n");
           walk(node);
@@ -299,10 +323,9 @@ export function createEditor(onEnter, onChange = () => {}, onAnnotationsRemoved 
       insert(completion);
       return;
     }
-    if (e.key !== "Enter" || e.isComposing) return;
+    if (e.key !== "Enter" || e.isComposing || e.shiftKey) return;
     e.preventDefault();
-    if (e.shiftKey) insert([{ type: "text", text: "\n" }]);
-    else onEnter();
+    onEnter();
   };
   // 删空之后浏览器会留下一个换行，清掉它，占位文字才会回来
   el.oninput = () => { error.hidden = true; if (!reading) pending = pending.catch(() => {}); if (!readText(false).length) el.replaceChildren(); onChange(); };
@@ -313,10 +336,7 @@ export function createEditor(onEnter, onChange = () => {}, onAnnotationsRemoved 
     notes = [];
     content = attach(content);
     renderTray();
-    el.replaceChildren(...content.map((block) => {
-      if (block.type === "text") return document.createTextNode(block.text);
-      return token(block);
-    }));
+    editContents(() => el.replaceChildren(...content.map(editorNode)));
   }
 
   async function ready() {
