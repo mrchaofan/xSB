@@ -14,6 +14,7 @@
  *   !plugin <tool> <json> call a real additional stdio MCP server selected with --plugin <name>
  *   !done <result>        report_result on that task
  *   !echo                 emit the whole prompt, as a prompt without directives is
+ *   !readFile <path>      read a file in the backend's working directory
  *   !audiences            report the ACP audiences on the last inserted prompt's blocks
  *   !await <json>         subscribe to every task dispatched since the last !await
  *   !perm                 ask the client for permission and emit the outcome
@@ -36,6 +37,7 @@
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { Connection, RpcError, TurnIsolation } from "@xsb/protocol";
 
 type Held = { prompt: any[]; resolve: (r: { messageId: string }) => void; reject: (e: unknown) => void };
@@ -163,6 +165,12 @@ async function step(session: Session, line: string): Promise<void> {
     }
     case "echo":
       return say(session, `echo: ${session.prompt.replaceAll("\n", " | ")}\n`);
+    case "readFile": {
+      const file = path.relative(fs.realpathSync("."), fs.realpathSync(rest));
+      if (file === ".." || file.startsWith(".." + path.sep) || path.isAbsolute(file))
+        throw Error("Test backend can only read files in its working directory");
+      return say(session, fs.readFileSync(file, "utf8"));
+    }
     case "audiences":
       return say(session, `audiences: ${JSON.stringify(session.audiences)}\n`);
     case "consultation":

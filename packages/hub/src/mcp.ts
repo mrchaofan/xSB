@@ -92,8 +92,8 @@ export function serveMcp(
   conn.onRequest("ping", () => ({}));
   conn.onRequest("tools/list", () => {
     const session = attached();
-    const owner = hub.agent(session.agentId).workflowOwner;
-    return { tools: workflowTools(!!owner, owner ? hub.workflows.isMarkdownTask(session) : true) };
+    const agent = hub.agent(session.agentId);
+    return { tools: workflowTools(agent, agent.workflowOwner ? hub.workflows.isMarkdownTask(session) : true) };
   });
   conn.onRequest("tools/call", async (p, ctx) => {
     const owner = attached();

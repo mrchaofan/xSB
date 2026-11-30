@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { contextRef } from "../src/context.ts";
+import { workflowJournal } from "../src/workflow-journal.ts";
 import { F, State } from "../src/state.ts";
 import { Workflow, Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
 import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task, WorkflowView } from "@xsb/protocol";
@@ -186,6 +186,19 @@ const create = async (backend = "mock") => {
 };
 const call = (tool: string, args: unknown): string => `!call ${tool} ${JSON.stringify(args)}`;
 const idle = (agentId: string) => until("agent idle",() => !hub.mainSession(agentId).busy);
+
+/** Read the history file exactly as the backend was told to find it, in a conversation without a workflow. */
+async function readOfferedHistory(session: LiveSession, offer: string): Promise<string> {
+  const file = offer.match(/(?<![\w.\/\\-])\.xsb2[/\\]agents[/\\]([\w-]+)[/\\]context[/\\][\da-f]{64}\.txt/);
+  assert.ok(file, "the backend receives a workspace-relative path to its historical record");
+  assert.equal(file[1], session.agentId);
+  const before = said.get(session.id)?.length ?? 0;
+  await prompt(session.id, `!readFile ${file[0]}`);
+  assert.equal(hub.state.workflows.has(session.id), false);
+  assert.deepEqual(hub.state.store.read(workflowJournal(session)), [], "reading history causes no workflow calls");
+  return said.get(session.id)!.slice(before);
+}
+
 const root = await create(), a = root.id;
 await prompt(a,"hello");
 assert.match(said.get(a)!, /echo: hello/);
@@ -225,7 +238,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
 }
 // Switching a conversation's backend. A new conversation may already have a backend session, opened for its settings;
 // one without records simply runs on the other. One with records moves to a new conversation, whose model is told so
-// with its first message and reads the old one with previous_conversation; never while a turn runs.
+// with its first message and reads the old one's frozen workspace file; never while a turn runs.
 {
   const empty = await create("mock");
   const controls = await conn.request(SessionControls.get, { sessionId: empty.id, discover: true });
@@ -249,6 +262,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.deepEqual(marks(empty.id, empty.agentId), [], "nothing to hand over: no boundary");
 
   const talked = await create("mock");
+  await prompt(talked.id, "!say OPEN-CONVERSATION");
   await prompt(talked.id, "!say REMEMBER-THE-RED-COAT");
   assert.equal((await conn.request(Agents.list)).agents.find((x: any) => x.id === talked.agentId).conversed, true);
   await assert.rejects(conn.request(Agents.set, { agentId: talked.agentId, backend: "steerable" }), /moves it to a new conversation/);
@@ -268,12 +282,26 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.ok(!moved.conversed, "no records yet: its own backend can still change");
   const next = moved.mainSessionId;
   assert.deepEqual(marks(next, moved.id), ["migrated"]);
-  await prompt(next, `!echo\n${call("previous_conversation", { offset: 0 })}`);
-  assert.match(said.get(next)!, /continues an earlier one[^]*previous_conversation/, "told with the first message");
-  assert.match(said.get(next)!, /REMEMBER-THE-RED-COAT/, "and reads the old conversation with the tool");
-  assert.equal(hub.session(next).rec.migratedFrom?.pending, undefined, "told once");
+  await prompt(next, "!echo\n!tools");
+  const offer = said.get(next)!;
+  assert.match(offer, /continues an earlier one/, "told with the first message");
+  assert.match(offer, /^tools: .*plan/m);
+  assert.doesNotMatch(offer, /previous_conversation|read_context|REMEMBER-THE-RED-COAT/);
+  const migrated = hub.session(next);
+  assert.equal(migrated.rec.migratedFrom?.pending, false, "file handoff confirmed by its insertion receipt");
+  assert.match(await readOfferedHistory(migrated, offer), /REMEMBER-THE-RED-COAT/);
+  const before = said.get(next)!.length;
   await prompt(next, "!echo");
-  assert.doesNotMatch(said.get(next)!.split("!echo").at(-1)!, /continues an earlier one/);
+  assert.doesNotMatch(said.get(next)!.slice(before), /continues an earlier one/);
+
+  // Older versions cleared pending after delivering the name of the former MCP tool.
+  migrated.save({ migratedFrom: { ...migrated.rec.migratedFrom!, pending: undefined } });
+  hub.backends.stop(moved.id);
+  const beforeUpgrade = said.get(next)!.length;
+  await prompt(next, "!echo");
+  const upgraded = said.get(next)!.slice(beforeUpgrade);
+  assert.equal(migrated.rec.migratedFrom?.pending, false);
+  assert.match(await readOfferedHistory(migrated, upgraded), /REMEMBER-THE-RED-COAT/);
   assert.equal(hub.agent(talked.agentId).backend, "mock", "the old conversation stays as it was");
   console.log("ok backend switch: in place without records, a new conversation with them");
 }
@@ -658,7 +686,6 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
     const boundaries = () => hub.state.store.read(Paths.transcript(agentId, sessionId))
       .map((r: any) => r.update._meta?.[Boundaries.key]).filter(Boolean);
     const boundaryCount = boundaries().length;
-    const { ref } = contextRef(hub.paths, agentId, "MCP context survived");
     let backendId: string | undefined, bridgeToken: string | undefined;
     for (let n = 0; n < 3; n++) {
       const blocks = [{ type: "text", text: "!sleep 3000\n!say MUST-NOT-RUN" },
@@ -673,9 +700,10 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
       assert.equal(session.rec.backendSessionId, backendId);
       assert.equal(session.bridgeToken, bridgeToken);
       assert.notEqual(session.rec.renew, "stopped");
-      await prompt(sessionId, `${call("read_context", { ref })}\n!images\n!say CONTEXT-AFTER-${n}`);
+      const before = answered(agentId).length;
+      await prompt(sessionId, `${call("guide", {})}\n!images\n!say CONTEXT-AFTER-${n}`);
       await idle(agentId);
-      assert.match(answered(agentId), /result\(read_context\):[^]*MCP context survived/);
+      assert.match(answered(agentId).slice(before), /result\(guide\):[^]*```jsonl/);
       assert.doesNotMatch(answered(agentId), /work was stopped|revoked|MUST-NOT-RUN/);
       if (backend === "steerable") assert.ok(answered(agentId).includes(`images: ["${image.data}"]`), "original image bytes remain in backend context");
       assert.equal(session.rec.backendSessionId, backendId);
@@ -798,10 +826,15 @@ let refusedId: string;
   hub = new Hub(project); await hub.start(); conn = await connect();
   const resumed = refusedId; await conn.request("session/resume",{sessionId:resumed});
   assert.equal(hub.session(resumed).rec.contextHandoffPending, pending);
+  const before = said.get(resumed)!.length;
   await prompt(resumed, "!echo\n!model");
-  assert.match(answered(session.agentId), /KEEP-THIS-DECISION/);
-  assert.match(said.get(resumed)!, /handoff[^]*KEEP-THIS-DECISION/);
-  assert.match(said.get(resumed)!, /model: chosen/);
+  const handoff = said.get(resumed)!.slice(before);
+  assert.match(handoff, /handoff[^]*KEEP-THIS-DECISION/);
+  assert.match(handoff, /model: chosen/);
+  assert.doesNotMatch(handoff, /previous_conversation|read_context/);
+  const history = JSON.parse(await readOfferedHistory(hub.session(resumed), handoff));
+  assert.equal(history.kind, "historical_messages");
+  assert.ok(history.turns.some((turn: { reply: string }) => turn.reply.includes("KEEP-THIS-DECISION")));
   assert.equal(hub.session(resumed).rec.contextHandoffPending, undefined);
   console.log("ok 43 pending handoffs and selected model survive restart");
 }
@@ -951,6 +984,7 @@ let refusedId: string;
     assert.doesNotMatch(info.instructions, /graphJsonl|Read request|整理需求/);
     const { tools } = await bridge.request<{ tools: { name: string }[] }>("tools/list", {});
     assert.ok(!tools.some(t => t.name === "guide"), "task agents only see their own tool catalog");
+    assert.ok(!tools.some(t => t.name === "read_context" || t.name === "previous_conversation"), "native file reads need no workflow tools");
     await assert.rejects(conn.request(Workflow.stop, {sessionId:owner.id,version:staged.version,nodes:["Decision"]}), /one node name/);
     await assert.rejects(conn.request(Workflow.stop, {sessionId:owner.id,version:"expired",node:"Decision"}), /version changed/);
     const paused = await conn.request<WorkflowView>(Workflow.stop,{sessionId:owner.id,version:staged.version,node:"Decision"});

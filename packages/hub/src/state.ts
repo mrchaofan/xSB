@@ -78,8 +78,9 @@ export type SessionRec = {
   redelivered?: string[];
   /**
    * This conversation continues another, moved here when the user switched backends (`Agents.migrate`): its record,
-   * frozen at the move, is the context file `ref` of this agent, read with the `previous_conversation` tool.
-   * `pending`: the model has not been told yet; it is, in front of the first message, until that is in.
+   * frozen at the move, is the workspace snapshot identified by this agent and `ref`.
+   * `pending` is false once a prompt carrying the file path is inserted. Older sessions may have received
+   * only the original tool-based notice, leaving this flag absent.
    */
   migratedFrom?: { agentId: string; sessionId: string; title: string; backend: string; ref: string; pending?: boolean };
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */
