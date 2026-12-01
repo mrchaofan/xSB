@@ -34,6 +34,15 @@ const program = (name, entry) => ({
   output: { file: `dist/bin/${name}`, format: "esm", codeSplitting: false },
 });
 
+/**
+ * An agent's ACP wrapper. Its launcher (clis.ts) sets ELECTRON_RUN_AS_NODE to start it; the wrapper drops it before
+ * anything else runs, so the agent's program and what the agent starts do not get it.
+ */
+const acpWrapper = (name, entry) => {
+  const p = program(name, entry);
+  return { ...p, output: { ...p.output, intro: "delete process.env.ELECTRON_RUN_AS_NODE;" } };
+};
+
 /** A shipped plugin: its folder as it is in plugins/, and its server bundled into it as server.mjs, which its .mcp.json starts. */
 const plugin = (name, entry) => ({
   ...node,
@@ -75,8 +84,8 @@ export default defineConfig([
   { ...node, input: "src/preload.cjs", output: { file: "dist/app/preload.cjs", format: "cjs" } },
   program("xsb-hub", "../hub/bin/xsb-hub"),
   program("xsb-mcp-bridge", "../hub/bin/xsb-mcp-bridge"),
-  program("claude-agent-acp", wrapper("claude-agent-acp")),
-  program("codex-acp", "src/codex-acp.mjs"),
+  acpWrapper("claude-agent-acp", wrapper("claude-agent-acp")),
+  acpWrapper("codex-acp", "src/codex-acp.mjs"),
   plugin("browser", "src/browser-mcp.ts"),
   { platform: "browser", input: "renderer/main.js", output: { dir: "dist/renderer", format: "iife", entryFileNames: "main.js" }, plugins: [pages] },
   // The page of a web page's own window.

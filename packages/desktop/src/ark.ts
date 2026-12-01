@@ -211,7 +211,7 @@ export class Ark {
   login(onUrl: (url: string) => void): Promise<ArkStatus> {
     if (this.signingIn) return this.signingIn.done;
     const windows = process.platform === "win32";
-    const child = spawn(this.arkcli(), ["auth", "login", "volc-sso"], { detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...this.clis.env(), ELECTRON_RUN_AS_NODE: undefined } });
+    const child = spawn(this.arkcli(), ["auth", "login", "volc-sso"], { detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: this.clis.env() });
     let said = "", told = false, cancelled = false;
     const stop = () => {
       if (!child.pid) return;
