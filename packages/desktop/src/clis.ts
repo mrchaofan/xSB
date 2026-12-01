@@ -33,7 +33,7 @@
  * PATH of /usr/bin:/bin:/usr/sbin:/sbin, and none of the variables the shell's startup files set, such as the API
  * key an agent's own configuration names), so it is asked of the user's login shell. The PATH is the shell's; of the
  * rest, what this process already has stays as it is. What xSB withholds (`WITHHELD_ENV` of the hub:
- * `NODE_OPTIONS`) is neither taken from the shell nor kept, so nothing the app starts gets it.
+ * `NODE_OPTIONS`, `ELECTRON_RUN_AS_NODE`) is neither taken from the shell nor kept, so nothing the app starts gets it.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";

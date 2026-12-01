@@ -12,6 +12,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createReadStream, createWriteStream } from "node:fs";
+import { withhold } from "@xsb/hub";
 import type { Language } from "@xsb/protocol";
 import type { Clis } from "./clis.ts";
 
@@ -27,7 +28,7 @@ export type Runner = (file: string, args: string[], options?: { timeout?: number
  */
 export const run: Runner = (file, args, options = {}) => new Promise((resolve) => {
   const windows = process.platform === "win32";
-  const child = spawn(file, args, { cwd: options.cwd, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...(options.env ?? process.env), ELECTRON_RUN_AS_NODE: undefined } });
+  const child = spawn(file, args, { cwd: options.cwd, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: withhold({ ...(options.env ?? process.env) }) });
   let stdout = "", stderr = "", ended = false;
   const finish = (code: number | null, timedOut = false) => {
     if (ended) return;
