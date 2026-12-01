@@ -35,7 +35,7 @@ export function deferred<T>(): Deferred<T> {
     resolve = res;
     reject = rej;
   });
-  // A turn nobody awaits (a peer message, a detached steer) must not crash the hub.
+  // A turn nobody awaits (a detached steer) must not crash the hub.
   promise.catch(() => {});
   return { promise, resolve, reject };
 }

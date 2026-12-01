@@ -31,7 +31,7 @@ export function backgroundBar(agentId) {
     draw();
     xsb.cancelBackground(agentId, item.type, item.id).catch((e) => {
       stopping.delete(key);
-      errors.set(key, e.message);
+      errors.set(key, t("background.stop.failed", { error: e.message }));
       draw();
     });
   }

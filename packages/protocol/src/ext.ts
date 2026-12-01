@@ -17,9 +17,6 @@ import type { ContentBlock, Plan, SessionUpdate, StopReason } from "./acp.ts";
 /** Namespace of the extensions this project defines itself. */
 export const NS = "dev.xsb";
 
-/** Backend promise: after cancelled work reports idle, no tool call/reply from it can arrive later. */
-export const TurnIsolation = { key: `${NS}/turn-isolation`, version: 1 } as const;
-
 /**
  * Agents: one ACP connection reaches many agents.
  *
@@ -61,11 +58,10 @@ export type AgentInfo = AgentSpec & {
   state: AgentState;
   /** This main conversation or one of its tasks is working or awaiting a person. */
   archiveBlocked?: boolean;
-  /** The agent's conversation, once it has one: the one session the user, its peers and xsb talk to it in. */
+  /** The agent's conversation, once it has one: the one session the user and xsb talk to it in. */
   mainSessionId?: string;
   /** Snapshot for turn-bound operations. Recheck at execution time. */
   currentTurnId?: string;
-  turnProtected?: boolean;
   /**
    * Its conversation has records: something was given to its model. Its backend cannot change in place any more;
    * switching moves the conversation to a new one (`Agents.migrate`). Before that, switching is free, though a backend
@@ -204,11 +200,11 @@ export type BackendInfo = {
 };
 
 /**
- * Tasks: observe work one agent dispatched to another.
+ * Tasks: observe the work the user gave agents.
  *
  *   advertise  capabilities._meta["dev.xsb/tasks"] = { version: 1 }
  *   request    _dev.xsb/tasks/list { agentId?, status? } -> { tasks: Task[] }
- *              _dev.xsb/tasks/cancel { taskId }           -> { task: Task, with: Task[] }   (the user stops any task)
+ *              _dev.xsb/tasks/cancel { taskId }           -> { task: Task }   (the user stops any task)
  *   notify     _dev.xsb/tasks/update { task: Task }      (hub -> observers)
  */
 /** One session of one agent: where mail comes from and goes to. */
@@ -221,35 +217,19 @@ export const NAME = /^[\w-]+$/;
 
 /**
  * `interrupted`: xsb was quit while the task was unfinished and the user chose not to have it continued. It has
- * ended without a result; whoever dispatched it decides whether it is still needed.
+ * ended without a result.
  */
-export type TaskStatus = "blocked" | "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 export const isTerminal = (s: TaskStatus): boolean => s === "completed" || s === "failed" || s === "cancelled" || s === "interrupted";
 
-/** Whom something is attributed to: who started a task, who stopped it, who sent a message. */
-export type Principal = { kind: "user" } | { kind: "agent"; agentId: string } | { kind: "system" };
+/** Whom something is attributed to: who started a task, or who stopped it. */
+export type Principal = { kind: "user" } | { kind: "system" };
 
 /**
- * How a task ended. `completed` / `failed`: its assignee finished it (or a job's tool answered). `cancelled`: its
- * dispatcher or the user stopped it. `cascaded`: it went with a task it was started for (`cause`). `error`: xsb could
- * not run it. `interrupted`: xsb was quit while it was unfinished, and the user chose not to have it continued.
- * `superseded`: its dispatcher gave the same agent a new task in its place (`dispatch_task` with `onBusy: "replace"`).
+ * How a task ended. `completed` / `failed`: its agent's turn finished it. `cancelled`: the user stopped it. `error`:
+ * xsb could not run it. `interrupted`: xsb was quit while it was unfinished, and the user chose not to have it continued.
  */
-export type EndReason = "completed" | "failed" | "cancelled" | "cascaded" | "error" | "interrupted" | "superseded";
-
-/**
- * How a message is to reach its recipient once it is in its inbox (where it counts as delivered). `sync`: as what a
- * tool call that waits for it returns. `wake`: a turn of its own, now if the recipient is idle, after its
- * running turn if not (only the user's word goes into running work).
- * `lazy` (the default for a task's result): it waits, and comes with the recipient's next turn.
- */
-export type DeliveryPref = "sync" | "wake" | "lazy";
-
-/**
- * A capability a task gives its executor beyond reaching its own initiator, which every task gives: to dispatch
- * tasks (`dispatch`), or to message agents (`message`), to any agent or to those in `to`.
- */
-export type Grant = { cap: "dispatch" | "message"; to?: string[] };
+export type EndReason = "completed" | "failed" | "cancelled" | "error" | "interrupted";
 
 /** Captured when work is accepted, independent of the turn active when an observer handles it. */
 export type ExecutionSource = { agentId: string; sessionId: string; turnId: string | null; backendSessionId?: string; contextEpoch?: number; stepId?: string };
@@ -258,40 +238,13 @@ export type Task = {
   source?: ExecutionSource;
   id: string;
   title: string;
-  topic: string;
   instructions: string;
-  /** Who started it: the user, or an agent. */
+  /** Who started it: the user. */
   initiator: Principal;
-  /** The session of the agent that dispatched it, where its result goes. None for the user's: the user is told by its own session. */
-  from?: Addr;
   to: Addr;
-  /** Tasks that must be finished before this one starts. */
-  after: string[];
-  /**
-   * The tasks this one was started for: those the session it was dispatched from had been handed and had not finished
-   * then (none: the session's own work, such as what the user asked there). Set by the hub, never changed. A task that
-   * is cancelled takes along what it alone was holding up (docs/TASK-GRAPH.md).
-   */
-  parents?: string[];
-  /**
-   * Set when the task is a job: not an agent's turn but one call of a tool of
-   * the dispatcher's own MCP servers, run by the hub in the background.
-   */
-  tool?: { server: string; name: string; arguments: unknown };
-  /** How its result reaches its initiator. Absent: `lazy`. */
-  deliveryPref?: DeliveryPref;
-  /** The initiating session's work generation; old results must not wake work the user stopped. */
-  workGeneration?: number;
   status: TaskStatus;
-  /** Once it has ended: why, and who ended it (for `cascaded`, who stopped the task it went with, `cause`). */
-  ended?: { reason: EndReason; stopper: Principal; cause?: string };
-  /**
-   * It is being stopped, and ends as this says once its executor confirmed the stop (or xsb restarted). Written in
-   * the transaction that decided the stop, so a crash does not lose it. `quiet`: its initiator is not told.
-   */
-  stopping?: { status: "cancelled" | "failed"; reason: EndReason; stopper: Principal; cause?: string; result: string; quiet?: boolean };
-  /** Its remaining descendants were stopped after it ended; its recorded outcome stays intact. */
-  cascadeStopped?: boolean;
+  /** Once it has ended: why, and who ended it. */
+  ended?: { reason: EndReason; stopper: Principal };
   result?: string;
   createdAt: string;
   updatedAt: string;
@@ -300,13 +253,13 @@ export type Task = {
 export const Tasks = {
   capability: `${NS}/tasks`,
   list: `_${NS}/tasks/list`,
-  /** `{ taskId }` -> `{ task, with: Task[] }`: the user stops a task, and what went with it. */
+  /** `{ taskId }` -> `{ task }`: the user stops a task. */
   cancel: `_${NS}/tasks/cancel`,
   update: `_${NS}/tasks/update`,
 } as const;
 
 /**
- * The ledger: what became of every message given to an agent's session (the user's, a peer's, xsb's), so that
+ * The ledger: what became of every message the user gave an agent's session, so that
  * whether its model saw it can be answered.
  *
  *   notify     _dev.xsb/messages/update { entry: LedgerEntry }   (hub -> observers)
@@ -409,10 +362,8 @@ export type Accepted = { messageId: string; origin: OriginMeta; content: Content
 export const MessageDelivery = {
   key: `${NS}/input_delivery`,
   cancel: `_${NS}/messages/cancel`,
-  sendNow: `_${NS}/messages/send_now`,
 } as const;
-export type MessageDelivery = { messageId: string; state: "waiting" | "queued" | "sending";
-  canCancel: boolean; canSendNow: boolean; isHead: boolean; targetTurnId?: string; sendNowBlockedBy?: "sending" | "stopping" | "waiting" };
+export type MessageDelivery = { messageId: string; state: "waiting" | "sending"; canCancel: boolean };
 
 
 /**
@@ -510,8 +461,7 @@ export const Boundaries = {
  * included (errors.ts). What it declares matters for the one thing a client
  * cannot word: what the agents say and write. A project keeps one working
  * language (its config's `language`); a project that has none yet takes the
- * language of the first client that declares one. The agents are told it, and
- * the preset teams are read in it.
+ * language of the first client that declares one. The agents are told it.
  */
 export const LANGUAGES = ["en", "zh-CN"] as const;
 export type Language = (typeof LANGUAGES)[number];
@@ -534,8 +484,9 @@ export function languageOf(tags: (string | undefined)[]): Language {
 /**
  * Origin: who a message in a session came from.
  *
- * A session receives input from its user, from peer agents and from the hub
- * itself. ACP has one input kind (the user message), so the source is carried
+ * A session receives input from its user. Records from before agents stopped
+ * handing work to each other also name agents and the hub (`agent`, `system`).
+ * ACP has one input kind (the user message), so the source is carried
  * as `_meta["dev.xsb/origin"]` on
  *   - `session/prompt` params                (towards an agent)
  *   - `user_message_chunk` updates           (towards a client)

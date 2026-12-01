@@ -4,14 +4,13 @@ import { Lifecycle } from "./lifecycle.ts";
  * The hub: the one long-running process of a project.
  *
  *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> LiveSession --ACP--> Backend
- *   Kernel --hooks--> Delivery (into sessions), Jobs, Audit, the clients
+ *   Kernel --hooks--> Delivery (into sessions), Audit, the clients
  *
  * This class is the composition root. It owns the registries (agents,
  * sessions, connected clients) and the two sockets, and wires the rest:
  * `kernel` decides everything about tasks and mail without knowing ACP, and
  * says so on its hooks; the effectors registered there act on it (`delivery`
- * into sessions, `jobs` the tool calls, the audit and the
- * clients' feed). `backends` runs the agent processes, `permissions`
+ * into sessions, the audit and the clients' feed). `backends` runs the agent processes, `permissions`
  * finds a human for a backend's question.
  * All durable state is in `state`.
  */
@@ -29,7 +28,6 @@ import { contextPolicy } from "./context.ts";
 import { Delivery } from "./delivery.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
-import { Jobs } from "./jobs.ts";
 import { Kernel } from "./kernel.ts";
 import type { KernelHooks } from "./kernel.ts";
 import { activePlugins, toolsKey } from "./plugins.ts";
@@ -50,7 +48,7 @@ import path from "node:path";
 import type { ToolOrigin } from "./prompts.ts";
 import { LiveSession } from "./session.ts";
 import type { MailItem, SessionRec } from "./state.ts";
-import { State, conversed, ops, topicKey } from "./state.ts";
+import { State, conversed, ops } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 /** How long deleting a conversation waits for its stopped turns to end: past a session's own 10 s stop timeout. */
@@ -67,7 +65,6 @@ export class Hub {
   readonly kernel: Kernel;
   readonly delivery: Delivery;
   readonly archive: Archive;
-  readonly jobs: Jobs;
   readonly permissions: Permissions;
   readonly elicitations: Elicitations;
   readonly lifecycle: Lifecycle;
@@ -103,7 +100,6 @@ export class Hub {
     this.urlElicitations = new UrlElicitations(this);
     this.delivery = new Delivery(this);
     this.archive = new Archive(this);
-    this.jobs = new Jobs(this);
     auditHook(hooks, this.state.store);
     // UserFeedHook: what the clients are shown of tasks and of the ledger.
     hooks.on("task.changed", (task) => { this.broadcast(Tasks.update, { task }); this.archive.refreshSoon(); });
@@ -193,7 +189,6 @@ export class Hub {
     this.stopping = true;
     this.archive.close();
     this.urlElicitations.close();
-    this.jobs.close();
     for (const session of this.live.values()) { this.elicitations.cancel(session); this.permissions.cancel(session, "all"); }
     this.contextTokens.clear();
     this.publicationTokens.clear();
@@ -247,7 +242,7 @@ export class Hub {
       ...(asking ? { asking: true } : {}),
       ...(background ? { background } : {}),
       ...(backgroundAsking ? { backgroundAsking: true } : {}),
-      ...(turn ? { currentTurnId: turn.id, turnProtected: turn.protected } : {}),
+      ...(turn ? { currentTurnId: turn.id } : {}),
     };
   }
 
@@ -383,7 +378,7 @@ export class Hub {
   }
 
   /**
-   * The agent's one conversation: where the user, its peers and xsb reach it, and where it does all its work, one
+   * The agent's one conversation: where the user and xsb reach it, and where it does all its work, one
    * turn at a time. The hub is its only registry: it is made here, once, and never by a delivery or a backend.
    * `clientMcp`: the MCP servers of the client that made it, passed on next to the hub's own.
    */

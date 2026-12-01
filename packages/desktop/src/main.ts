@@ -569,7 +569,7 @@ function answerOf(given: unknown): Answer {
   if (!Array.isArray(a.answers) || !a.answers.every((v) => v === null || text(v) || (Array.isArray(v) && v.every(text)))) throw Error("Invalid form answers");
   return { questionId: a.questionId, answers: a.answers };
 }
-const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","history","send","resend","cancelMessage","sendMessageNow","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
+const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","history","send","resend","cancelMessage","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
 
 ipcMain.on("xsb:language", (event) => {
   event.returnValue = language();
@@ -744,7 +744,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
   // A message's id is the workspace's to choose: the renderer sends content, or names an entry to send again.
   if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
   if (method === "send") return workspace.send(args[0], args[1]);
-  if (["resend", "cancelMessage", "sendMessageNow"].includes(method) && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("resend takes an agent and an entry");
+  if (["resend", "cancelMessage"].includes(method) && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("resend takes an agent and an entry");
   if (method === "cancelBackground" && args.slice(0, 3).some(arg => typeof arg !== "string")) throw new Error("cancelBackground takes an agent, a type and an id");
   if (WORKSPACE_CALLS.has(method)) return (workspace as any)[method](...args);
   throw new Error(`unknown method ${method}`);

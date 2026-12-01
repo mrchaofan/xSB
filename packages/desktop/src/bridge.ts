@@ -23,7 +23,7 @@ import type { WebAnnotation } from "./page-annotations.ts";
 export type Entry = { id: string } & (
   /** `discarded`: this delivery ended without confirmation. `pending`: waiting for insertion evidence. */
   | { kind: "input"; origin: OriginMeta; content: Content; discarded?: boolean; pending?: boolean;
-      delivery?: "waiting" | "queued" | "sending"; canCancel?: boolean; canSendNow?: boolean; isQueueHead?: boolean; targetTurnId?: string; sendNowBlockedBy?: "sending" | "stopping" | "waiting";
+      delivery?: "waiting" | "sending"; canCancel?: boolean;
       /** Why delivery ended; `detail` is the error. `unsent`: xsb never had it (sent again under its id). */
       reason?: DiscardReason; detail?: string; unsent?: boolean;
       /** Owed: given to the model with the user's next message. `redelivered`: it was. `resentAs`: the user sent it again. */
@@ -109,7 +109,6 @@ export type Event =
   | { agent: AgentInfo }
   | { autoArchive: boolean }
   | { removedAgent: string }
-  | { task: Task }
   | { artifact: Artifact }
   | { filesChanged: string }
   /** On a new page, keepTab preserves the current tab while one of the window's native views has focus. */

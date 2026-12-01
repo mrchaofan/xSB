@@ -30,7 +30,7 @@ import { showWeb } from "./page-slot.js";
 export const state = {
   workspace: null, recent: [],
   autoArchive: true,
-  agents: [], backends: [], tasks: [], artifacts: [],
+  agents: [], backends: [], artifacts: [],
   activities: {},        // 智能体的标识 → 它此刻在做什么（有一轮在进行时）
   plans: {},            // 智能体的标识 → 后端此刻显示的计划（待办清单等）
   pages: [],            // 右栏打开的网页；null 表示这个 Electron 显示不了网页
@@ -53,19 +53,9 @@ export const STATE_TEXT = { idle: t("state.idle"), running: t("state.running"), 
 /** 提问工具等待用户回答时显示"等你回答"。 */
 /** 后台工作等你批准或回答时也算“等你回答”：侧栏不单独显示后台工作。 */
 export const shownState = (agent) => (agent.asking || agent.backgroundAsking) && ["idle", "requires_action"].includes(agent.state) ? "asking" : agent.state;
-export const TASK_TEXT = {
-  blocked: t("task.status.blocked"), queued: t("task.status.queued"), running: t("task.status.running"),
-  completed: t("task.status.completed"), failed: t("task.status.failed"), cancelled: t("task.status.cancelled"), interrupted: t("task.status.interrupted"),
-};
-/** 任务的状态怎么说：被派发方换成新任务的（改派），和被撤销的分开说。 */
-export const taskText = (task) => (task.ended?.reason === "superseded" ? t("task.status.superseded") : TASK_TEXT[task.status]);
-const TASK_GLYPH = { blocked: "idle", queued: "idle", running: "running", completed: "done", failed: "failed", cancelled: "failed", interrupted: "failed" };
-export const OVER = ["completed", "failed", "cancelled", "interrupted"];
 
 export const agentOf = (id) => state.agents.find((a) => a.id === id);
 export const nameOf = (agentId) => agentOf(agentId)?.name ?? agentId;      // 已删除的 Agent 只剩 id
-/** 谁起的任务：用户起的没有 from，看 initiator。 */
-export const initiatorOf = (task) => task.initiator.kind === "agent" ? nameOf(task.initiator.agentId) : t(`task.initiator.${task.initiator.kind}`);
 const artifactOf = (id) => state.artifacts.find((a) => a.id === id);
 const windowState = new Map();
 function remember(key, value) {
@@ -199,7 +189,7 @@ function inputState(entry) {
   if (entry.discarded && entry.owed) return { tag: t("entry.tag.owed"), title: [t("entry.tag.owed.title"), why].filter(Boolean).join("\n") };
   if (entry.discarded && ["uncertain", "interrupted"].includes(entry.reason)) return { tag: t("entry.tag.uncertain"), title: [t("entry.tag.uncertain.title"), entry.detail].filter(Boolean).join("\n") };
   if (entry.discarded) return { tag: t(entry.reason === "stopped" ? "entry.tag.cancelled" : "entry.tag.discarded"), title: [t("entry.tag.discarded.title"), why].filter(Boolean).join("\n") };
-  if (entry.pending) return { tag: t(entry.delivery === "queued" ? "entry.tag.queued" : entry.delivery === "waiting" ? "entry.tag.waiting" : "entry.tag.pending"), title: t("entry.tag.pending.title") };
+  if (entry.pending) return { tag: t(entry.delivery === "waiting" ? "entry.tag.waiting" : "entry.tag.pending"), title: t("entry.tag.pending.title") };
   return { tag: entry.origin.steered ? t("entry.tag.interjected") : null };
 }
 
@@ -618,10 +608,6 @@ function entryNode(agentId, entry, view) {
         e.currentTarget.disabled = true;
         xsb.cancelMessage(agentId, entry.id).catch(error => { e.target.disabled = false; e.target.title = error.message; });
       } }, t("entry.cancel")),
-      !readonly && entry.pending && entry.isQueueHead && h("button", { class: "btn sm", disabled: !entry.canSendNow, title: entry.sendNowBlockedBy ? t("entry.sendNow." + entry.sendNowBlockedBy) : undefined, onclick: e => {
-        e.currentTarget.disabled = true;
-        xsb.sendMessageNow(agentId, entry.id).catch(error => { e.target.disabled = false; e.target.title = error.message; });
-      } }, t("entry.sendNow")),
       !readonly && resendable && h("button", { class: "btn sm resend", onclick: (e) => {
         e.currentTarget.disabled = true;
         xsb.resend(agentId, entry.id).catch((error) => { e.target.disabled = false; e.target.title = error.message; });
@@ -1070,7 +1056,6 @@ xsb.on((event) => {
     renderRail();
     if (removed?.archivedAt) refreshArchiveSettings();
   }
-  else if (event.task) { upsert(state.tasks, event.task); renderRail(); }
   else if (event.filesChanged) {
     if (fileList?.owner === event.filesChanged) fileList.dirty = true;
     if (rootSession() === event.filesChanged) {

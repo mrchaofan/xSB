@@ -86,7 +86,7 @@ test("a workspace left open archives conversations when they cross the seven-day
   } finally { hub.archive.close(); }
 });
 
-test("a working turn or a live background job keeps the conversation visible without interrupting it", t => {
+test("a working turn or an unfinished task keeps the conversation visible without interrupting it", t => {
   const { hub } = setup(t);
   const root = hub.createConversation();
   let working = true;
@@ -98,9 +98,8 @@ test("a working turn or a live background job keeps the conversation visible wit
   assert.ok(working);
   working = false;
   const address = { agentId: root.agentId, sessionId: root.id };
-  const job = { id: "j", title: "async work", topic: "", instructions: "", initiator: { kind: "agent", agentId: root.agentId } as const,
-    from: address, to: address, after: [], status: "running" as const, tool: { server: "s", name: "f", arguments: {} },
-    createdAt: root.rec.createdAt, updatedAt: root.rec.createdAt };
+  const job = { id: "j", title: "queued work", instructions: "", initiator: { kind: "user" } as const,
+    to: address, status: "running" as const, createdAt: root.rec.createdAt, updatedAt: root.rec.createdAt };
   hub.state.commit([ops.putTask(job)]);
   assert.equal(hub.agentInfo(hub.agent(root.agentId), hub.archive.blockedAgents()).archiveBlocked, true);
   hub.archive.sweep(dayEight);

@@ -38,7 +38,7 @@ test("failed clear restores the session and replays its durable boundary on rest
 
 test("turn settlement recovers both consumed mail and its task outcome", async t => {
   const h = hub(t), s = h.createConversation();
-  const task = h.kernel.dispatchUser({ agentId: s.agentId, sessionId: s.id }, [{ type: "text", text: "request" }], "m", "request");
+  const task = h.kernel.dispatchUser({ agentId: s.agentId, sessionId: s.id }, [{ type: "text", text: "request" }], "m");
   assert.ok(!("veto" in task)); h.kernel.started(task.id); await h.kernel.hooks.settled();
   h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted settlement"); };
   assert.throws(() => h.kernel.turnEnded(s.id, "end_turn", () => "done", undefined, ["m"]), /interrupted settlement/);
@@ -47,39 +47,46 @@ test("turn settlement recovers both consumed mail and its task outcome", async t
   assert.equal(restored.state.mail.has("m"), false); assert.equal(restored.state.tasks.get(task.id)?.status, "completed");
 });
 
-test("loading an older project leaves out workflow task agents, their sessions and the mail its service held", t => {
+test("loading an older project leaves out workflow task agents, agent-dispatched tasks and every non-user mail", t => {
   const h = hub(t), s = h.createConversation();
   const [agent] = h.state.store.read(F.agents), [session] = h.state.store.read(F.sessions);
-  const to = { agentId: "node-1", sessionId: "node-session" }, from = { kind: "system" } as const;
-  const mail = (id: string, extra: object, address = { agentId: s.agentId, sessionId: s.id }) =>
-    ops.enqueue({ id, to: address, from, kind: "message", content: id, ts: "now", ...extra } as any);
+  const here = { agentId: s.agentId, sessionId: s.id }, to = { agentId: "node-1", sessionId: "node-session" };
+  const user = { kind: "user" } as const;
+  const mail = (id: string, extra: object, address = here) =>
+    ops.enqueue({ id, to: address, from: user, kind: "message", prompt: [{ type: "text", text: id }], ts: "now", ...extra } as any);
+  const task = (id: string, extra: object) => ops.putTask({ id, title: id, instructions: id, initiator: user, to: here,
+    status: "pending", createdAt: "now", updatedAt: "now", ...extra } as any);
   h.state.store.tx([
     { file: F.agents, rec: { op: "put", agent: { ...agent.agent, id: to.agentId, workflowOwner: s.id, workflowNode: "A" } } },
     { file: F.sessions, rec: { op: "put", session: { ...session.session, id: to.sessionId, agentId: to.agentId } } },
-    mail("to-node", {}, to), mail("provided", { provider: "workflow" }), mail("held", { heldBy: "workflow" }),
-    mail("notice", { workflowNotice: true }), mail("ordinary", {}),
+    mail("to-node", {}, to), mail("from-agent", { from: { kind: "agent", agentId: "peer", sessionId: "peer-session" } }),
+    mail("from-system", { from: { kind: "system" } }), mail("results", { kind: "results", results: { taskIds: ["dispatched"] } }),
+    mail("ordinary", {}),
+    task("dispatched", { initiator: { kind: "agent", agentId: "peer" }, from: { agentId: "peer", sessionId: "peer-session" } }),
+    task("for-node", { to }), task("user-task", {}),
   ]);
   const restored = new Hub(h.paths.project); restored.stopping = true;
   assert.deepEqual([...restored.state.agents.keys()], [s.agentId]);
   assert.deepEqual([...restored.state.sessions.keys()], [s.id]);
   assert.deepEqual([...restored.live.keys()], [s.id]);
   assert.deepEqual([...restored.state.mail.keys()], ["ordinary"]);
+  assert.deepEqual([...restored.state.tasks.keys()], ["user-task"]);
 });
 
-test("compaction preserves graph, deduplication, topic counts and transcript offsets", t => {
+test("compaction preserves pending mail, deduplication and transcript offsets", t => {
   const h = hub(t), s = h.createConversation();
   s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
   const file = `agents/${s.agentId}/sessions/${s.id}.jsonl`, transcript = h.state.store.read(file);
-  h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "agent", agentId: "peer", sessionId: "peer-session" }, kind: "message", topic: "topic", content: "one", ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
+  h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "one" }], ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
   h.state.compact();
   assert.equal(h.state.store.deltaBytes(F.agents), 0);
-  h.state.commit([ops.enqueue({ id: "later", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "agent", agentId: "peer", sessionId: "peer-session" }, kind: "message", topic: "topic", content: "two", ts: "later" })]);
+  h.state.commit([ops.enqueue({ id: "later", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "two" }], ts: "later" })]);
   const after = new Hub(h.paths.project); after.stopping = true;
   assert.equal(after.state.store.deltaBytes(F.agents), 0);
   assert.ok(after.state.store.deltaBytes(F.mailbox) > 0);
   assert.deepEqual(after.state.store.read(file), transcript);
   assert.equal(after.state.ledger.get("consumed")?.state, "seen");
-  assert.equal(after.state.topics.get(s.agentId)?.get("topic")?.peers.get("peer")?.count, 2);
+  assert.deepEqual([...after.state.mail.keys()], ["mail", "later"]);
 });
 
 test("snapshot publication restores an entire generation at every interruption point", t => {

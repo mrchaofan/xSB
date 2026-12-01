@@ -11,7 +11,7 @@ import { skillPrompt } from "./prompt-capabilities.ts";
  */
 import spawn from "cross-spawn";
 import type { ChildProcess } from "node:child_process";
-import { Connection, OriginExt, PROTOCOL_VERSION, RpcError, TurnIsolation, failure, text } from "@xsb/protocol";
+import { Connection, OriginExt, PROTOCOL_VERSION, RpcError, failure, text } from "@xsb/protocol";
 import type { ElicitationRequest, ElicitationResponse, UrlElicitationRequest, ContentBlock, InitializeResponse, OriginMeta, PermissionRequest, PromptResponse } from "@xsb/protocol";
 import { INSTALL_HINT, findCommand } from "./config.ts";
 import type { BackendSpec } from "./config.ts";
@@ -25,8 +25,6 @@ export type BackendCaps = {
   additionalDirectories: boolean;
   /** Reads `image` content blocks. Text and `resource_link` are what every ACP agent reads. */
   image: boolean;
-  /** Explicitly guarantees cancellation drains/fences old tool traffic before idle. Absent: rebind after stop. */
-  orderedCancellation?: boolean;
 };
 
 export type BackendEvents = {
@@ -196,8 +194,6 @@ export class Backend {
       image: session.prompt?.image != null,
       skill: session.prompt?.skill != null,
       inlineSkill: session.prompt?.skill?.inline != null,
-      orderedCancellation: (init._meta?.[TurnIsolation.key] as { version?: number; afterIdle?: boolean } | undefined)?.version === TurnIsolation.version &&
-        (init._meta?.[TurnIsolation.key] as { afterIdle?: boolean } | undefined)?.afterIdle === true,
     };
     backend.info = init.info ? `${init.info.name} ${init.info.version}` : name;
     return backend;

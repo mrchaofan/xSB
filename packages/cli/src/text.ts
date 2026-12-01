@@ -9,7 +9,6 @@ import { languageOf } from "@xsb/protocol";
 import type { AgentState, Language, TaskStatus } from "@xsb/protocol";
 
 /** How a task's state is shown: its status, except that one replaced by a new task of its dispatcher says so. */
-export type Shown = TaskStatus | "superseded";
 
 export const language: Language = languageOf([process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]);
 
@@ -41,12 +40,12 @@ const en = {
   choose: "choose> ",
   talking: (agent: string) => `talking to ${agent}. What you write while it works goes into the running turn. /cancel stops it, /quit leaves.`,
   interjecting: "(into the running turn)",
-  taskCancelled: (id: string, also: string[]) => `task ${id} cancelled${also.length ? `, and with it: ${also.join(", ")}` : ""}`,
+  taskCancelled: (id: string) => `task ${id} cancelled`,
   stopped: (reason: string) => `(${reason})`,
   failed: (why: string) => `(error: ${why})`,
   agentRemoved: (id: string) => `[${id}] removed`,
-  taskLine: (id: string, from: string, to: string, title: string, status: Shown) => `[task ${id}] ${from} -> ${to} "${title}": ${status}`,
-  taskStatus: { blocked: "blocked", queued: "queued", running: "running", completed: "completed", failed: "failed", cancelled: "cancelled", interrupted: "interrupted", superseded: "replaced" } satisfies Record<Shown, string>,
+  taskLine: (id: string, to: string, title: string, status: TaskStatus) => `[task ${id}] ${to} "${title}": ${status}`,
+  taskStatus: { queued: "queued", running: "running", completed: "completed", failed: "failed", cancelled: "cancelled", interrupted: "interrupted" } satisfies Record<TaskStatus, string>,
   watching: (count: number) => `watching ${count} agents; ctrl-c to stop`,
   project: (dir: string, pid: number | undefined) => `project ${dir}, hub pid ${pid}`,
   openTasks: "open tasks:",
@@ -89,12 +88,12 @@ const zh: typeof en = {
   choose: "请选择> ",
   talking: (agent) => `正在与 ${agent} 对话。它工作时你说的话会插进正在进行的这一轮。/cancel 停止它，/quit 退出。`,
   interjecting: "（已插进正在进行的这一轮）",
-  taskCancelled: (id, also) => `任务 ${id} 已取消${also.length ? `，一并取消：${also.join("、")}` : ""}`,
+  taskCancelled: (id) => `任务 ${id} 已取消`,
   stopped: (reason) => `（已停止：${reason === "cancelled" ? "已取消" : reason}）`,
   failed: (why) => `（出错：${why}）`,
   agentRemoved: (id) => `[${id}] 已删除`,
-  taskLine: (id, from, to, title, status) => `[任务 ${id}] ${from} -> ${to}“${title}”：${zh.taskStatus[status]}`,
-  taskStatus: { blocked: "等待前置任务", queued: "排队中", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断", superseded: "已改派" },
+  taskLine: (id, to, title, status) => `[任务 ${id}] ${to}“${title}”：${zh.taskStatus[status]}`,
+  taskStatus: { queued: "排队中", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断" },
   watching: (count) => `正在跟随 ${count} 个智能体；按 ctrl-c 停止`,
   project: (dir, pid) => `项目 ${dir}，中枢进程号 ${pid}`,
   openTasks: "未完成的任务：",

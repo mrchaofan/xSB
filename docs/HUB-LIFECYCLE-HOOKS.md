@@ -8,13 +8,13 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 
 ## API 与事件
 
-`Lifecycle` 统一构造不可变事件，提供 session opened/bound/unbound/closed/background_changed、turn started/ended、step started/ended。事件包含独立 eventId、时间、source（agentId、sessionId、backendSessionId、contextEpoch、turnId、可选 stepId）和 data。null turnId 明确表示无 turn 来源。生命周期观察事件不作为持久消息自动重放；需可靠执行的后台工作必须先登记 Task。旧 `acp.*` 钩子保留为传输及既有消费者入口，不另建调度器。
+`Lifecycle` 统一构造不可变事件，提供 session opened/bound/unbound/closed/background_changed、turn started/ended、step started/ended。事件包含独立 eventId、时间、source（agentId、sessionId、backendSessionId、contextEpoch、turnId、可选 stepId）和 data。null turnId 明确表示无 turn 来源。生命周期观察事件不作为持久消息自动重放。`acp.*` 钩子保留为传输及既有消费者入口，不另建调度器。
 
-`source()` 在调用当下捕获来源；观察者收到的是当时的快照。创建任务时将来源写入 Task，与任务原子提交；Jobs 以持久 taskId 重查可执行状态，并使用 Task.source，不读取处理时的 current turn 来认领它。step 结束、后台结果、URL 交互完成均不能重新激活来源 turn。
+`source()` 在调用当下捕获来源；观察者收到的是当时的快照。step 结束、后台结果、URL 交互完成均不能重新激活来源 turn。
 
-后台工作可以在 turn 中登记、在 turn 结束后启动或完成。只有登记提交点需要有效授权；已登记工作独立于创建 turn 的时长，仍受 task parents、workGeneration、停止代次约束。事件关联是因果信息，不是权限或取消边。结果通过既有内核通知和输入队列投递，不能插入无关受保护 turn。
+后端原生的后台工作可以在 turn 结束后继续或完成；它不属于任何 turn，不能取得新 turn。事件关联是因果信息，不是权限或取消边。用户停止经 `session/cancel` 只结束前台工作，后端进程和后台工作保留。
 
-ACP tool_call 按 backend binding + toolCallId 关联 step；Hub MCP 按请求 receipt 关联 step，两个命名空间分别保留。idle 关闭未结束的前台 step；标准 state_update.background 独立维护后台 step，terminal_update/output_chunk 保留原来源并映射到工具详情，其迟到状态按首次工具调用的来源归属，不新建 turn。断开关闭所有 step。已知工具的迟到 tool_call_update 可以更新原记录，不能开启新 step 或获得新 turn 权限。session 绑定改变时清理能力缓存并隔离旧响应。
+ACP tool_call 按 backend binding + toolCallId 关联 step。授权与表单请求按 toolCallId 所在 run 的 turn 归属：该 turn 已结束或被停止时直接取消；列入后台的工作和无主 run 的请求归后端绑定，可跨 turn 回答。idle 关闭未结束的前台 step；标准 state_update.background 独立维护后台 step，terminal_update/output_chunk 保留原来源并映射到工具详情，其迟到状态按首次工具调用的来源归属，不新建 turn。断开关闭所有 step。已知工具的迟到 tool_call_update 可以更新原记录，不能开启新 step 或获得新 turn 权限。session 绑定改变时清理能力缓存并隔离旧响应。
 
 ## ACP 能力接入
 
@@ -27,7 +27,7 @@ ACP tool_call 按 backend binding + toolCallId 关联 step；Hub MCP 按请求 r
 
 ## 验证
 
-验证事件来源不可变、turn 结束不等待观察者、延迟 job 仍关联旧 turn、停止提交后不能挂接工作、迟到结果不控制新 turn，以及 URL 请求取消/完成/连接关闭、能力协商、建议失效和 skill 排序。保留 turns、stop、kernel 与 ACP 端到端不变量测试。
+验证事件来源不可变、turn 结束不等待观察者、旧 turn 迟到的授权与表单请求被取消、停止保留后端进程、迟到回执不控制新 turn，以及 URL 请求取消/完成/连接关闭、能力协商、建议失效和 skill 排序。保留 turns、stop、kernel 与 ACP 端到端不变量测试。
 
 ## AIR 替代评估（Claude ACP 0.112.0 / Codex ACP 2.12.0）
 
@@ -39,12 +39,12 @@ ACP tool_call 按 backend binding + toolCallId 关联 step；Hub MCP 按请求 r
 | 技能命令 | 标准 commands.skill + prompt.skill；Agent 未声明时不伪造支持。原生普通 command 仍可用。 |
 | 执行中插入 | 已核对官方 Claude ACP 0.112.0 与 Codex ACP 2.12.0：标准 session/prompt 优先尝试插入普通输入。Hub 删除 _session/steering 调用；权限/提问回调及控制命令仍可能延后。 |
 | preview、细粒度 diff/phase、计划增量 | 标准尚不覆盖全部结构；保留原始元数据，不声明未实现的 AIR 消费能力。 |
-| session rewind/index/goal/subagent 特殊控制 | 不因建议功能声明这些能力。Hub 的会话账本和任务图不由 AIR 接管。 |
+| session rewind/index/goal/subagent 特殊控制 | 不因建议功能声明这些能力。Hub 的会话账本不由 AIR 接管。 |
 
 Codex 的 AIR 判断会因 _meta.jetbrains.air 对象存在启用若干基础元数据；并非真正逐功能开关。因此仅声明 version:1、capabilities:[]，不认领额外可选能力，仍使用 xsb 客户端身份。后端配置 airCompatibility:false 可完全关闭；其他后端默认关闭，确有需要可显式开启。前缀不注入这些能力、建议或登录状态。升级适配器时重新审查此兼容边界。
 
-## 标准 prompt 与定向插话
+## 标准 prompt 与插话
 
-ACP v2 只有统一的 session/prompt，未定义强制加入当前执行、下一 turn 或 targetTurnId 等标准字段。消息插入对话不等于 LM 已处理。Hub 的定向追加仍绑定逻辑 turn，并在提交点复核。锁定的官方适配器以标准 prompt 优先尝试插入当前执行，无法插入或需要独立执行的输入仍按回执与 running/idle 结算；Hub 不再使用 _session/steering。不要以返回 messageId、running 状态或写入管道替代输入的真实归属与消费校验。
+ACP v2 只有统一的 session/prompt，未定义强制加入当前执行或下一 turn 的标准字段。消息插入对话不等于 LM 已处理。用户输入在 Hub 中并入当前逻辑 turn。锁定的官方适配器以标准 prompt 优先尝试插入当前执行，无法插入或需要独立执行的输入仍按回执与 running/idle 结算；Hub 不再使用 _session/steering。不要以返回 messageId、running 状态或写入管道替代输入的真实归属与消费校验。
 
-核对依据：[Claude 0.112.0 会话](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/src/v2/session.ts)、[Claude 优先级规则](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/src/steering-priority.ts)、[Codex 2.12.0 promptV2](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.0/src/CodexAcpServer.ts)。版本已精确锁定，适配器升级时重新核对普通输入优先插入的实现。匿名回显不按 FIFO 认领，保存原生插入标记，等待原请求响应关联；消息、任务结果与交接的派生历史按插入位置整理，保留先于响应到达的输出；定向追加在 idle 后未确认时失效，隔离旧进程及绑定后再执行后继。
+核对依据：[Claude 0.112.0 会话](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/src/v2/session.ts)、[Claude 优先级规则](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/src/steering-priority.ts)、[Codex 2.12.0 promptV2](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.0/src/CodexAcpServer.ts)。版本已精确锁定，适配器升级时重新核对普通输入优先插入的实现。匿名回显不按 FIFO 认领，保存原生插入标记，等待原请求响应关联；消息与交接的派生历史按插入位置整理，保留先于响应到达的输出。

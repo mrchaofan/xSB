@@ -313,7 +313,6 @@ export class Workspace {
     const agentId = task.to.agentId;
     const previous = this.tasks.get(task.id);
     this.tasks.set(task.id, task);
-    this.emit({ task });
     if (previous && isTerminal(previous.status)) return;
     const status = task.status;
     if (status === "completed" || status === "failed" || status === "cancelled" || status === "interrupted")
@@ -702,8 +701,7 @@ export class Workspace {
     const delivery = info?.[MessageDelivery.key] as MessageDelivery | undefined;
     if (delivery) {
       const prior = this.inputEntry(agentId, `${sessionId}:${delivery.messageId}`);
-      if (prior && prior.pending) this.put(agentId, { ...prior, delivery: delivery.state,
-        canCancel: delivery.canCancel, canSendNow: delivery.canSendNow, isQueueHead: delivery.isHead, targetTurnId: delivery.targetTurnId, sendNowBlockedBy: delivery.sendNowBlockedBy });
+      if (prior && prior.pending) this.put(agentId, { ...prior, delivery: delivery.state, canCancel: delivery.canCancel });
       return;
     }
     const discarded = info?.[Discarded.key] as Discarded | undefined;
@@ -733,7 +731,7 @@ export class Workspace {
       const text = this.say(new RpcError(-32603, failed.message, failed.data));
       this.put(agentId, { id: this.newId(), kind: "error", turnId: failed.turnId, text });
       // The hub settles this session's running ledger tasks immediately after reporting its turn failure.
-      if (!this.replaying && ![...this.tasks.values()].some(task => !task.tool && task.to.sessionId === sessionId && task.status === "running"))
+      if (!this.replaying && ![...this.tasks.values()].some(task => task.to.sessionId === sessionId && task.status === "running"))
         this.notify({ agentId, kind: "failed", detail: text });
       return;
     }
@@ -865,13 +863,6 @@ export class Workspace {
     const entry = this.inputEntry(agentId, entryId);
     if (!entry?.pending || !entry.canCancel) throw new Error("this message is no longer queued");
     await this.conn.request(MessageDelivery.cancel, { sessionId: await this.session(this.agents.get(agentId)!), messageId: entryId.slice(entryId.indexOf(":") + 1) });
-  }
-
-  async sendMessageNow(agentId: string, entryId: string): Promise<void> {
-    const entry = this.inputEntry(agentId, entryId);
-    if (!entry?.pending || !entry.canSendNow || !entry.targetTurnId) throw new Error("only the queue head can be sent now");
-    await this.conn.request(MessageDelivery.sendNow, { sessionId: await this.session(this.agents.get(agentId)!),
-      messageId: entryId.slice(entryId.indexOf(":") + 1), targetTurnId: entry.targetTurnId });
   }
 
   private inputEntry(agentId: string, id: string): Extract<Entry, { kind: "input" }> | undefined {

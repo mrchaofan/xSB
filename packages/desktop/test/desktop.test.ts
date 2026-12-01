@@ -854,7 +854,7 @@ test("assistant-only input stays out of the task chat while queued, inserted, or
   const chunk = (messageId: string, origin: object, content: object) =>
     update({ sessionUpdate: "user_message_chunk", messageId, content, _meta: { [OriginExt.key]: origin } });
   info(Accepted.key, { messageId: "task", origin: system, content: [internal] });
-  info(MessageDelivery.key, { messageId: "task", state: "queued", isHead: true, canSendNow: true });
+  info(MessageDelivery.key, { messageId: "task", state: "waiting", canCancel: true });
   chunk("task", system, internal);
   info(Discarded.key, { messageId: "cancelled", origin: system, content: [internal], reason: "expired" });
   assert.deepEqual(inputs(await ws.load()), []);
@@ -971,25 +971,23 @@ test("a tool moved to the background leaves foreground activity while its card s
   assert.equal(ws["transcripts"].get("a").find(e => e.id === "s:build").status, "done");
 });
 
-test("queued input projects user controls and in-flight input cannot be cancelled as queued", async t => {
+test("waiting input projects its cancel control and in-flight input cannot be cancelled as queued", async t => {
   const { peer, open } = sending(t);
   const ws = open(); await ws.load();
   const info = (key: string, value: any) => peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "session_info_update", _meta: { [key]: value } } });
-  for (const id of ["q1", "q2"]) info(Accepted.key, { messageId: id, origin: { kind: "agent", agentId: "b", sessionId: "sb" }, content: [{ type: "text", text: id }] });
-  info(MessageDelivery.key, { messageId: "q1", state: "queued", isHead: true, canCancel: true, canSendNow: true, targetTurnId: "turn" });
-  info(MessageDelivery.key, { messageId: "q2", state: "queued", isHead: false, canCancel: true, canSendNow: false, targetTurnId: "turn" });
+  for (const id of ["q1", "q2"]) info(Accepted.key, { messageId: id, origin: { kind: "user" }, content: [{ type: "text", text: id }] });
+  info(MessageDelivery.key, { messageId: "q1", state: "sending", canCancel: false });
+  info(MessageDelivery.key, { messageId: "q2", state: "waiting", canCancel: true });
+  const entry = async (id: string) => inputs(await ws.load()).find((e: any) => e.id === id);
+  assert.deepEqual([(await entry("s:q1")).delivery, (await entry("s:q1")).canCancel], ["sending", false]);
+  assert.deepEqual([(await entry("s:q2")).delivery, (await entry("s:q2")).canCancel], ["waiting", true]);
   const calls: any[] = [];
-  peer.requests.set(MessageDelivery.sendNow, p => { calls.push(p); return {}; });
   peer.requests.set(MessageDelivery.cancel, p => { calls.push(p); return {}; });
-  await assert.rejects(ws.sendMessageNow("a", "s:q2"), /queue head/);
-  await ws.sendMessageNow("a", "s:q1");
-  assert.deepEqual(calls[0], { sessionId: "s", messageId: "q1", targetTurnId: "turn" });
-  info(MessageDelivery.key, { messageId: "q1", state: "sending", isHead: false, canCancel: false, canSendNow: false });
   await assert.rejects(ws.cancelMessage("a", "s:q1"), /no longer queued/);
   await ws.cancelMessage("a", "s:q2");
-  assert.equal(calls[1].messageId, "q2");
-  info(Discarded.key, { messageId: "q2", origin: { kind: "agent", agentId: "b", sessionId: "sb" }, content: [], reason: "interrupted" });
-  const interrupted = inputs(await ws.load()).find((e: any) => e.id === "s:q2");
+  assert.deepEqual(calls, [{ sessionId: "s", messageId: "q2" }]);
+  info(Discarded.key, { messageId: "q2", origin: { kind: "user" }, content: [], reason: "interrupted" });
+  const interrupted = await entry("s:q2");
   assert.equal(interrupted.discarded, true);
   assert.equal(interrupted.content[0].text, "q2");
   ws.close();
