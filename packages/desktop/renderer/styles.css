@@ -310,10 +310,7 @@ body:not(.no-workspace) .welcome { display: none; }
 .turn-activity::before { content: attr(aria-label); overflow: hidden; text-overflow: ellipsis; }
 .turn-activity::after { content: attr(data-elapsed); flex: none; white-space: pre; }
 @keyframes cursor-blink { 0%, 100% { --turn-cursor-opacity: 1; } 50% { --turn-cursor-opacity: 0; } }
-.output[data-off-turn] { border: 1px dashed var(--line); border-radius: var(--radius); padding: var(--space-3); color: var(--ink-2); }
-.run-label, .run-end { font-size: var(--text-sm); color: var(--ink-3); }
-.run-label { margin-bottom: var(--space-2); }
-.run-end { margin-top: var(--space-2); }
+.run-end { margin-top: var(--space-2); font-size: var(--text-sm); color: var(--ink-3); }
 
 .tool { font: var(--text-sm) / var(--leading) var(--sans); color: var(--ink-3); min-width: 0; }
 .tool > summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-sm); cursor: pointer; list-style: none; }

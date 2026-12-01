@@ -634,12 +634,12 @@ function entryNode(agentId, entry, view) {
       contentView([{ type: "text", text: entry.markdown }], openLink));
   }
   if (entry.kind === "output") {
-    const offTurn = entry.run?.turnId === null;
-    const notification = entry.runOrigin === "task-notification" || entry.runOrigin?.kind === "task-notification";
-    return h("div", { ...base, "data-off-turn": offTurn },
-      offTurn && h("div", { class: "run-label" }, t("entry.run.offTurn")),
+    // 回合外的输出和普通回复一样显示；只有后台任务完成唤醒的，结尾注明起因。
+    const notification = entry.run?.turnId === null && !!entry.stopReason &&
+      (entry.runOrigin === "task-notification" || entry.runOrigin?.kind === "task-notification");
+    return h("div", base,
       contentView(entry.content, openLink),
-      offTurn && entry.stopReason && h("div", { class: "run-end" }, t(notification ? "entry.run.notification" : "entry.run.ended")));
+      notification && h("div", { class: "run-end" }, t("entry.run.notification")));
   }
   if (entry.kind === "error") return h("div", base, entry.text);
   // 上下文的边界：对话记录都还在，分隔线告诉用户模型从哪里起看不到上面的内容。
