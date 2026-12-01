@@ -355,8 +355,6 @@ body:not(.no-workspace) .welcome { display: none; }
 .background-kind { flex: none; padding: 0 var(--space-1); border-radius: var(--radius-xs); background: var(--wash); color: var(--ink-3); }
 .background-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .background-error { flex-basis: 100%; color: var(--danger); }
-.background-badge { flex: none; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; display: grid; place-items: center; border: 1px dashed var(--ink-3); border-radius: 8px; color: var(--ink-3); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.background-badge[data-asking="true"] { border: 0; background: var(--warn); color: var(--paper); }
 .permission-origin { color: var(--ink-3); }
 .ask-stack { flex: 0 1 auto; min-height: 0; max-height: 45%; overflow-y: auto; display: flex; flex-direction: column; }
 .ask-panel { flex: none; display: flex; flex-direction: column; gap: var(--space-2); margin: 0 var(--space-5) var(--space-2); padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4); max-width: 760px; width: calc(100% - 40px); align-self: center; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); font-size: var(--text-md); line-height: var(--leading-tight); outline: 0; }
