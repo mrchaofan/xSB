@@ -7,10 +7,14 @@ import type { ContentBlock } from "@xsb/protocol";
 import { backendLimits } from "./config.ts";
 import { DIR, type Paths } from "./paths.ts";
 
+/**
+ * The backend refused the context as too long. Claude says "Prompt is too long"; Codex marks it
+ * `codexErrorInfo: "contextWindowExceeded"` and says it "ran out of room in the model's context window".
+ */
 export function contextOverflow(error: unknown): boolean {
-  const kind = (error as { data?: { errorKind?: string } } | null)?.data?.errorKind;
-  return kind === "context_length_exceeded" || kind === "prompt_too_long" ||
-    /\bprompt is too long\b|\bcontext (?:window|length)(?: is)? (?:exceeded|too (?:long|large))\b|\bmaximum context length\b/i.test(errorMessage(error));
+  const data = (error as { data?: { errorKind?: string; codexErrorInfo?: unknown } } | null)?.data;
+  return data?.errorKind === "context_length_exceeded" || data?.errorKind === "prompt_too_long" || data?.codexErrorInfo === "contextWindowExceeded" ||
+    /\bprompt is too long\b|\bcontext (?:window|length)(?: is)? (?:exceeded|too (?:long|large))\b|\bmaximum context length\b|\bran out of room in the model's context window\b/i.test(errorMessage(error));
 }
 
 /** Conservative estimate, not a claim about the backend tokenizer. Images have a separate allowance. */

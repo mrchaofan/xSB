@@ -857,6 +857,27 @@ let refusedId: string;
   assert.equal(hub.session(resumed).rec.contextHandoffPending, undefined);
   console.log("ok 43 pending handoffs and selected model survive restart");
 }
+// A long conversation is renewed only past 80% of the window its backend reported, and a restart renews nothing:
+// the window is kept with the usage, and one a record lacks is learned from the first response, not guessed.
+for (const window of [true, false]) {
+  const session = await create("mock");
+  await prompt(session.id, "!usage 600000\n!say LONG");
+  await idle(session.agentId);
+  assert.equal(session.rec.renew, undefined, "600K of a 1M window is no renewal");
+  assert.equal(session.rec.contextSize, 1_000_000);
+  const backendId = session.rec.backendSessionId;
+  if (!window) session.save({ contextSize: undefined });
+  await hub.shutdown(); conn.close();
+  hub = new Hub(project); await hub.start(); conn = await connect();
+  await conn.request("session/resume", { sessionId: session.id });
+  await prompt(session.id, "!say AFTER-RESTART");
+  const rec = hub.session(session.id).rec;
+  assert.equal(rec.backendSessionId, backendId, "the first turn after a restart goes on in the same backend session");
+  assert.equal(rec.renew, undefined);
+  const kinds = hub.state.store.read(Paths.transcript(session.agentId, session.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  assert.deepEqual(kinds, [], "no boundary");
+}
+console.log("ok renewal needs a reported window, and a restart renews nothing");
 
 // 43b. A new conversation's backend session is opened for its settings and given nothing: one that cannot be resumed
 // is replaced without a boundary, keeping the settings chosen. One that was given input and cannot be resumed says so.

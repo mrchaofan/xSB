@@ -178,7 +178,7 @@
     }));
   }
   const row = (rows) => rows.map(([name, d, min, max]) => ({ name, default: d, min, max, value: undefined }));
-  const backendRows = () => row([["sessionTokens", 150000, 10000, 2000000], ["promptTokens", 32000, 4000, 2000000], ["contextReserveTokens", 8192, 1024, 200000],
+  const backendRows = () => row([["sessionTokens", 2000000, 10000, 2000000], ["promptTokens", 32000, 4000, 2000000], ["contextReserveTokens", 8192, 1024, 200000],
     ["toolOutputTokens", 4000, 500, 200000], ["contextRecoveryAttempts", 1, 0, 3]]);
   const limits = { backends: { claude: backendRows(), codex: backendRows() } };
   let projectLanguage = language;

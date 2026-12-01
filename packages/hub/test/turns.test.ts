@@ -209,6 +209,20 @@ test("submit rechecks a provider steer after the enclosing transaction commits",
   idle(); await settle();
 });
 
+test("a Codex context refusal, shown as text before its error, recovers like Claude's", async (t) => {
+  const { session, state, A, B, give, settle } = setup(t);
+  const task = give(A, B, "too much context for codex"); await settle();
+  const prior = session.rec.backendSessionId!;
+  const said = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.";
+  session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: said + "\n\n" } });
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error", data: { message: said, codexErrorInfo: "contextWindowExceeded" } } });
+  await settle();
+  assert.equal(session.busy, true, "the input is given again in a new backend session");
+  assert.notEqual(session.rec.backendSessionId, prior);
+  assert.equal(session.rec.contextRecovery?.attempts, 1);
+  assert.equal(state.tasks.get(task.id)!.status, "running");
+});
+
 test("context refusal recovers the same task without publishing a terminal result, and records the attempt", async (t) => {
   const { session, state, hub, A, B, give, settle, effects } = setup(t);
   const task = give(A, B, "too much context"); await settle();
@@ -302,6 +316,26 @@ test("reported context windows reserve headroom below the configured token limit
   assert.equal(session.rec.backendSessionId, undefined);
   assert.equal(session.rec.renew, true);
   assert.equal(session.rec.used, undefined);
+});
+
+test("renewal waits for a reported window and then renews at 80% of it, or at a lower sessionTokens", async (t) => {
+  const { session, hub, A, B, give, settle, idle } = setup(t);
+  const turn = async (used: number, size?: number) => {
+    give(A, B, `uses ${used}`); await settle();
+    session.onBackendUpdate({ sessionUpdate: "usage_update", used, ...(size ? { size } : {}) });
+    idle(); await settle();
+  };
+  const policy = contextPolicy("mock");
+  await turn(500_000);
+  assert.equal(session.rec.renew, undefined, "no window reported: no renewal on a guess");
+  await turn(376_843, 1_000_000);
+  assert.equal(session.rec.renew, undefined, "a 1M window is not renewed at 376K");
+  await turn(820_000, 1_000_000);
+  assert.equal(session.rec.renew, true, "80% of the reported window renews");
+
+  hub.policy = () => ({ ...policy, sessionTokens: 200_000 });
+  await turn(210_000, 1_000_000);
+  assert.equal(session.rec.renew, true, "a sessionTokens the user lowered caps a larger window");
 });
 
 test("unrelated backend failures retain the conversation", async (t) => {

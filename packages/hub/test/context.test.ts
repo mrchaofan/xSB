@@ -37,6 +37,11 @@ test("context estimates cover aggregate inputs and treat images independently of
   assert.equal(contentTokens([text, text]), 1000);
   assert.ok(contentTokens([{ type: "image", data: "a", mimeType: "image/png" }]) > contentTokens([text]));
   assert.ok(contextOverflow({ message: "ignored", data: { errorKind: "context_length_exceeded" } }));
+  assert.ok(contextOverflow(new Error("Internal error: Prompt is too long")), "Claude");
+  assert.ok(contextOverflow({ message: "Internal error", data: { message: "x", codexErrorInfo: "contextWindowExceeded" } }), "Codex, structured");
+  assert.ok(contextOverflow("Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."), "Codex, as text");
+  assert.ok(contextOverflow(new Error("context window exceeded")));
+  assert.equal(contextOverflow({ message: "Internal error", data: { codexErrorInfo: "usageLimitExceeded" } }), false);
   assert.equal(contextOverflow(new Error("Invalid request: unsupported option")), false);
   assert.equal(contextOverflow(new Error("Rate limit exceeded")), false);
 });

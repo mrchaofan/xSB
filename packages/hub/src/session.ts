@@ -736,8 +736,14 @@ export class LiveSession {
     this.save({ backendSessionId: undefined, renew: true, used: undefined, contextSize: undefined });
   }
 
+  /**
+   * Where the conversation goes on in a new backend session: 80% of the window its backend reported, never a guess. A
+   * window not reported yet (a new backend session, which holds little, or a model just switched) renews nothing; its
+   * first response reports it. `sessionTokens`, if the user lowered it, and a limit learned from a refusal cap it.
+   */
   private contextLimit(): number {
-    return Math.min(this.hub.policy(this.agentId).sessionTokens, this.rec.contextRenewAt ?? Infinity, this.contextSize === undefined ? Infinity : this.contextSize * 0.8);
+    const window = this.contextSize === undefined ? Infinity : this.contextSize * 0.8;
+    return Math.min(window, this.hub.policy(this.agentId).sessionTokens, this.rec.contextRenewAt ?? Infinity);
   }
 
   private async restoreConfig(backend: Backend, sessionId: string) {
