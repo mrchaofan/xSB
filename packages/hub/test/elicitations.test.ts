@@ -122,7 +122,8 @@ test("an approval settled by another attached client withdraws the original card
     (error: any) => error.data?.reason === "archive_busy");
   choose!();
   await until(() => signal!.aborted && !session.busy);
-  assert.ok(updates.some(u => u.content?.text?.includes("perm: selected yes")));
+  // The client can receive the result after the Hub has settled the turn.
+  await until(() => updates.some(u => u.content?.text?.includes("perm: selected yes")));
 });
 
 for (const backend of ["claude", "codex"]) test(`${backend} questions return on their ACP request and keep the same turn`, async t => {
