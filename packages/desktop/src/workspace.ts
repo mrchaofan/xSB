@@ -40,7 +40,13 @@ export type Notice = { agentId: string; name: string; kind: "done" | "failed" | 
 type Notify = (notice: Notice) => void;
 type Tool = Extract<Entry, { kind: "tool" }>;
 
-const TOOL_STATUS: Record<string, Tool["status"]> = { completed: "done", failed: "failed", cancelled: "failed" };
+const TOOL_STATUS = new Map<string, Tool["status"]>([
+  ["pending", "pending"], ["in_progress", "running"], ["paused", "paused"],
+  ["completed", "done"], ["failed", "failed"], ["cancelled", "failed"],
+]);
+const TOOL_ACTIVITY: Partial<Record<Tool["status"], Activity["kind"]>> = {
+  pending: "preparing", running: "tool", paused: "toolPaused", unknown: "toolUnknown",
+};
 
 export class Workspace {
   readonly paths: Paths;
@@ -81,14 +87,15 @@ export class Workspace {
   private pending = new Set<string>();
   /** Agent id -> what it is doing, while it has a turn running, and the tool calls of it that have not ended. */
   private activities = new Map<string, Activity>();
-  private tools = new Map<string, Set<string>>();
+  private tools = new Map<string, Map<string, Activity>>();
   private terminalViews = new TerminalViews();
   private backgroundTools = new Map<string, Set<string>>();
   /** Entry id -> how to answer the permission request it shows. */
   private asking = new Map<string, { agentId: string; entry: Extract<Entry, { kind: "permission" }>; request: PermissionRequest; answer: (r: PermissionResponse) => void }>();
   private seq = 0;
   private nativeQuestions = new Map<string, { agentId: string; form: ReturnType<typeof elicitationForm>; entry: Extract<Entry, { kind: "question" }>; answer: (r: ElicitationResponse) => void }>();
-  private replaying = false;
+  private replaying: false | "history" | "foreground" = false;
+  private initialWaiting = new WeakSet<Activity>();
   private historyUpdates = new Map<string, SessionUpdate[]>();
   private historyCursors = new Map<string, number | null>();
   private deferredHistory = new Set<string>();
@@ -132,7 +139,7 @@ export class Workspace {
     void conn.closed.then(() => this.left || this.onHubGone(emit));
     conn.onNotification("session/update", (p) => this.onUpdate(p.sessionId, p.update));
     conn.onNotification(SessionControls.update, ({agentId, controls}) => {
-      if (Array.isArray(controls.background)) this.backgroundTools.set(agentId, new Set(controls.background.map((b: any) => b.toolCallId ?? b.terminalId).filter(Boolean)));
+      this.setBackgroundTools(agentId, controls.background);
       this.emit({agentId, controls});
     });
     conn.onNotification(Agents.update, (p) => this.onAgent(p.agent));
@@ -301,6 +308,7 @@ export class Workspace {
       this.finishTools(agent.id);
     } else if (!this.activities.has(agent.id)) {
       this.does(agent.id, "waiting"); // a turn began: nothing has come back yet
+      this.initialWaiting.add(this.activities.get(agent.id)!);
     }
     this.emit({ agent });
   }
@@ -345,7 +353,7 @@ export class Workspace {
     // Invalidate a pending history page too: it must not restore a removed agent.
     this.agentVersions.set(id, (this.agentVersions.get(id) ?? 0) + 1);
     for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) this.sessionAgent.delete(sessionId);
-    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.tools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
+    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.tools, this.backgroundTools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
     this.emit({ removedAgent: id });
   }
 
@@ -403,10 +411,25 @@ export class Workspace {
     this.growing.delete(agentId);
     if (this.historyCursors.get(agentId) != null) this.historyTurns.set(agentId, new Map());
     else this.historyTurns.delete(agentId);
-    this.replaying = true;
+    const agent = this.agents.get(agentId);
+    const updates = this.historyUpdates.get(agentId) ?? [];
+    const run = agent?.currentTurnId && agent.state !== "idle" ? updates.findLast(update => {
+      const run = update._meta?.[RunExt.key] as RunUpdate | undefined;
+      // Late results of earlier runs retain their idle attribution.
+      return run && run.turnId === agent.currentTurnId && (run.state === "running" || update.sessionUpdate === "session_info_update");
+    })?._meta?.[RunExt.key] as RunUpdate | undefined : undefined;
+    const live = this.activities.get(agentId), liveTools = this.tools.get(agentId);
+    if (run?.state === "running") {
+      this.activities.delete(agentId);
+      this.tools.delete(agentId);
+    }
+    this.replaying = "history";
     try {
-      const sessionId = this.agents.get(agentId)?.mainSessionId;
-      if (sessionId) for (const update of this.historyUpdates.get(agentId) ?? []) this.onUpdate(sessionId, update);
+      if (agent?.mainSessionId) for (const update of updates) {
+        const owner = update._meta?.[RunExt.key] as RunUpdate | undefined;
+        this.replaying = run?.state === "running" && owner?.id === run.id && owner.turnId === run.turnId && owner.state === "running" ? "foreground" : "history";
+        this.onUpdate(agent.mainSessionId, update);
+      }
       // A long-lived async form's opening record can precede the loaded history page.
       for (const pending of this.nativeQuestions.values()) if (pending.agentId === agentId) this.put(agentId, pending.entry);
       for (const entry of local) {
@@ -416,7 +439,35 @@ export class Workspace {
         this.settle(agentId);
         this.finishTools(agentId);
       }
-    } finally { this.replaying = false; }
+    } finally {
+      this.replaying = false;
+      if (run?.state === "running") {
+        let replayed = this.activities.get(agentId);
+        const tools = this.tools.get(agentId) ?? new Map<string, Activity>();
+        let useReplay = !live || this.initialWaiting.has(live);
+        for (const [id, observed] of liveTools ?? []) {
+          const recovered = tools.get(id);
+          if (!recovered) {
+            const card = this.transcripts.get(agentId)?.find(entry => entry.id === id);
+            if (card?.kind === "tool" && card.turnId === undefined && TOOL_ACTIVITY[card.status]) {
+              tools.set(id, observed); // Live updates from older backends may have no run attribution.
+              continue;
+            }
+          } else if (recovered.kind === observed.kind) {
+            const phase = recovered.detail === observed.detail ? observed : { ...recovered, since: observed.since };
+            tools.set(id, phase);
+            if (replayed === recovered) replayed = phase;
+          }
+          if (observed === live) useReplay = true;
+        }
+        if (tools.size) this.tools.set(agentId, tools);
+        if (live) this.activities.set(agentId, live);
+        else this.activities.delete(agentId);
+        // A sparse live patch may only gain its tool phase and title once its earlier history arrives.
+        // A real-time model reply or wait still takes precedence over the replay.
+        if (useReplay && replayed) this.does(agentId, replayed);
+      }
+    }
   }
 
   private transcriptPage(agentId: string): TranscriptPage {
@@ -493,27 +544,67 @@ export class Workspace {
     if (!entries.size) this.growing.delete(agentId);
   }
 
+  private setBackgroundTools(agentId: string, items?: ComposerState["background"]): void {
+    if (!Array.isArray(items)) return;
+    const ids = items.map(item => item.toolCallId ?? item.terminalId).filter((id): id is string => typeof id === "string");
+    this.backgroundTools.set(agentId, new Set(ids));
+    const sessionId = this.agents.get(agentId)?.mainSessionId;
+    if (!sessionId) return;
+    for (const id of this.tools.get(agentId)?.keys() ?? []) {
+      if (this.isBackgroundTool(agentId, sessionId, id)) this.toolActivity(agentId, id, undefined);
+    }
+  }
+
+  private isBackgroundTool(agentId: string, sessionId: string, entryId: string): boolean {
+    for (const id of this.backgroundTools.get(agentId) ?? []) {
+      if (entryId === `${sessionId}:${id}` || this.terminalViews.refers(entryId, sessionId, id)) return true;
+    }
+    return false;
+  }
+
   private finishTools(agentId: string): void {
     const sessionId = this.agents.get(agentId)?.mainSessionId;
-    const background = [...(this.backgroundTools.get(agentId) ?? [])];
     for (const entry of this.transcripts.get(agentId) ?? []) {
-      const independent = !!sessionId && background.some(id => entry.id === `${sessionId}:${id}` || this.terminalViews.refers(entry.id, sessionId, id));
-      if (entry.kind === "tool" && entry.status === "running" && !independent) this.put(agentId, { ...entry, status: "failed" });
+      if (entry.kind === "tool" && TOOL_ACTIVITY[entry.status] && !(sessionId && this.isBackgroundTool(agentId, sessionId, entry.id)))
+        this.put(agentId, { ...entry, status: "failed" });
     }
   }
 
   /** Note what an agent is doing, when that is news. `null`: its turn is over. */
-  private does(agentId: string, kind: Activity["kind"] | null, detail?: string): void {
-    if (this.replaying) return;
+  private does(agentId: string, phase: "waiting" | "thinking" | "writing" | Activity | null): void {
+    if (this.replaying === "history") return;
     const prior = this.activities.get(agentId);
-    if (kind === null) {
+    if (prior) this.initialWaiting.delete(prior);
+    if (phase === null) {
       this.tools.delete(agentId);
       if (this.activities.delete(agentId)) this.emit({ agentId, activity: null });
-    } else if (prior?.kind !== kind || prior.detail !== detail) {
-      const activity = { kind, detail, since: new Date().toISOString() };
+    } else {
+      if (typeof phase === "string" ? prior?.kind === phase : prior === phase) return;
+      const activity = typeof phase === "string" ? { kind: phase, since: new Date().toISOString() } : phase;
       this.activities.set(agentId, activity);
       this.emit({ agentId, activity });
     }
+  }
+
+  private toolActivity(agentId: string, id: string, kind: Activity["kind"] | undefined, title = "", first = false): void {
+    const open = this.tools.get(agentId) ?? new Map<string, Activity>();
+    const prior = open.get(id);
+    const shown = this.activities.get(agentId);
+    if (!kind) {
+      open.delete(id);
+      if (!open.size) this.tools.delete(agentId);
+      // A result can arrive while the model is already replying, or as the call's first event.
+      if ((prior && shown === prior) || (first && !open.size)) this.does(agentId, [...open.values()].at(-1) ?? "waiting");
+      return;
+    }
+    const detail = title.replace(/\s+/g, " ").slice(0, 120);
+    if (prior?.kind === kind && prior.detail === detail) return;
+    const started = prior?.kind !== kind;
+    const activity = { kind, detail, since: started ? new Date().toISOString() : prior.since };
+    if (started) open.delete(id); // New phases go last; a title patch keeps the call's place and clock.
+    open.set(id, activity);
+    this.tools.set(agentId, open);
+    if (started || shown === prior) this.does(agentId, activity);
   }
 
   private onUpdate(sessionId: string, event: SessionUpdate): void {
@@ -525,7 +616,7 @@ export class Workspace {
     if (!this.replaying) this.historyUpdates.get(agentId)?.push(update);
     if (update.sessionUpdate === "state_update") {
       if (this.replaying) return;
-      if (Array.isArray(update.background)) this.backgroundTools.set(agentId, new Set(update.background.map((b: any) => b.toolCallId ?? b.terminalId).filter(Boolean)));
+      this.setBackgroundTools(agentId, update.background);
       const agent = this.agents.get(agentId);
       if (update.state === "idle") {
         this.settle(agentId);
@@ -643,6 +734,7 @@ export class Workspace {
       return;
     }
     if (update.sessionUpdate === "agent_message_chunk") {
+      if (update.content?.type === "text" && update.content.text === "") return;
       if (!offTurn && run?.state !== "idle") this.does(agentId, "writing");
       const entries = this.growing.get(agentId) ?? new Map<string, Extract<Entry, { kind: "output" }>>();
       const key = run ? JSON.stringify([run.id, run.turnId]) : "legacy";
@@ -673,9 +765,10 @@ export class Workspace {
         if (tool) this.put(agentId, { ...tool, terminalOutput: this.terminalViews.read(id) });
       }
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      this.settle(agentId, run?.id);
       const id = `${sessionId}:${update.toolCallId}`;
       const prior = this.transcripts.get(agentId)!.find((e): e is Tool & { id: string } => e.id === id);
+      // Only a new card splits the reply. Later patches update that card in place.
+      if (!prior) this.settle(agentId, run?.id);
       const directory = this.agents.get(agentId)?.workspace ?? this.paths.project;
       const fileUri = (target: string) => pathToFileURL(this.paths.resolveStored(path.resolve(directory, target))).href;
       const changes = update.content === undefined ? prior?.changes : fileChanges(update.content).map(change => ({ ...change, uri: fileUri(change.path) }));
@@ -685,8 +778,8 @@ export class Workspace {
       const imagePath = update.rawOutput === undefined ? prior?.imagePath : update.rawOutput?.savedPath;
       const savedPath = imagePath ?? (changes?.length ? undefined : fileEditPath(name, input));
       const savedFile = typeof savedPath === "string" && savedPath ? { path: savedPath, uri: fileUri(savedPath) } : undefined;
-      const title = update.title ?? prior?.title ?? update.name ?? "";
-      const status = update.status === undefined ? prior?.status ?? "running" : TOOL_STATUS[update.status] ?? "running";
+      const title = update.title === undefined ? prior?.title ?? name ?? "" : update.title ?? "";
+      const status = update.status === undefined ? prior?.status ?? "pending" : TOOL_STATUS.get(update.status ?? "pending") ?? "unknown";
       const toolKind = update.kind ?? prior?.toolKind;
       this.put(agentId, { id, kind: "tool", turnId: run ? run.turnId : prior?.turnId, title, status, toolKind, changes, savedFile, imagePath, name, input,
         output: update.output ?? update.rawOutput ?? update.content ?? prior?.output,
@@ -702,14 +795,10 @@ export class Workspace {
         const owner = this.sessionOwner(agentId);
         if (owner) this.emit({ filesChanged: owner });
       }
-      if (offTurn || run?.state === "idle") return;
-      // While any tool call is open the agent is running tools; once the last one ends, its model reads the results.
-      const open = this.tools.get(agentId) ?? new Set<string>();
-      this.tools.set(agentId, open);
-      if (status === "running") open.add(id);
-      else open.delete(id);
-      if (status === "running") this.does(agentId, "tool", title.replace(/\s+/g, " ").slice(0, 120));
-      else if (!open.size) this.does(agentId, "waiting");
+      if (this.replaying !== "history" && !offTurn && run?.state !== "idle") {
+        const background = this.isBackgroundTool(agentId, sessionId, id);
+        this.toolActivity(agentId, id, background ? undefined : TOOL_ACTIVITY[status], title || name || "", !prior && !background);
+      }
     }
   }
 

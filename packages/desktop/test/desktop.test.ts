@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PassThrough } from "node:stream";
 import { Paths } from "@xsb/hub";
-import { Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, Tasks } from "@xsb/protocol";
+import { Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, SessionControls, Tasks } from "@xsb/protocol";
 import { address } from "../src/address.ts";
 import { Driven } from "../src/browser.ts";
 import { holdDebugger, injectedCommand, installInputGuard } from "../src/page-input.ts";
@@ -92,6 +92,136 @@ test("tool status patches retain input/output and the original tool description"
   assert.deepEqual(tool.input, { paths: ["a.ts"] });
   assert.deepEqual(tool.output, { count: 1 });
   ws.close();
+});
+
+test("a pending tool can return before any execution update and late result patches leave the reply streaming", async t => {
+  const peer = new Peer(); snapshot(peer, [agent("a")]);
+  const ws = workspace(peer); t.after(() => ws.close());
+  await ws.load(); ws["sessionAgent"].set("s", "a");
+  t.mock.timers.enable({ apis: ["Date"] });
+  const emit = update => peer.emit("session/update", { sessionId: "s", update });
+  const finish = fields => emit({ sessionUpdate: "tool_call_update", toolCallId: "finish", ...fields });
+  const reply = text => emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const activity = () => ws["activities"].get("a");
+  const tool = () => ws["transcripts"].get("a").find(entry => entry.kind === "tool");
+
+  finish({ title: "workflow: finish", status: "pending", rawInput: {} });
+  assert.equal(tool().status, "pending");
+  assert.equal(activity()?.kind, "preparing");
+  const since = activity().since;
+  t.mock.timers.tick(79_000);
+  finish({ rawInput: { output: "Itinerary" } });
+  assert.equal(tool().status, "pending");
+  assert.equal(activity().kind, "preparing");
+  assert.equal(activity().since, since);
+
+  finish({ status: "completed", rawOutput: { accepted: true } });
+  assert.equal(tool().status, "done");
+  assert.equal(activity().kind, "waiting");
+  reply("");
+  assert.equal(activity().kind, "waiting");
+  reply("Trip ");
+  const writing = activity();
+  assert.equal(writing.kind, "writing");
+  t.mock.timers.tick(1000);
+  finish({ rawOutput: { accepted: true, id: "plan" } });
+  finish({ status: "completed" });
+  assert.deepEqual(tool().output, { accepted: true, id: "plan" });
+  assert.deepEqual(activity(), writing);
+  reply("ready.");
+  const outputs = ws["transcripts"].get("a").filter(entry => entry.kind === "output");
+  assert.equal(outputs.length, 1);
+  assert.deepEqual(outputs[0].content, [{ type: "text", text: "Trip ready." }]);
+  assert.equal(outputs[0].streaming, true);
+});
+
+test("finishing one parallel tool displays the other until the model starts replying", async t => {
+  const peer = new Peer(); snapshot(peer, [agent("a")]);
+  const ws = workspace(peer); t.after(() => ws.close());
+  await ws.load(); ws["sessionAgent"].set("s", "a");
+  t.mock.timers.enable({ apis: ["Date"] });
+  const emit = update => peer.emit("session/update", { sessionId: "s", update });
+  const tool = (toolCallId, fields) => emit({ sessionUpdate: "tool_call_update", toolCallId, ...fields });
+  const activity = () => ws["activities"].get("a");
+  const timetable = () => ws["transcripts"].get("a").find(entry => entry.id === "s:a");
+
+  tool("a", { title: "Read timetable" });
+  assert.equal(timetable().status, "pending");
+  assert.equal(activity().kind, "preparing");
+  tool("a", { status: "in_progress" });
+  tool("a", { status: "paused" });
+  assert.equal(timetable().status, "paused");
+  assert.equal(activity().kind, "toolPaused");
+  t.mock.timers.tick(1000);
+  tool("a", { status: "in_progress" });
+  assert.equal(timetable().status, "running");
+  assert.equal(activity().kind, "tool");
+  const resumed = activity().since;
+  t.mock.timers.tick(2000);
+  tool("b", { title: "Read map", status: "in_progress" });
+  assert.equal(activity().detail, "Read map");
+  t.mock.timers.tick(3000);
+  tool("b", { status: "completed" });
+  assert.equal(activity().kind, "tool");
+  assert.equal(activity().detail, "Read timetable");
+  assert.equal(activity().since, resumed);
+
+  emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Found it." } });
+  tool("a", { status: "completed" });
+  assert.equal(activity().kind, "writing");
+  assert.equal(ws["transcripts"].get("a").find(entry => entry.kind === "output").streaming, true);
+});
+
+test("opening history recovers the active run's parallel tools and preserves live activity", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const worker = { ...agent("a"), mainSessionId: "s", state: "running", currentTurnId: "turn" };
+  const run = { id: "run", turnId: "turn", state: "running" };
+  const tool = (toolCallId, status, owner = run) => ({ sessionUpdate: "tool_call_update", toolCallId,
+    title: toolCallId, status, _meta: { [RunExt.key]: owner } });
+  const older = { ...run, id: "ended" };
+  const updates = [
+    tool("Previous turn", "pending", { ...run, turnId: "previous" }),
+    tool("Ended run", "in_progress", older),
+    { sessionUpdate: "session_info_update", _meta: { [RunExt.key]: { ...older, state: "idle" } } },
+    tool("Timetable", "in_progress"),
+    tool("Autonomous", "in_progress", { ...run, id: "autonomous", turnId: null }),
+    tool("Ended run", "completed", { ...older, state: "idle" }),
+  ];
+  for (const live of ["initial", "tool", "writing", "waiting", "sparse"]) {
+    const peer = new Peer(), events = [];
+    snapshot(peer, [worker]);
+    peer.requests.set(History.page, ({ before }) => before === undefined
+      ? { agent: worker, updates: [], cursor: 10, deferred: true }
+      : { agent: worker, updates, cursor: null });
+    const ws = new Workspace(new Paths("/tmp/xsb-open-tools"), peer, String, event => events.push(event), () => {});
+    t.after(() => ws.close());
+    await ws.load();
+    const emit = update => peer.emit("session/update", { sessionId: "s", update });
+    const activity = () => ws["activities"].get("a");
+    if (live === "tool") emit(tool("Map", "in_progress"));
+    if (live === "writing") emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Found a route." }, _meta: { [RunExt.key]: run } });
+    if (live === "waiting") emit(tool("Previous result", "completed"));
+    if (live === "sparse") emit({ ...tool("Timetable", undefined), title: "Updated timetable", rawInput: { day: "Monday" } });
+    const before = activity();
+    t.mock.timers.tick(1000);
+    await ws.history("a", true);
+    if (live === "initial") {
+      assert.equal(activity().detail, "Timetable");
+      assert.equal(events.filter(event => event.activity).at(-1).activity, activity());
+    } else if (live === "sparse") {
+      assert.equal(before.kind, "preparing");
+      assert.equal(activity().kind, "tool");
+      assert.equal(activity().detail, "Updated timetable");
+      assert.notEqual(activity().since, before.since);
+    } else {
+      assert.equal(activity(), before, live);
+    }
+    if (live !== "tool") emit(tool("Map", "in_progress"));
+    emit(tool("Map", "completed"));
+    assert.equal(activity().detail, live === "sparse" ? "Updated timetable" : "Timetable");
+    emit(tool("Timetable", "completed"));
+    assert.equal(activity().kind, "waiting", "only the current run has foreground tools");
+  }
 });
 
 test("successful backend file operations and saved images are linked by call ID without treating reads as edits", async () => {
@@ -366,13 +496,14 @@ test("idle after an abnormal end clears waiting, streaming output and unfinished
   ws["sessionAgent"].set("s", "a");
   peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "state_update", state: "running" } });
   peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "c", status: "in_progress" } });
+  peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "pending", status: "pending" } });
   peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } } });
   peer.emit("session/update", { sessionId: "s", update: { sessionUpdate: "state_update", state: "idle", stopReason: "error" } });
   assert.deepEqual(ws.working(), []);
   assert.equal(ws["activities"].has("a"), false);
   assert.equal(ws["agents"].get("a").state, "idle");
   assert.equal(ws["transcripts"].get("a").find(e => e.kind === "output").streaming, false);
-  assert.equal(ws["transcripts"].get("a").find(e => e.kind === "tool").status, "failed");
+  assert.deepEqual(ws["transcripts"].get("a").filter(e => e.kind === "tool").map(e => e.status), ["failed", "failed"]);
   ws.close();
 });
 
@@ -837,6 +968,29 @@ test("idle does not fail background tool cards, including opaque terminal IDs di
   assert.equal(tool.status, "running");
   assert.equal(ws["activities"].get("a"), undefined);
   ws.close();
+});
+
+test("a tool moved to the background leaves foreground activity while its card still receives updates", async t => {
+  const peer = new Peer(), a = { ...agent("a"), state: "running", mainSessionId: "s" };
+  snapshot(peer, [a]);
+  peer.requests.set(History.page, () => ({ agent: a, updates: [], cursor: null }));
+  const ws = workspace(peer); t.after(() => ws.close());
+  await ws.load();
+  const emit = update => peer.emit("session/update", { sessionId: "s", update });
+  const tool = (toolCallId, fields) => emit({ sessionUpdate: "tool_call_update", toolCallId, ...fields });
+  const activity = () => ws["activities"].get("a");
+  tool("build", { title: "Build", status: "in_progress", content: [{ type: "terminal", terminalId: "shell" }] });
+  peer.emit(SessionControls.update, { agentId: "a", controls: { background: [{ type: "terminal", terminalId: "shell" }] } });
+  assert.equal(activity().kind, "waiting");
+  tool("finish", { title: "Finish", status: "pending" });
+  tool("build", { status: "paused" });
+  assert.equal(activity().detail, "Finish");
+  tool("finish", { status: "completed" });
+  assert.equal(activity().kind, "waiting");
+  emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Ready" } });
+  tool("build", { status: "completed" });
+  assert.equal(activity().kind, "writing");
+  assert.equal(ws["transcripts"].get("a").find(e => e.id === "s:build").status, "done");
 });
 
 test("queued input projects user controls and in-flight input cannot be cancelled as queued", async t => {
