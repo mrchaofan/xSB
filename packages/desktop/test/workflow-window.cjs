@@ -21,6 +21,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await create();
   const main = "#lanes .lane",
     panel = "#task-conversation .lane";
+  const visible = selector => js(q(selector) + "?.checkVisibility() ?? false");
   assert.equal(await has("#overview"), false);
   assert.equal(await js(q(main + " .context-ring") + ".dataset.known"), "false");
   await click(main + " .model-settings");
@@ -146,12 +147,15 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
     { from: "审阅", to: "完成" },
     { from: "核实资料", to: "完成" },
   ];
+  assert.ok(await visible("#side-artifacts"));
+  await click("#toggle-artifact");
+  assert.equal(await visible("#tabs"), false, "the side panel is closed before the workflow is created");
   await send(
     main,
     "!call execute " + JSON.stringify({ graphJsonl: rows.map((v) => JSON.stringify(v)).join("\n") }),
   );
   const node = name => '.dag-node[data-node="' + name + '"]';
-  await until(() => has(node("起草") + '[data-state="running"]'), "DAG");
+  await until(() => visible(node("起草") + '[data-state="running"]'), "direct execution opens the workflow graph");
   await until(() => has(node("核实资料") + '[data-state="running"]'), "parallel task running");
   // The global icon size must not clip the DAG's curved edges to a 16 × 16 viewport.
   const drawing = await js(`(() => {
@@ -175,7 +179,6 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   const nodeStop = panel + ' .task-control[data-action="stop-node"]';
   const pendingStop = '#flow-contract [data-action="stop-node"]';
   const flowStop = '#flow-heading [data-action="stop"]';
-  const visible = selector => js(q(selector) + "?.checkVisibility() ?? false");
   const mapHeight = () => js(q("#flow-map") + ".getBoundingClientRect().height");
   const divider = '#flow-divider[role="separator"][aria-controls="flow-map"]';
   const bound = name => js("Number(" + q(divider) + ".getAttribute('aria-value" + name + "'))");
@@ -353,11 +356,16 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
     { from: "Calculate", to: "Bill", bind: { cents: "/amount" } },
   ];
   const graphArgs = rows => JSON.stringify({ graphJsonl: rows.map(row => JSON.stringify(row)).join("\n") });
-  await send(main, "!call plan " + graphArgs(contracts));
   await click('#tabs .tab[data-id="workflow"] .tab-main');
-  await until(() => has(".flow-plans button:last-child"), "candidate contract plan");
-  await click(".flow-plans button:last-child");
+  await click("#flow-heading .flow-fold");
+  assert.equal(await visible("#flow-map"), false, "the previous workflow graph is folded");
+  await click('#tabs .tab[data-id="catalog"] .tab-main');
+  assert.ok(await visible("#side-artifacts"), "Files is selected when proposing the next workflow");
+  await click("#toggle-artifact");
+  assert.equal(await visible("#tabs"), false);
+  await send(main, "!call plan " + graphArgs(contracts));
   const bill = '.dag-node[data-node="Bill"]';
+  await until(() => visible('#flow-map[data-kind="candidate"] ' + bill), "a new plan reopens the side panel on its candidate graph");
   const rawContract = async () => {
     if (!(await has(".contract-raw[open]"))) await click(".contract-raw > summary");
     assert.ok(await visible(".contract-raw pre"));
@@ -386,9 +394,11 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
     { ...contracts[0], node: "ReadAmount", prompt: '!call finish {"summary":"Checked","result":{}}', schema: { ...shape({ amount: cents }), required: [] } },
     { ...contracts[1], node: "Quote" }, { from: "ReadAmount", to: "Quote", bind: { cents: "/amount" } },
   ];
+  await click('#tabs .tab[data-id="catalog"] .tab-main');
+  assert.ok(await visible("#side-artifacts"));
   await send(main, "!call execute " + graphArgs(missingAmount));
   const invalid = '.dag-node[data-node="Quote"][data-state="input_error"]';
-  await until(() => has(invalid), "binding error is visible on the blocked node");
+  await until(() => visible(invalid), "a new directly executed version switches from Files to its workflow");
   await inspectNode(invalid);
   const errorMessage = await js(q('#flow-contract [role="alert"]') + ".textContent");
   assert.ok(["ReadAmount", "/amount", "Quote", "cents"].every(field => errorMessage.includes(field)));
@@ -406,10 +416,20 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
     { from: "Plan trip", to: "End of trip" },
   ];
   const detail = part => '#flow-contract [data-part="' + part + '"]';
-  await js(`(() => { const select = document.querySelector("#flow-heading select"); select.value = ""; select.dispatchEvent(new Event("change")); })()`);
-  await send(main, "!call plan " + graphArgs(markdown));
-  await until(() => has(".flow-plans button:last-child"), "Markdown candidate");
-  await click(".flow-plans button:last-child");
+  const ownerAgent = await js(q(main) + ".dataset.agent");
+  await click('#tabs .tab[data-id="catalog"] .tab-main');
+  await click(first);
+  await click('#tabs .tab[data-id="catalog"] .tab-main');
+  const foregroundAgent = await js(q(main) + ".dataset.agent");
+  await js(`xsb.on(event => {
+    if (event.workflow?.candidate?.graph.nodes.some(node => node.node === "Plan trip")) window.travelPlanReady = true;
+  })`);
+  await js(`xsb.send(${JSON.stringify(ownerAgent)}, ${JSON.stringify([{ type: "text", text: "!call plan " + graphArgs(markdown) }])})`);
+  await untilJS("window.travelPlanReady === true", "background conversation created its workflow");
+  assert.equal(await js(q(main) + ".dataset.agent"), foregroundAgent);
+  assert.ok(await visible("#side-artifacts"), "a background workflow preserves the current conversation's Files panel");
+  await click(second);
+  await until(() => visible('#flow-map[data-kind="candidate"] ' + node("Read")), "returning to the owner opens its new workflow");
   await inspectNode(node("Read"));
   assert.match(await js(q(detail("entryInput")) + ".innerText"), /Visit two cities/);
   assert.match(await js(q(detail("candidates")) + ".innerText"), /Plan trip.*Two cities/s);
@@ -457,6 +477,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await until(() => has("#artifact-body .artifact-browser .catalog-empty"), "Files is empty before delivery");
   await send(main, "!call execute {}");
   await until(() => listed(imageName), "the open Files list receives a workflow delivery without an ACP edit or link click");
+  assert.ok(await visible("#side-artifacts"), "executing the existing plan and updating its nodes keeps the selected Files panel");
   assert.equal(await listed("costume.md"), false, "Files only includes the active conversation");
   await click('#tabs .tab[data-id="workflow"] .tab-main');
   await until(() => has(node("角色与分镜样张") + '[data-state="completed"]'), "illustration accepted");

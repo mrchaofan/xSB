@@ -24,7 +24,9 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, click, 
   const firstInput = [
     "Check both paragraphs.",
     "!say " + firstOutput,
-    update({ sessionUpdate: "tool_call_update", toolCallId: "inspect", title: toolTitle + "\n" + toolResult, status: "completed" }),
+    update({ sessionUpdate: "tool_call_update", toolCallId: "inspect", title: toolTitle, status: "pending", rawInput: {} }),
+    update({ sessionUpdate: "tool_call_update", toolCallId: "inspect", rawInput: { path: "src" } }),
+    update({ sessionUpdate: "tool_call_update", toolCallId: "inspect", title: toolTitle + "\n" + toolResult, status: "completed", rawOutput: toolResult }),
     ask,
     update({ sessionUpdate: "agent_message_chunk", messageId: "code", content: { type: "text", text: code } }),
     ask,
@@ -55,6 +57,17 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, click, 
     await until(() => has(row), "mock conversation");
     await click(row);
     await untilJS(`document.querySelector("${lane}").dataset.agent === ${JSON.stringify(agent.id)}`, "mock conversation selected");
+    // Capture brief status changes from the real IPC stream without slowing down the mock tool.
+    await js(`(() => {
+      const samples = [];
+      const entries = document.querySelector("${lane} .entries");
+      const observer = new MutationObserver(() => {
+        const card = entries.querySelector(".entry.tool");
+        if (card) samples.push([card.querySelector(".state").dataset.state, card.querySelector(".tool-status").textContent, ${label}]);
+      });
+      observer.observe(entries, { attributes: true, attributeFilter: ["aria-label"], subtree: true });
+      window.readToolActivity = () => { observer.disconnect(); return samples; };
+    })()`);
     await send(lane, firstInput);
     await until(() => has(panel), "first turn waiting after the tool");
     await untilJS(`/answer|回答/i.test(${label})`, "the cursor states that the agent needs an answer");
@@ -67,6 +80,12 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, click, 
     await until(() => has(lane + " .entry.output pre code"), "code following the tool");
     await until(() => has(panel), "first turn waiting after the code");
     await untilJS(`/answer|回答/i.test(${label})`, "the status moved to the latest output");
+    const phases = await js("window.readToolActivity()");
+    const preparing = phases.findIndex(([icon, card, hint]) => icon === "pending" && /Preparing|准备调用/.test(card)
+      && /Preparing to call|准备调用/.test(hint) && hint.includes(toolTitle));
+    const waiting = phases.findIndex(([icon, card, hint]) => icon === "done" && /Completed|已完成/.test(card) && /Waiting for the model|等待模型响应/.test(hint));
+    const replying = phases.findIndex(([icon, , hint]) => icon === "done" && /Replying|正在回复/.test(hint));
+    assert.ok(preparing >= 0 && waiting > preparing && replying > waiting, "tool preparation, result and reply: " + JSON.stringify(phases));
     assert.ok(await has(lane + " .entry.output pre code > .turn-indicator:last-child"), "the cursor and status moved into the code block");
     const selectedCode = await js(`(() => {
       const code = document.querySelector("${lane} .entry.output pre code");

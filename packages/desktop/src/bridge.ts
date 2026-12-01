@@ -35,7 +35,7 @@ export type Entry = { id: string } & (
   | { kind: "output"; content: Content; streaming?: boolean; run?: BackendRun; stopReason?: string; runOrigin?: unknown }
   /** A source published this readable entry directly to the conversation. */
   | { kind: "publication"; source: ConversationEntry["source"]; markdown: string; withdrawn?: true }
-  | { kind: "tool"; turnId?: string | null; title: string; status: "running" | "done" | "failed"; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminalOutput?: string }
+  | { kind: "tool"; turnId?: string | null; title: string; status: "pending" | "running" | "paused" | "unknown" | "done" | "failed"; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminalOutput?: string }
   | { kind: "permission"; turnId?: string; detail: string; outcome?: "allowed" | "rejected" | "cancelled" }
   /** Historical questions can be read. Only the client holding a live ACP request can submit an answer. */
   | { kind: "question"; turnId?: string; questionId: string; questions: QuestionItem[]; state: QuestionState; answers?: QuestionAnswer[]; source?: "acp"; delivery?: "async"; answerable?: boolean }
@@ -47,11 +47,11 @@ export type Entry = { id: string } & (
 export type TranscriptPage = { entries: Entry[]; cursor: number | null; partialTurnIds: string[]; deferred?: true };
 
 /**
- * What an agent is doing right now, while it has a turn running: waiting for its model to answer, thinking,
- * writing its reply, or running tools (`detail`: the one that started last). `since` is when that began.
+ * The latest foreground activity observed during the turn. A tool's `detail` names the call and
+ * `since` is when its current phase was observed, including when another parallel call finishes first.
  * An agent with no turn running has none; one that waits for the user's approval says so in its state.
  */
-export type Activity = { kind: "waiting" | "thinking" | "writing" | "tool"; detail?: string; since: string };
+export type Activity = { kind: "waiting" | "thinking" | "writing" | "preparing" | "tool" | "toolPaused" | "toolUnknown"; detail?: string; since: string };
 
 /** Metadata used to preview a file that exists on disk. */
 export type Artifact = { missing?: boolean; sessionIds?: string[]; fileUri?: string; id: string; name: string; kind: "markdown" | "html" | "image" | "video" | "text" | "unsupported"; agentId: string; path: string; url: string; updatedAt: string };

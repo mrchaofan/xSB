@@ -249,6 +249,38 @@ test("successful native file changes across a conversation survive paging, renam
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("desktop history subscribers receive legacy tool starts live and in pages, including file metadata", async t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-tool-")));
+  const home = process.env.XSB_HOME;
+  process.env.XSB_HOME = path.join(dir, "home");
+  const hub = new Hub(dir);
+  let client: Connection | undefined;
+  t.after(async () => {
+    client?.close();
+    await hub.shutdown();
+    if (home === undefined) delete process.env.XSB_HOME; else process.env.XSB_HOME = home;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await hub.start();
+  const session = hub.createConversation();
+  const socket = net.connect(hub.paths.socket("acp"));
+  await once(socket, "connect");
+  client = new Connection(socket, socket, "desktop history");
+  const live: SessionUpdate[] = [];
+  client.onNotification("session/update", ({ update }) => { if (update.toolCallId === "edit") live.push(update); });
+  await client.request("initialize", { protocolVersion: PROTOCOL_VERSION, capabilities: { _meta: { [History.capability]: {} } } });
+  await client.request("session/resume", { sessionId: session.id });
+  const start = { sessionUpdate: "tool_call", toolCallId: "edit", name: "NotebookEdit", title: "Edit notebook", status: "pending" };
+  const target = { notebook_path: "notes.ipynb" };
+  session.emit({ ...start, rawInput: { ...target, new_source: "private cell text" } });
+  const end = { sessionUpdate: "tool_call_update", toolCallId: "edit", status: "completed" };
+  session.emit(end);
+  const page = await client.request<HistoryPage>(History.page, { sessionId: session.id });
+  assert.deepEqual(live, [{ ...start, rawInput: target }, end]);
+  assert.deepEqual(page.updates.filter(u => u.toolCallId === "edit"), live);
+  assert.deepEqual(historyFiles(hub, session.id).files, [{ path: path.join(dir, "notes.ipynb"), agentId: session.agentId }]);
+});
+
 test("desktop subscribes without reading histories, pages the visible chat and receives live images as references", async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-wire-")));
   const previousHome = process.env.XSB_HOME;

@@ -31,7 +31,7 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
     return { ...update, _meta: { ...update._meta, [Discarded.key]: { ...discarded,
       content: discarded.content.map((b, index) => b.type === "image" ? block(b, original === discarded.content ? index : original.indexOf(b)) : b) } } };
   }
-  if (update.sessionUpdate === "tool_call_update") {
+  if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
     const { sessionUpdate, toolCallId, title, name, kind, status, locations, _meta } = update;
     const view: SessionUpdate = { sessionUpdate, toolCallId, title, name, kind, status, locations, _meta };
     if (update.rawInput !== undefined) view.rawInput = fileEditInput(update.rawInput) ?? null;
@@ -81,7 +81,7 @@ function sessionFiles(session: LiveSession, store: Store) {
   for (const { record, offset } of store.readBackwardEntries(file, size)) {
     if (offset < cache.bytes) break;
     const u = record.update;
-    if (u?.sessionUpdate !== "tool_call_update" || typeof u.toolCallId !== "string") continue;
+    if ((u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update") || typeof u.toolCallId !== "string") continue;
     if (u.status === undefined && u.name === undefined && u.rawInput === undefined && u.content === undefined && u.rawOutput === undefined) continue;
     tail.push({
       id: u.toolCallId, status: u.status, name: u.name,

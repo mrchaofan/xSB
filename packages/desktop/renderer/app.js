@@ -656,7 +656,7 @@ function entryNode(agentId, entry, view) {
     } },
       h("summary", { title: t("tool.details") },
         h("span", { class: "tool-chevron", "aria-hidden": "true", html: ICON.forward }),
-        h("i", { class: "state", "data-state": entry.status === "running" ? "running" : entry.status === "failed" ? "failed" : "done" }),
+        h("i", { class: "state", "data-state": entry.status }),
         h("span", { class: "tool-title" }, title), h("small", { class: "tool-status" }, t(`tool.status.${entry.status}`))), body);
     if (!changes?.length) return details;
     const files = h("div", { class: "changed-files" });
@@ -983,7 +983,19 @@ function referenceArtifact(artifact) {
 }
 $("#file-reference").onclick = () => referenceArtifact(artifactOf(state.artifactId));
 
-function sideKey() { return "xsb.side:" + JSON.stringify([state.workspace?.id ?? state.workspace?.path, rootSession()]); }
+function sideKey(sessionId = rootSession()) { return "xsb.side:" + JSON.stringify([state.workspace?.id ?? state.workspace?.path, sessionId]); }
+function showNewWorkflow(flow, version) {
+  const panel = { viewing: version, collapsed: false };
+  if (flow.sessionId === rootSession()) {
+    restoreWorkflowPanel(flow, { ...workflowPanelState(flow), ...panel });
+    revealArtifacts();
+    selectTab("workflow");
+  } else {
+    // Show the new graph when its conversation is opened.
+    const key = sideKey(flow.sessionId), saved = recall(key) ?? {};
+    remember(key, { ...saved, tab: "workflow", workflowTab: true, flow: { ...saved.flow, ...panel }, revealWorkflow: true });
+  }
+}
 function rememberSide() {
   if (!rootSession()) return;
   rememberPosition();
@@ -1009,6 +1021,7 @@ function restoreSide() {
   const open = state.tab === "workflow" ? state.workflowTab : state.tab === "catalog" ? state.catalogTab
     : state.artifactTabs.some(t => t.id === state.tab) || sessionPages().some(p => p.id === state.tab);
   if (!open) state.tab = null;
+  if (state.tab === "workflow" && (saved.revealWorkflow || saved.tab === undefined)) revealArtifacts();
   renderSide();
   refreshPreview();
   if (state.tab === "catalog") $("#artifact-body").scrollTop = catalogScroll;
@@ -1106,9 +1119,14 @@ xsb.on((event) => {
     const flow = event.workflow, prior = state.workflows[flow.sessionId];
     if (fileList?.owner === flow.sessionId) fileList.dirty = true;
     state.workflows[flow.sessionId] = flow;
+    // Adopting a candidate already shown and reporting node progress keep the user's selected tab.
+    const candidate = flow.candidate?.version, previousCandidate = prior?.candidate?.version;
+    let newVersion;
+    if (candidate && candidate !== previousCandidate) newVersion = candidate;
+    else if (flow.version !== prior?.version && flow.version !== previousCandidate) newVersion = flow.version;
+    if (newVersion) showNewWorkflow(flow, newVersion);
     if (currentFlow() === flow) {
-      if ((!prior?.version && !prior?.candidate) && (flow.version || flow.candidate)) { revealArtifacts(); selectTab("workflow"); }
-      else renderSide();
+      if (!newVersion) renderSide();
       if (state.open[0]) syncLane(state.open[0]);
       for (const n of flow.nodes) if (n.agentId) syncLane(n.agentId);
       syncWorkflowRequests();
