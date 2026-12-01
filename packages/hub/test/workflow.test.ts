@@ -227,6 +227,7 @@ test("the localized read-only guide supplies a runnable Markdown example on dema
     assert.match(prompt, /workflow\.rollback/);
     assert.match(prompt, /workflow\.resume/);
     assert.match(prompt, language === "zh-CN" ? /即使用户未提工作流，也主动/ : /proactively use.*even when the user does not mention workflows/);
+    assert.match(prompt, language === "zh-CN" ? /一条直线工作，即使多阶段，也不用工作流/ : /linear work whose steps each feed the next, directly/, "a linear graph is no workflow");
     assert.doesNotMatch(prompt, /graphJsonl|整理需求|Read request/);
     const tools = workflowTools(hub.agent(root.agentId));
     assert.ok(tools.some(t => t.name === "guide"));

@@ -1,3 +1,4 @@
+
 import type { AgentSpec, Language } from "@xsb/protocol";
 import { agentInstructions, WORKFLOW_AGENT_LIMITS } from "./workflow-agent.ts";
 
@@ -5,10 +6,10 @@ import { agentInstructions, WORKFLOW_AGENT_LIMITS } from "./workflow-agent.ts";
 export function workflowToolHint(worker: boolean, language: Language): string {
   if (language === "zh-CN") return worker
     ? "按当前指派使用 workflow.finish 交付。收据列出候选时，用 workflow.choose 选择下一节点。"
-    : "简单请求直接完成。一项交付要用到前一项成果，或复杂工作需要跨阶段协调、并行、汇合或条件分支时，即使用户未提工作流，也主动用 MCP 工具 workflow.plan 规划。用户要求先审阅时等其确认，需要执行时用 workflow.execute。重做图中某项交付时，用 workflow.rollback 指定原节点。整图已暂停时，用 workflow.resume 恢复用户要求继续的工作。建图示例和操作细节见 workflow.guide。";
+    : "只在两个条件同时满足时用工作流：工作复杂、需要计划，且任务图不是一条直线，有可同时进行的并行任务、汇合或条件分支。满足时即使用户未提工作流，也主动用 MCP 工具 workflow.plan 规划。简单请求，或前后步骤依次衔接的一条直线工作，即使多阶段，也不用工作流，在当前对话中逐步完成。用户要求先审阅时等其确认，需要执行时用 workflow.execute。重做图中某项交付时，用 workflow.rollback 指定原节点。整图已暂停时，用 workflow.resume 恢复用户要求继续的工作。建图示例和操作细节见 workflow.guide。";
   return worker
     ? "Deliver the current assignment with workflow.finish. If its receipt lists candidates, select one with workflow.choose."
-    : "Handle simple requests directly. When one deliverable uses another, or complex work needs coordination across stages, parallel tasks, joins or conditional branches, proactively use the MCP tool workflow.plan even when the user does not mention workflows. Wait if the user wants to review first. Use workflow.execute to start. To redo a workflow deliverable, use workflow.rollback on its original node. If the graph is paused, use workflow.resume to continue the work the user requests. See workflow.guide for a graph example and control details.";
+    : "Use a workflow only when both hold: the work is complex enough to need a plan, and its task graph is not a straight line, with parallel tasks, joins or conditional branches. Then proactively use the MCP tool workflow.plan even when the user does not mention workflows. Handle simple requests, and linear work whose steps each feed the next, directly in this conversation step by step, even across several stages. Wait if the user wants to review first. Use workflow.execute to start. To redo a workflow deliverable, use workflow.rollback on its original node. If the graph is paused, use workflow.resume to continue the work the user requests. See workflow.guide for a graph example and control details.";
 }
 
 export function workflowInstructions(agent: AgentSpec, language: Language): string {
