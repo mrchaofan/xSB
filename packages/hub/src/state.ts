@@ -49,6 +49,11 @@ export type SessionRec = {
    * conversation so far (session.ts, `renewed`). The session stays the same.
    */
   renew?: boolean | "stopped" | "isolated" | "project_moved";
+  /**
+   * The conversation grew past its limit: before its next input the backend compacts it natively in the same backend
+   * session (`/compact`); only if that fails does it go on in a new backend session with a handoff (session.ts, `recover`).
+   */
+  compact?: boolean;
   /** How much of the backend's context window the conversation used at the end of its last turn, in tokens. */
   used?: number;
   /** Backend window and conservative renewal point, scoped to this conversation/backend. */

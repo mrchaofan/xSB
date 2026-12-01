@@ -26,6 +26,8 @@
  *   !usage <n>            report that the conversation uses n tokens of context
  *   !update <json>        emit a native ACP session update
  *   !images               emit image data retained in this backend conversation
+ *   --compact             list `compact`; a prompt "/compact" compacts the session (usage drops to 20000)
+ *   --compact-fails       list `compact`, but a prompt "/compact" ends in an error without compacting
  *
  * A prompt without directives is echoed. As ACP v2 has it, a prompt is answered with its message id once it is
  * inserted; work is reported with `state_update`. Each directive is a step, as a tool call is for a model.
@@ -45,6 +47,8 @@ import { Connection, RpcError, TurnIsolation } from "@xsb/protocol";
 type Held = { prompt: any[]; resolve: (r: { messageId: string }) => void; reject: (e: unknown) => void };
 
 type Session = {
+  /** How many times `/compact` compacted it. */
+  compacted?: number;
   id: string;
   mcp?: Connection;
   plugin?: Connection;
@@ -80,6 +84,7 @@ const flags = process.argv.slice(2);
 const steering = flags.includes("--steering");
 const plugin = flags.includes("--plugin") ? flags[flags.indexOf("--plugin") + 1] : undefined;
 let counter = 0;
+const compacts = flags.includes("--compact") || flags.includes("--compact-fails");
 let formElicitation = false;
 let rejectedContext = false;
 
@@ -341,7 +346,7 @@ conn.onRequest("initialize", (p) => {
 function config(session: Session) {
   const values = (values: string[]) => values.map(value => ({ value, name: value }));
   const model = session.model ?? "default";
-  return { configOptions: [
+  return { availableCommands: compacts ? [{ name: "compact", description: "Compact the conversation", input: null }] : [], configOptions: [
     { configId: "model", category: "model", type: "select", name: "Model", currentValue: model, options: values([...new Set(["default", "studio", model])]) },
     { configId: "effort", category: "thought_level", type: "select", name: "Reasoning", currentValue: session.effort ?? "medium", options: values(["low", "medium", "high"]) },
   ] };
@@ -378,6 +383,19 @@ conn.onRequest("session/prompt", (p) => {
     throw new RpcError(-32603, "Internal error: Prompt is too long", { errorKind: "invalid_request" });
   }
   if (flags.includes("--context-refusal-always")) throw new RpcError(-32603, "Internal error: Prompt is too long");
+  if (compacts && textOf(p.prompt).trim() === "/compact") {
+    const fails = flags.includes("--compact-fails");
+    setTimeout(() => {
+      update(session, { sessionUpdate: "state_update", state: "running" });
+      if (!fails) {
+        update(session, { sessionUpdate: "compaction_update", compactionId: `compact_${++counter}`, status: "completed" });
+        update(session, { sessionUpdate: "usage_update", used: 20000, size: 1_000_000 });
+        session.compacted = (session.compacted ?? 0) + 1;
+      }
+      update(session, { sessionUpdate: "state_update", state: "idle", stopReason: fails ? "error" : "end_turn", ...(fails ? { error: { code: -32603, message: "Compaction failed" } } : {}) });
+    }, 10);
+    return { messageId: `compact_prompt_${++counter}` };
+  }
   return new Promise((resolve, reject) => {
     if (!session.running) {
       insert(session, p.prompt, resolve);

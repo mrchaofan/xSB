@@ -176,8 +176,8 @@ export class Backend {
       .request<InitializeResponse>("initialize", {
         protocolVersion: PROTOCOL_VERSION,
         info: { name: "xsb", title: "xsb hub", version: VERSION },
-        // v2 compaction reports are standard session updates and need no client capability.
-        capabilities: { elicitation: { url: {}, form: {} }, session: { promptSuggestions: {}, commands: { skill: {} } }, ...((spec.airCompatibility ?? codex) ? { _meta: AIR_COMPATIBILITY } : {}) },
+        // codex-acp reports a compaction as `compaction_update` only to a client that says it takes them.
+        capabilities: { elicitation: { url: {}, form: {} }, session: { promptSuggestions: {}, commands: { skill: {} }, compaction: {} }, ...((spec.airCompatibility ?? codex) ? { _meta: AIR_COMPATIBILITY } : {}) },
       })
       .catch(async (e) => {
         // A process that died during startup is the real story, not the closed pipe.

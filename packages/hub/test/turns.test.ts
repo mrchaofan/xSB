@@ -66,6 +66,7 @@ function setup(t: test.TestContext, reopen?: string) {
     (session as any).ensureBackend = async () => {
       if (!(session as any).backend) {
         (session as any).backend = backend;
+        (session as any).setup = { availableCommands: [] };
         session.save({ backendSessionId: `backend-${to.agentId}-${++generation}`, renew: undefined, contextEpoch: (session.rec.contextEpoch ?? 0) + 1 });
       }
       return backend;
@@ -423,6 +424,42 @@ test("user cancellation during binding recovery cannot resume the old task", asy
   finish(); await settle();
   assert.equal(state.tasks.get(task.id)!.status, "cancelled");
   assert.equal(session.busy, false);
+});
+
+test("a refusal is compacted in the same backend session first; a user stop during compaction cancels the turn", async (t) => {
+  for (const stopping of [false, true]) {
+    const { session, state, A, B, give, settle, hub, prompts } = setup(t);
+    const task = give(A, B, "compact first"); await settle();
+    const backendId = session.rec.backendSessionId;
+    const asked: string[] = [];
+    const backend = (session as any).backend;
+    backend.conn = { request: async (_method: string, p: any) => { asked.push(p.prompt[0].text); return {}; } };
+    (session as any).setup = { availableCommands: [{ name: "compact" }] };
+    const before = prompts.length;
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long" } });
+    await settle();
+    assert.deepEqual(asked, ["/compact"]);
+    assert.ok(session.current!.compacting, "compacting before the input is given again");
+    if (stopping) {
+      hub.delivery.userStop(session);
+      session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" });
+      await settle();
+      assert.equal(state.tasks.get(task.id)!.status, "cancelled");
+      assert.equal(prompts.length, before, "a stopped turn's input is not given again");
+      continue;
+    }
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+    session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("Compacted.") });
+    session.onBackendUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+    await settle(); await settle();
+    assert.equal(session.rec.backendSessionId, backendId, "the same backend session");
+    assert.equal(prompts.length, before + 1, "the input is given again after compaction");
+    assert.equal(state.tasks.get(task.id)!.status, "running");
+    const updates = state.store.read(Paths.transcript(B.agentId, B.sessionId)).map((r: any) => r.update);
+    assert.deepEqual(updates.flatMap((u: any) => u._meta?.[Boundaries.key]?.kind ?? []), ["compacted"]);
+    assert.ok(!updates.some((u: any) => u.content?.text === "Compacted."), "the command's own output is not shown");
+  }
 });
 
 test("user input during context recovery protects and joins that turn before backend insertion", async (t) => {

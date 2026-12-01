@@ -57,6 +57,9 @@ fs.writeFileSync(
       missing: { command: "xsb-no-such-command" },
       "context-refusal": { command: node, args: [MOCK, "--context-refusal", "--context-refusal-file", path.join(project, "refused-once")] },
       "context-refusal-always": { command: node, args: [MOCK, "--context-refusal-always"] },
+      compacting: { command: node, args: [MOCK, "--compact"] },
+      "compact-fails": { command: node, args: [MOCK, "--compact-fails"] },
+      "compacting-refusal": { command: node, args: [MOCK, "--compact", "--context-refusal", "--context-refusal-file", path.join(project, "refused-before-compacting")] },
       unisolated: { command: node, args: [MOCK, "--no-turn-isolation"] },
       "route-test": { command: node, args: [MOCK, "--no-turn-isolation", "--choose-saved", "Merge"] },
       publisher: { command: node, args: [MOCK, "--plugin", "audit-output"] },
@@ -878,6 +881,40 @@ for (const window of [true, false]) {
   assert.deepEqual(kinds, [], "no boundary");
 }
 console.log("ok renewal needs a reported window, and a restart renews nothing");
+// Past the limit, the backend compacts the conversation in its own session before the next input; a new backend
+// session with a handoff only when that fails. A refusal as too long is compacted the same way, then given again.
+{
+  const kinds = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const shown = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).map((r: any) => JSON.stringify(r.update)).join("\n");
+  for (const [backend, compacts] of [["compacting", true], ["compact-fails", false]] as const) {
+    const session = await create(backend);
+    await prompt(session.id, "!usage 850000\n!say LONG");
+    await idle(session.agentId);
+    const backendId = session.rec.backendSessionId;
+    assert.equal(session.rec.compact, true, "past 80% of the window the next input is compacted first");
+    assert.equal(session.rec.renew, undefined);
+    assert.equal(backendId !== undefined, true);
+    await prompt(session.id, "!say NEXT-AFTER-LIMIT");
+    assert.match(said.get(session.id)!, /NEXT-AFTER-LIMIT/);
+    const rec = hub.session(session.id).rec;
+    assert.equal(rec.compact, undefined);
+    if (compacts) {
+      assert.equal(rec.backendSessionId, backendId, "compaction keeps the backend session");
+      assert.deepEqual(kinds(session), ["compacted"]);
+      assert.equal(hub.session(session.id).composerState().used !== undefined && hub.session(session.id).composerState().used! < 100000, true);
+    } else {
+      assert.notEqual(rec.backendSessionId, backendId, "a failed compaction goes on in a new backend session");
+      assert.deepEqual(kinds(session), ["renewed"]);
+    }
+    assert.doesNotMatch(shown(session), /\/compact/, "the command itself is not shown");
+  }
+  const refused = await create("compacting-refusal");
+  await prompt(refused.id, "!say AFTER-REFUSAL");
+  assert.match(said.get(refused.id)!, /AFTER-REFUSAL/);
+  assert.deepEqual(kinds(refused), ["compacted"], "a refusal is compacted, then the input is given again");
+  assert.equal(hub.session(refused.id).rec.renew, undefined);
+  console.log("ok compaction first: past the limit and on a refusal, a new backend session only when it fails");
+}
 
 // 43b. A new conversation's backend session is opened for its settings and given nothing: one that cannot be resumed
 // is replaced without a boundary, keeping the settings chosen. One that was given input and cannot be resumed says so.

@@ -74,6 +74,10 @@ const optionId = (option?: { configId?: string; id?: string }) => option?.config
 const OWN = new Set(["user_message", "user_message_chunk", "state_update"]);
 /** How much of an input too large to give in full the model is shown before the path of the file it is saved in. */
 const PASTE_EXCERPT_BYTES = 4000;
+/** How long a native compaction may take before the conversation goes on in a new backend session instead. */
+export const COMPACT_TIMEOUT_MS = 10 * 60_000;
+/** How long a resumed backend session is given to list its commands before compaction is judged unavailable. */
+const COMMANDS_WAIT_MS = 5_000;
 
 /** Whether input is the user's: theirs to stop. Everything else (a peer's, xsb's) is mail, which a stop does not drop. */
 const users = (input: Input): boolean => input.origin.kind === "user";
@@ -170,6 +174,10 @@ export type Turn = {
   executed?: boolean;
   recovering?: boolean;
   recoveryAttempts?: number;
+  /** A native compaction this turn asked for, before giving its input: what came back of it. */
+  compacting?: { compacted: boolean; idle: Deferred<boolean> };
+  /** This turn already tried native compaction: a further refusal goes on in a new backend session. */
+  compactTried?: boolean;
   /** Refusal text is shown only if recovery cannot continue, instead of flashing a terminal error on success. */
   refusalChunks?: SessionUpdate[];
   /** Who stopped it: the user (their client), or the hub, for the work it ran for was stopped (`halt`). */
@@ -189,6 +197,8 @@ export class LiveSession {
   private turnWindows: TurnWindow[] = [];
   /** What `session/new` or `session/resume` of the backend answered: config options, commands. */
   setup: { configOptions?: unknown; availableCommands?: unknown } = {};
+  /** The bound backend session listed its commands: whether it offers `/compact` is known (`canCompact`). */
+  private commandsListed = deferred<void>();
   private suggestions: import("@xsb/protocol").PromptSuggestion[] = [];
   /** MCP servers the creating client asked for, passed on next to the hub's own. */
   clientMcp: McpServer[] = [];
@@ -569,6 +579,7 @@ export class LiveSession {
     this.finishRun({ stopReason: "cancelled" });
     this.insertionWindow = {};
     this.lastRun = undefined;
+    this.commandsListed = deferred<void>();
     const agent = this.hub.agent(this.agentId);
 
     const instructions = this.hub.systemPromptFor(agent, this.clientMcp);
@@ -638,7 +649,7 @@ export class LiveSession {
     }
     const checkpoint = renewal && !fresh && !lostContext ? this.handoff(renewal) : undefined;
     const checkpointRef = checkpoint === undefined ? undefined : contextRef(this.hub.paths, this.agentId, checkpoint).ref;
-    this.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, used: undefined, contextSize: undefined,
+    this.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, compact: undefined, used: undefined, contextSize: undefined,
       contextEpoch: (this.rec.contextEpoch ?? 0) + 1, completedCompactions: undefined,
       ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
       ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
@@ -725,6 +736,10 @@ export class LiveSession {
     if (!overflow && occupied < limit) return;
     const reason = overflow ? "backend rejected the context as too long" :
       `turn-end context of ${occupied} tokens reached the local renewal limit of ${limit} (reported ${this.used ?? "unknown"}, estimated ${this.estimated})`;
+    if (this.canCompact()) {
+      this.hub.log(`${this.agentId}/${this.id}: ${reason}. The backend compacts it before the next input.`);
+      return void this.save({ compact: true });
+    }
     this.hub.log(`${this.agentId}/${this.id}: ${reason}. The next turn starts a new backend session.`);
     if (this.rec.backendSessionId) this.backend?.close?.(this.rec.backendSessionId);
     this.hub.backends.stop(this.agentId);
@@ -744,6 +759,49 @@ export class LiveSession {
   private contextLimit(): number {
     const window = this.contextSize === undefined ? Infinity : this.contextSize * 0.8;
     return Math.min(window, this.hub.policy(this.agentId).sessionTokens, this.rec.contextRenewAt ?? Infinity);
+  }
+
+  /** `canCompact`, or a bound backend session whose commands are not listed yet. */
+  private mayCompact(): boolean {
+    return this.canCompact() || !!this.backend && !!this.rec.backendSessionId && !this.rec.backendFresh && !Array.isArray(this.setup.availableCommands);
+  }
+
+  /** The bound backend session compacts itself on `/compact` (Claude Code and Codex list it among their commands). */
+  private canCompact(): boolean {
+    const commands = this.setup.availableCommands;
+    return !!this.backend && !!this.rec.backendSessionId && !this.rec.backendFresh &&
+      Array.isArray(commands) && commands.some((c: { name?: unknown }) => c?.name === "compact");
+  }
+
+  /**
+   * The backend compacts the conversation in its own session (`/compact`): its model summarises it, and the session,
+   * its tools and background work stay. True once it reports a completed compaction and goes idle. Of the command the
+   * transcript gets only the `compacted` boundary.
+   */
+  private async compactNative(turn: Turn): Promise<boolean> {
+    turn.compactTried = true;
+    // A session just resumed lists its commands shortly after.
+    if (!Array.isArray(this.setup.availableCommands)) await Promise.race([this.commandsListed.promise, new Promise((r) => setTimeout(r, COMMANDS_WAIT_MS).unref())]);
+    if (this.current !== turn || !this.canCompact()) return false;
+    const backend = this.backend!, sessionId = this.rec.backendSessionId!;
+    const compacting = turn.compacting = { compacted: false, idle: deferred<boolean>() };
+    this.hub.log(`${this.agentId}/${this.id}: compacting the conversation in its backend session`);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await backend.conn.request("session/prompt", { sessionId, prompt: [text("/compact")] });
+      // A turn that ends meanwhile (the user stopped it) waits on no compaction.
+      const ended = await Promise.race([compacting.idle.promise, turn.done.promise.then(() => false), new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => { backend.cancel(sessionId); resolve(false); }, COMPACT_TIMEOUT_MS);
+      })]);
+      if (!ended || !compacting.compacted) this.hub.log(`${this.agentId}/${this.id}: native compaction did not complete`);
+      return ended && compacting.compacted;
+    } catch (e) {
+      this.hub.log(`${this.agentId}/${this.id}: native compaction failed (${errorMessage(e)})`);
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (turn.compacting === compacting) turn.compacting = undefined;
+    }
   }
 
   private async restoreConfig(backend: Backend, sessionId: string) {
@@ -957,7 +1015,11 @@ export class LiveSession {
       update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk" ? this.terminalSources.get(update.terminalId) : undefined;
     const late = !!tracked && tracked.source.turnId !== turn?.id;
     if (turnId && turnId !== turn?.id && (!tracked || tracked.source.turnId !== turnId)) return;
-    if (turn?.recovering && !late) return;
+    if (turn?.compacting && !late) {
+      // Of the backend's own `/compact` turn only the compaction and the usage after it count; its idle ends it.
+      if (update.sessionUpdate === "state_update" && isStateUpdate(update) && update.state === "idle") turn.compacting.idle.resolve(update.stopReason !== "error");
+      if (update.sessionUpdate !== "compaction_update" && update.sessionUpdate !== "usage_update") return;
+    } else if (turn?.recovering && !late) return;
     const executing = this.currentRun ?? this.lastRun;
     const belongs = executing ? executing.turnId === turn?.id && !("state" in executing && executing.state === "idle") : !!turn?.started;
     const said = update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" ? update.content.text :
@@ -1040,6 +1102,7 @@ export class LiveSession {
       }
       case "available_commands_update":
         this.setup.availableCommands = update.availableCommands ?? [];
+        this.commandsListed.resolve();
         this.notifyControls();
         break;
       case "prompt_suggestions_update":
@@ -1055,6 +1118,7 @@ export class LiveSession {
         break;
       case "compaction_update":
         if (update.status === "completed") {
+          if (turn?.compacting) turn.compacting.compacted = true;
           const rec = this.hub.state.sessions.get(this.id) ?? this.rec;
           const epoch = rec.contextEpoch ?? 0;
           const ids = rec.completedCompactions?.epoch === epoch ? rec.completedCompactions.ids : [];
@@ -1550,6 +1614,8 @@ export class LiveSession {
       turn.started = false;
       return this.end({ stopReason: "error", failure: error });
     }
+    if (!turn.inserted && !turn.recovering && this.rec.compact) return void this.recover(turn, new Error(
+      "The conversation reached its context limit at the end of its last turn."), false);
     if (!turn.inserted && !turn.recovering && !this.prefaces.length && !context.length && (this.used ?? 0) > 0) {
       const limit = this.contextLimit();
       const projected = this.estimated + tokens + policy.reserveTokens;
@@ -1898,6 +1964,10 @@ export class LiveSession {
       !turn.inputs.some((i) => i.targetTurnId) && (turn.recoveryAttempts ?? 0) < this.hub.policy(this.agentId).recoveryAttempts;
   }
 
+  /**
+   * Give the turn's input again on a context that fits: first the backend compacts the conversation in its own session
+   * (`compactNative`); only if it cannot does the conversation go on in a new backend session with a handoff.
+   */
   private async recover(turn: Turn, error: unknown, failed = true): Promise<void> {
     if (this.current !== turn || turn.recovering) return;
     turn.recovering = true;
@@ -1907,31 +1977,38 @@ export class LiveSession {
     turn.started = false;
     if (failed) turn.recoveryAttempts = (turn.recoveryAttempts ?? 0) + 1;
     const used = this.used;
-    const oldSessionId = this.rec.backendSessionId;
     // This is a conservative renewal policy from observed rejection, not a discovered API capacity.
     const renewAt = failed && used && used > 8192 ? Math.floor(used * 0.7) : this.rec.contextRenewAt;
-    this.save({ backendSessionId: undefined, renew: true, used: undefined, contextSize: undefined, contextRenewAt: renewAt,
-      contextRecovery: { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0 } });
+    this.save({ contextRenewAt: renewAt, contextRecovery: { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0 } });
     this.hub.log(`${this.agentId}/${this.id}: recovering context (${turn.recoveryAttempts ?? 0}); ${errorMessage(error)}`);
-    if (oldSessionId) this.backend?.close?.(oldSessionId);
-    this.backend = undefined;
-    this.hub.backends.stop(this.agentId);
-    this.hub.rotateBridge(this);
-    this.prefaces = [];
-    this.forget();
-    this.estimated = 0;
-    this.turnChanged();
+    const compacted = !turn.compactTried && this.mayCompact() && await this.compactNative(turn);
+    if (this.current !== turn) return;
     let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([
-        this.ensureBackend(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            if (this.current === turn) this.hub.backends.stop(this.agentId);
-            reject(new Error("Context recovery timed out while opening the backend."));
-          }, 30_000);
-        }),
-      ]);
+      if (compacted) {
+        this.save({ compact: undefined });
+        this.turnChanged();
+      } else {
+        const oldSessionId = this.rec.backendSessionId;
+        this.save({ backendSessionId: undefined, renew: true, compact: undefined, used: undefined, contextSize: undefined });
+        if (oldSessionId) this.backend?.close?.(oldSessionId);
+        this.backend = undefined;
+        this.hub.backends.stop(this.agentId);
+        this.hub.rotateBridge(this);
+        this.prefaces = [];
+        this.forget();
+        this.estimated = 0;
+        this.turnChanged();
+        await Promise.race([
+          this.ensureBackend(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              if (this.current === turn) this.hub.backends.stop(this.agentId);
+              reject(new Error("Context recovery timed out while opening the backend."));
+            }, 30_000);
+          }),
+        ]);
+      }
       if (this.current !== turn) return;
       turn.recovering = false;
       if (turn.cancelledBy || this.userStopping || this.hub.kernel.sourceStopped({ agentId: this.agentId, sessionId: this.id })) return this.end({ stopReason: "cancelled" });
