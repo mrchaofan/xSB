@@ -48,11 +48,8 @@ export class Delivery {
     // The user's message that ended without the session recording it (dropped, refused, abandoned at quit, or settled on a
     // restart) is recorded as discarded: what the user sees of it is what became of it.
     hooks.on("message.discarded", (entry) => {
-      if (entry.from.kind === "user") {
-        const session = this.hub.live.get(entry.sessionId);
-        session?.unaccepted(entry.messageId, entry.discardReason ?? (entry.state === "insertion_uncertain" ? "uncertain" : this.hub.stopping ? "abandoned" : "refused"));
-        session?.userInputDiscarded(entry.messageId);
-      }
+      if (entry.from.kind === "user")
+        this.hub.live.get(entry.sessionId)?.unaccepted(entry.messageId, entry.discardReason ?? (entry.state === "insertion_uncertain" ? "uncertain" : this.hub.stopping ? "abandoned" : "refused"));
     });
     hooks.on("message.withdrawn", (items) => {
       for (const item of items) this.hub.live.get(item.to.sessionId)?.withdraw((m) => m.id === item.id);
@@ -73,8 +70,7 @@ export class Delivery {
   /** What the kernel is to know of a session. */
   recipient(to: Addr): Recipient {
     // Asking makes nothing: a session that is not registered is not there to deliver to.
-    const known = this.hub.state.agents.has(to.agentId) ? this.hub.live.get(to.sessionId) : undefined;
-    const session = known?.available ? known : undefined;
+    const session = this.hub.state.agents.has(to.agentId) ? this.hub.live.get(to.sessionId) : undefined;
     return {
       exists: !!session,
       source: session?.source(),
@@ -124,10 +120,6 @@ export class Delivery {
   /** The prompt a mail item becomes (`message.pre_submit` may rewrite it, or veto it: then it is not delivered). */
   render(item: MailItem, session: LiveSession): Delivered | undefined {
     const { state, kernel } = this.hub;
-    if (!session.acceptsInput(item.provider, item.id)) {
-      kernel.reject(item, "The input's provider withdrew this delivery.");
-      return;
-    }
     const rendered = item.prompt ? { prompt: item.prompt, gives: undefined } : (() => {
       const { text: said, gives } = renderMail(state, item, session.given);
       const history = item.results && (item.workGeneration ?? 0) < kernel.generation(session.id)
@@ -151,11 +143,7 @@ export class Delivery {
       ? decided.prompt.map((b) => b.type === "text" ? { ...b, text: boundedText(this.hub.paths, session.agentId, b.text ?? "", this.hub.policy(session.agentId).outputTokens) } : b)
       : decided.prompt;
     const excerpted = prompt.some((b, i) => b.type === "text" && decided.prompt[i]?.type === "text" && b.text !== decided.prompt[i].text);
-    // Keep a provider's explicit public summary alongside the private parts of a program input.
-    const blocks = session.supplementalInput(origin, undefined, item.provider)
-      ? prompt.map(block => block.annotations?.audience?.includes("user") ? block : assistantOnly(block))
-      : prompt;
-    return { origin, prompt: blocks, item, gives: excerpted ? undefined : rendered.gives };
+    return { origin, prompt, item, gives: excerpted ? undefined : rendered.gives };
   }
 
   /** A result handed to the tool call that waits for it: it is in the model's conversation once the call returns. */

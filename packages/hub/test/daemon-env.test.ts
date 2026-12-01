@@ -8,7 +8,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Connection, PROTOCOL_VERSION, Workflow } from "@xsb/protocol";
+import { Agents, Connection, PROTOCOL_VERSION } from "@xsb/protocol";
 import { Paths } from "../src/paths.ts";
 import { hubSocket, readHubInfo, stopHub } from "../src/daemon.ts";
 
@@ -38,7 +38,7 @@ test("the backend a daemon hub starts gets neither ELECTRON_RUN_AS_NODE nor NODE
   await new Promise(resolve => socket!.once("connect", resolve));
   const conn = new Connection(socket, socket, "test");
   await conn.request("initialize", { protocolVersion: PROTOCOL_VERSION, info: { name: "test", version: "0" }, capabilities: {} });
-  const { sessionId } = await conn.request("session/new", { cwd: paths.project, mcpServers: [], _meta: { [Workflow.backend]: "probe" } });
+  const { sessionId } = await conn.request("session/new", { cwd: paths.project, mcpServers: [], _meta: { [Agents.backendKey]: "probe" } });
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hi" }] }).catch(() => {});
   for (let i = 0; !fs.existsSync(seen) && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 50));
 

@@ -12,7 +12,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   const shots = process.env.XSB_SCREENSHOTS;
   // Session menus use a real Electron Menu. Control only popup completion so this test
   // verifies IPC/item routing without depending on the OS's nested menu event loop.
-  const { BrowserWindow, Menu, webContents } = require("electron");
+  const { BaseWindow, BrowserWindow, Menu, webContents } = require("electron");
   let nativeMenu, finishMenu;
   Menu.prototype.popup = function(options) {
     nativeMenu = this;
@@ -60,7 +60,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   };
   const closed = (label) => until(() => !overlay(), label);
   const count = () => js('document.querySelectorAll("#agents .row").length');
-  const rowOf = async (agent) => "#agents .row:nth-child(" + ((await js("xsb.load().then(s=>s.agents.filter(a=>!a.workflowOwner).map(a=>a.id))")).indexOf(agent) + 1) + ")";
+  const rowOf = async (agent) => "#agents .row:nth-child(" + ((await js("xsb.load().then(s=>s.agents.map(a=>a.id))")).indexOf(agent) + 1) + ")";
   win.show();
   win.focus();
 
@@ -108,7 +108,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   assert.deepEqual((await items()).slice(-2), [text["tabs.closeOthers"] + "(off)", text["tabs.closeRight"] + "(off)"]);
   // The page in a window of its own (page.html): one header row as high as the main window's, then the page.
   await choose(text["web.detach"]);
-  const pageWin = await until(() => BrowserWindow.getAllWindows().find((w) => w !== win && w.webContents.getURL().endsWith("page.html")), "page window");
+  const pageWin = await until(() => BaseWindow.getAllWindows().find((w) => w !== win && w.webContents.getURL().endsWith("page.html")), "page window");
   await until(() => pageWin.webContents.executeJavaScript("!!document.querySelector('#title') && document.readyState === 'complete'"), "page window ready");
   const header = await pageWin.webContents.executeJavaScript("(() => { const r = document.querySelector('.titlebar').getBoundingClientRect(), b = document.querySelector('#restore').getBoundingClientRect(); const mac = document.documentElement.dataset.platform === 'mac'; return [r.height, document.querySelector('#title').getBoundingClientRect().left >= (mac ? 72 : 0), b.right <= innerWidth, getComputedStyle(document.querySelector('.titlebar')).display] })()");
   // On macOS the title clears the window buttons (preferences.js sets data-platform for both windows).
@@ -235,7 +235,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await untilJS(q("#lanes .lane header strong") + "?.textContent===" + JSON.stringify(finalName), "rename survives reload");
   assert.equal(await js(q("#lanes .lane .editor") + ".textContent"), "keep this draft");
   // Deleting the open conversation opens the one that takes its place in the list, or the new last one.
-  const roots = () => js("xsb.load().then(s=>s.agents.filter(a=>!a.workflowOwner).map(a=>a.id))");
+  const roots = () => js("xsb.load().then(s=>s.agents.map(a=>a.id))");
   const shown = () => js('document.querySelector("#lanes .lane")?.dataset.agent ?? null');
   const successor = async (id) => { const ids = await roots(), i = ids.indexOf(id), rest = ids.filter(x => x !== id); return rest[Math.min(i, rest.length - 1)] ?? null; };
   assert.equal(await shown(), fresh.id);

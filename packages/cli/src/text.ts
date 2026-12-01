@@ -14,19 +14,18 @@ export type Shown = TaskStatus | "superseded";
 export const language: Language = languageOf([process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]);
 
 const en = {
-  help: `xsb: conversations and workflows
+  help: `xsb: conversations
 
   xsb init [--project DIR]
   xsb session new [TITLE] [--backend NAME]
   xsb sessions
   xsb chat [SESSION] [--backend NAME] [--history]
-  xsb send SESSION MESSAGE [--history-only | --workflow-target]
-  xsb workflow show|pause|resume|rollback SESSION [NODE ...]
+  xsb send SESSION MESSAGE
   xsb backends | status | watch
   xsb hub start|stop|log|status
   xsb acp
 
-Use a task session ID from workflow show to talk to that task. /cancel stops the current conversation's work.
+/cancel stops the current conversation's work.
 `,
   noProject: (cwd: string) => `no .xsb2 found from ${cwd} upwards; run "xsb init"`,
   usage: (line: string) => `usage: ${line}`,
@@ -63,19 +62,18 @@ Use a task session ID from workflow show to talk to that task. /cancel stops the
 };
 
 const zh: typeof en = {
-  help: `xsb 会话与工作流
+  help: `xsb 会话
 
   xsb init [--project DIR]
   xsb session new [TITLE] [--backend NAME]
   xsb sessions
   xsb chat [SESSION] [--backend NAME] [--history]
-  xsb send SESSION MESSAGE [--history-only | --workflow-target]
-  xsb workflow show|pause|resume|rollback SESSION [NODE ...]
+  xsb send SESSION MESSAGE
   xsb backends | status | watch
   xsb hub start|stop|log|status
   xsb acp
 
-使用 workflow show 中的任务会话 ID 可直接向该任务提问。对话中输入 /cancel 停止当前工作。
+对话中输入 /cancel 停止当前工作。
 `,
   noProject: (cwd) => `从 ${cwd} 向上没有找到 .xsb2；请先执行 "xsb init"`,
   usage: (line) => `用法：${line}`,

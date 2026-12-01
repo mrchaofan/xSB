@@ -50,5 +50,3 @@ try { ... } catch (e) {
 
 - 新增一种跨进程的功能时，先在 `ext.ts` 加定义，Hub 的两侧和客户端都从这里引用，保证同一个扩展不会有两种含义。
 - 自定义方法以 `_` 开头，自定义数据放 `_meta`，能力在 `initialize` 的 `_meta` 里通告。
-
-[workflow.ts](src/workflow.ts) 定义工作流查询、暂停、恢复、变更通知和 DAG 视图。

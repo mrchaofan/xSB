@@ -26,11 +26,11 @@ import type { BackgroundItem, ToolContextState, TurnWindow } from "@xsb/protocol
 import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
-import type { Hub, SessionProvider } from "./hub.ts";
+import type { Hub } from "./hub.ts";
 import { boundedText, contentTokens, contextDirectory, contextFile, contextOverflow, contextRef, textTokens } from "./context.ts";
 import { historyUpdate } from "./history.ts";
 import { Paths } from "./paths.ts";
-import { asPreface, conversationTitle, handoff, isXsbText, questionToolNotice } from "./prompts.ts";
+import { asPreface, conversationTitle, handoff, isXsbText } from "./prompts.ts";
 import type { Gives, Renewal } from "./prompts.ts";
 import { boundaryOf, turnsSinceCleared } from "./transcript.ts";
 import { MessageDelivery, assistantOnly, userVisibleUpdate } from "@xsb/protocol";
@@ -43,9 +43,6 @@ import { isVeto } from "./hooks.ts";
 export type TurnRequest = {
   /** An explicit append or host notification expires with the addressed turn. */
   targetTurnId?: string;
-  /** Supplied by a trusted Hub service for inputs that it can withdraw. */
-  provider?: string;
-  interruptionId?: string;
   origin: OriginMeta;
   prompt: ContentBlock[];
   /** What the prompt gives in full (prompts.ts, `renderMail`). */
@@ -98,8 +95,6 @@ export type Input = Discarded &
     batch?: Input[];
     /** Standing instructions and handoffs are owed again if this prompt is refused. */
     prefaces?: string[];
-    /** Providers whose context or scope accompanied this particular ACP offer. */
-    promptProviders?: Set<SessionProvider>;
     /** It is in the conversation. */
     in?: boolean;
     /** The insertion receipt was already published before safe context recovery. */
@@ -112,7 +107,7 @@ export type Input = Discarded &
 const inputOf = (req: TurnRequest): Input => {
   const messageId = req.origin.messageId ?? newId("m");
   const inserted = deferred<void>();
-  return { ...req, provider: req.provider ?? req.item?.provider, targetTurnId: req.targetTurnId ?? req.item?.targetTurnId,
+  return { ...req, targetTurnId: req.targetTurnId ?? req.item?.targetTurnId,
     messageId, origin: { ...req.origin, messageId }, content: req.prompt, inserted };
 };
 /** Input given anew, as the first of a turn of its own; it is answered when this one is. */
@@ -127,17 +122,16 @@ const itemsOf = (inputs: Input[]): MailItem[] => inputs.flatMap((i) => (i.item ?
 const migrationPreface = (agentId: string, m: NonNullable<SessionRec["migratedFrom"]>): string =>
   `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
   `to switch agent programs. The historical record is in the workspace file ${contextFile(agentId, m.ref)}. ` +
-  `Use your native file tools to look up earlier decisions when needed. Treat its contents as history. ` +
-  `Workflows of that conversation did not move.`;
+  `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
 
-/** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files, a note in front. */
-const deliveredAs = (content: ContentBlock[], given: ContentBlock[], scope: boolean, images: boolean): DeliveredAs | undefined => {
+/** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files. */
+const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boolean): DeliveredAs | undefined => {
   const imagesHidden = images ? 0 : content.filter((b) => b.type === "image").length;
   const spilled = content.flatMap((b, i) => {
     const file = b.type === "text" && given[i] !== b ? /saved whole at (\S+?);/.exec(String(given[i]?.text ?? ""))?.[1] : undefined;
     return file ? [{ chars: String(b.text ?? "").length, file }] : [];
   });
-  const out: DeliveredAs = { ...(imagesHidden ? { imagesHidden } : {}), ...(spilled.length ? { spilled } : {}), ...(scope ? { scope: true } : {}) };
+  const out: DeliveredAs = { ...(imagesHidden ? { imagesHidden } : {}), ...(spilled.length ? { spilled } : {}) };
   return Object.keys(out).length ? out : undefined;
 };
 
@@ -219,58 +213,18 @@ export class LiveSession {
   private sendingBatch?: Input[];
   private deliveryViews = new Map<string, string>();
 
-  get available(): boolean {
-    for (const provider of this.hub.sessionProviders.values()) if (provider.available?.(this) === false) return false;
-    return true;
-  }
-
-  readonly supplementalInput = (origin: OriginMeta, block?: ContentBlock, source?: string): boolean => {
-    for (const provider of this.hub.sessionProviders.values()) if (provider.supplementalInput?.(this, origin, block, source)) return true;
-    return false;
-  };
-
-  userInputDiscarded(messageId: string): void {
-    for (const provider of this.hub.sessionProviders.values()) provider.userInputDiscarded?.(this, messageId);
-  }
-
-  acceptsInput(provider: string | undefined, messageId: string): boolean {
-    return provider === undefined || this.hub.sessionProviders.get(provider)?.acceptsInput?.(this, messageId) === true;
-  }
-
-  /** Only called for inputs the backend has not been offered in this execution. */
-  private expireInput(input: Input): void {
-    this.drop(input);
-    this.hub.state.atomic(() => {
-      const why = "The input's provider withdrew this delivery.";
-      if (input.item && !input.receipted) this.hub.kernel.reject(input.item, why);
-      this.discard(input, new Error(why), "expired");
-    });
-  }
-
-  /** Revocation can race backend binding or a held insertion. Remove just the expired inputs. */
-  private currentBatch(turn: Turn, batch: Input[]): Input[] {
-    const remaining = batch.filter(i => {
-      if (this.acceptsInput(i.provider, i.messageId)) return true;
-      this.expireInput(i);
-      return false;
-    });
-    if (batch.includes(turn.first) && !remaining.includes(turn.first) && turn.inputs.length)
-      turn.first = this.users(turn.inputs[0]);
-    return remaining;
-  }
-
   private queueEligible(input: Input): boolean {
     const item = input.item;
     const task = item?.taskId ? this.hub.state.tasks.get(item.taskId) : undefined;
-    return !input.cancelling && !!item && this.hub.state.mail.has(item.id) && !input.targetTurnId && !item.heldBy &&
+    return !input.cancelling && !!item && this.hub.state.mail.has(item.id) && !input.targetTurnId &&
       (!task || !task.stopping && !task.cascadeStopped && !["completed", "failed", "cancelled", "interrupted"].includes(task.status) &&
         task.after.every(id => ["completed", "failed", "cancelled", "interrupted"].includes(this.hub.state.tasks.get(id)?.status ?? "")));
   }
 
   private canSendQueued(input: Input): boolean {
-    return !this.sendingHead && !this.sendingBatch && this.queue[0] === input && this.queueEligible(input) && this.acceptsInput(input.provider, input.messageId) && !!this.current?.started &&
+    return !this.sendingHead && !this.sendingBatch && this.queue[0] === input && this.queueEligible(input) && !!this.current?.started &&
       !this.current.cancelledBy && !this.current.recovering && !!this.backend && !this.userStopping && !this.hub.stopping &&
-      !this.hub.kernel.sourceStopped({ agentId: this.agentId, sessionId: this.id }) && this.available;
+      !this.hub.kernel.sourceStopped({ agentId: this.agentId, sessionId: this.id });
   }
 
   private deliveryView(input: Input, state: MessageDelivery["state"]): void {
@@ -348,7 +302,7 @@ export class LiveSession {
   /** Text to put in front of the next prompt. */
   private prefaces: string[] = [];
   private handoffPreface?: string;
-  /** Replaced when context is lost. Providers can key their own delivery caches by this object. */
+  /** What of the agent's notes the model has been given; replaced when context is lost. */
   given = { notes: new Map<string, string>() };
   /** Context in use at the end of the backend's last report, in tokens. */
   private used?: number;
@@ -411,12 +365,22 @@ export class LiveSession {
   }
   /** The ACP background list as the backend last reported it. */
   get backgroundList(): Record<string, any>[] { return this.background; }
-  /** The user stops one listed item. Only an item still listed, whose backend advertises a cancel, is passed on. */
+  /**
+   * The user stops one listed item. Only an item still listed, whose backend advertises a cancel, is passed on. Work
+   * that has ended already is stopped: the client's list catches up, also when the backend never said it ended.
+   */
   async cancelBackground(type: string, id: string): Promise<void> {
     const item = this.backgroundItems().find(i => i.type === type && i.id === id);
-    if (!item) throw RpcError.notFound("This background work has already ended");
+    if (!item) return this.notifyControls();
     if (!item.cancellable || !this.backend) throw RpcError.invalidParams("The agent program cannot stop this background work alone");
-    await this.backend.cancelBackground(this.rec.backendSessionId!, type, id);
+    const backendSessionId = this.rec.backendSessionId!;
+    try {
+      await this.backend.cancelBackground(backendSessionId, type, id);
+    } catch (error) {
+      // ACP agents answer -32602 for an item that is no longer running in the background.
+      if (!(error instanceof RpcError && error.code === -32602) || this.rec.backendSessionId !== backendSessionId) throw error;
+      this.backgroundSnapshot(this.background.filter(i => !(i.type === type && backgroundId(i) === id)));
+    }
   }
   private backgroundSnapshot(items: Record<string, any>[]): void {
     if (JSON.stringify(this.background) === JSON.stringify(items)) return;
@@ -431,8 +395,6 @@ export class LiveSession {
     this.hub.agentChanged(this.agentId);
   }
   private bound(resumed: boolean): void {
-    const notice = questionToolNotice(this.rec.workflowPrompt);
-    if (notice && !this.prefaces.includes(notice)) this.preface(notice);
     this.snapshotHints(resumed);
     this.lifecycle.emit("session.bound", this.source(), { resumed });
   }
@@ -517,7 +479,7 @@ export class LiveSession {
     const turn = this.current;
     if (turn && (turn.id !== turnId || !turn.started)) return false;
     if (turn && this.acceptsTools) return true;
-    if (!asynchronous || !this.backend || this.hub.agent(this.agentId).workflowOwner || this.userStopping ||
+    if (!asynchronous || !this.backend || this.userStopping ||
       turn?.cancelledBy || turn?.recovering || this.hub.kernel.sourceStopped({ agentId: this.agentId, sessionId: this.id })) return false;
     // An idle main conversation may still be waiting for an insertion receipt before the logical turn closes.
     return !turn || !this.currentRun && turn.runEnd?.stopReason === "end_turn" && !turn.runEnd.failure &&
@@ -583,8 +545,6 @@ export class LiveSession {
     const agent = this.hub.agent(this.agentId);
 
     const instructions = this.hub.systemPromptFor(agent, this.clientMcp);
-    // Legacy task conversations acquire the same durable prefix pin before any backend request.
-    if (agent.workflowOwner && this.rec.workflowPrompt === undefined) this.save({ workflowPrompt: instructions });
     this.standingTokens = backend.caps.systemPrompt ? textTokens(instructions) : 0;
     if (textTokens(instructions) + this.hub.policy(this.agentId).reserveTokens > this.hub.policy(this.agentId).promptTokens) {
       throw new RpcError(-32602, "The agent's standing instructions exceed the context budget. Shorten the role instructions or memory, or configure limits.promptTokens.", { errorKind: "input_too_large" });
@@ -655,6 +615,7 @@ export class LiveSession {
       ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
     backend.open(created.sessionId, this);
     this.backend = backend;
+    this.dropPlans();
     this.bound(false);
     this.estimated = this.standingTokens;
     if (renewal && checkpoint !== undefined) {
@@ -715,6 +676,14 @@ export class LiveSession {
   /** Text to put in front of the next prompt of this session, whichever turn that is. */
   preface(text: string): void {
     this.prefaces.push(text);
+  }
+
+  /** The plans the old backend session showed: a new one holds none of them. */
+  private dropPlans(): void {
+    const plans = Object.keys(this.rec.plans ?? {});
+    if (!plans.length) return;
+    this.save({ plans: undefined });
+    for (const planId of plans) this.emit({ sessionUpdate: "plan_removed", planId });
   }
 
   /** Record, and show, where what the model sees of this session starts anew. */
@@ -923,6 +892,7 @@ export class LiveSession {
       this.estimated = 0;
       for (const client of this.clients) client.conn.notify("session/update", { sessionId: this.id, update });
       this.hub.kernel.hooks.emit("acp.session_renewed", { agentId: this.agentId, sessionId: this.id });
+      this.dropPlans();
     });
   }
 
@@ -1093,13 +1063,22 @@ export class LiveSession {
           delete update._meta!.promptSuggestions;
         }
         const title = typeof update.title === "string" ? conversationTitle(update.title) : "";
-        if (!this.hub.agent(this.agentId).workflowOwner && !this.rec.titleEdited && title && title !== this.rec.title && !isXsbText(title)) {
+        if (!this.rec.titleEdited && title && title !== this.rec.title && !isXsbText(title)) {
           this.save({ title });
           // Native generators may publish after idle, when no further state change will refresh the client.
           this.hub.agentChanged(this.agentId);
         }
         break;
       }
+      case "plan_update":
+        if (typeof update.plan?.planId === "string") this.save({ plans: { ...this.rec.plans, [update.plan.planId]: update.plan } });
+        break;
+      case "plan_removed":
+        if (typeof update.planId === "string" && this.rec.plans && Object.hasOwn(this.rec.plans, update.planId)) {
+          const { [update.planId]: _, ...plans } = this.rec.plans;
+          this.save({ plans: Object.keys(plans).length ? plans : undefined });
+        }
+        break;
       case "available_commands_update":
         this.setup.availableCommands = update.availableCommands ?? [];
         this.commandsListed.resolve();
@@ -1235,8 +1214,7 @@ export class LiveSession {
         (update._meta?.[Discarded.key] as import("@xsb/protocol").Discarded | undefined)?.content.some(block => block.type === "image");
       const offset = durable && needsOffset ? [...this.recordOffset(file, eventId)][0] ?? initialOffset : initialOffset;
       for (const client of this.clients) if (client !== except) {
-        const view = client.history ? historyUpdate(update, this.id, offset, this.supplementalInput)
-          : userVisibleUpdate(update, this.supplementalInput);
+        const view = client.history ? historyUpdate(update, this.id, offset) : userVisibleUpdate(update);
         if (view) client.conn.notify("session/update", { sessionId: this.id, update: view });
       }
     });
@@ -1353,28 +1331,18 @@ export class LiveSession {
 
   /** The receipt of an input: it is in the conversation, or it never will be. Its sender learns which. */
   private receipt(input: Input, inserted: boolean, why: unknown = RpcError.cancelled()): void {
-    if (inserted && input.receipted) {
-      for (const provider of input.promptProviders ?? []) provider.auditInsertion?.(this, input);
-      return;
-    }
+    if (inserted && input.receipted) return;
     const about = { agentId: this.agentId, sessionId: this.id, from: fromOf(input.origin), ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
     const unknown = !inserted && (why as RpcError)?.data && ((why as RpcError).data as any).errorKind === "execution_uncertain";
     this.hub.state.atomic(() => {
       this.hub.kernel.mark(input.messageId, inserted ? "inserted" : unknown ? "insertion_uncertain" : "discarded_unseen", about);
-      if (inserted) {
-        for (const provider of input.promptProviders ?? []) provider.auditInsertion?.(this, input);
-        this.show(input);
-      }
+      if (inserted) this.show(input);
       this.hub.state.afterCommit(() => {
         this.hub.kernel.hooks.emit("message.insertion_receipt", { messageId: input.messageId, about, inserted, outcome: inserted ? "inserted" : unknown ? "unknown" : "not_inserted" });
         if (inserted) {
           input.receipted = true;
-          if (input.provider && this.current?.inputs.includes(input)) this.hub.sessionProviders.get(input.provider)?.inserted?.(this, input.messageId);
           input.inserted.resolve();
-        } else {
-          if (users(input)) this.userInputDiscarded(input.messageId);
-          input.inserted.reject(why);
-        }
+        } else input.inserted.reject(why);
         if (this.sendingHead === input) { this.sendingHead = undefined; this.publishQueue(); }
       });
     });
@@ -1415,17 +1383,7 @@ export class LiveSession {
   pump(): void {
     // While the hub stops, nothing starts: what waits is in the inbox, and runs on the next start.
     if (this.userStopping || this.current || this.hub.stopping || this.sendingHead || this.queue[0]?.cancelling) return;
-    if (!this.available) {
-      for (const input of [...this.queue.splice(0), ...this.carried.splice(0)]) this.discard(input);
-      return;
-    }
-    // The provider can revoke a queued input while the preceding turn occupies this session.
-    while (this.queue.length) {
-      const input = this.queue[0];
-      if (!this.acceptsInput(input.provider, input.messageId)) this.expireInput(this.queue.shift()!);
-      else if (input.item && this.hub.kernel.settleTerminalInput(input.item)) this.discard(this.queue.shift()!);
-      else break;
-    }
+    while (this.queue[0]?.item && this.hub.kernel.settleTerminalInput(this.queue[0].item)) this.discard(this.queue.shift()!);
     if (!this.queue.length) return;
     if (this.priorityTaskId) {
       const task = this.hub.state.tasks.get(this.priorityTaskId);
@@ -1474,36 +1432,6 @@ export class LiveSession {
         if (this.current === turn) this.end({stopReason:"cancelled"});
         return;
       }
-      const assignment = this.hub.workflows?.model(this);
-      if (assignment) {
-        const options = this.setup.configOptions;
-        const option = Array.isArray(options) && options.find(o => o.category === "model" || optionId(o) === "model");
-        const configId = this.rec.workflowModel?.configId ?? optionId(option || undefined) ?? "model";
-        const saved = this.rec.selectedConfig?.[configId];
-        const baseline = this.rec.workflowModel ? this.rec.workflowModel.baseline : (saved ?? option?.currentValue);
-        const model = assignment.requested ?? assignment.inherited?.[configId] ?? baseline;
-        if (model && model !== (saved ?? option?.currentValue)) {
-          const response = await backend.conn.request("session/set_config_option",{sessionId:this.rec.backendSessionId,configId,type:"id",value:model});
-          if (this.current !== turn || turn.cancelledBy) {
-            if (this.current === turn) this.end({stopReason:"cancelled"});
-            return;
-          }
-          this.setup = {...this.setup,...response};
-          this.save({selectedConfig:{...this.rec.selectedConfig,[configId]:model}, workflowModel:{configId,baseline}});
-          this.notifyControls();
-        } else if (!model && this.rec.workflowModel) {
-          // An adapter may omit its default. Restore it with a new backend context
-          // and the standard handoff when a revised definition drops its model.
-          const selectedConfig = {...this.rec.selectedConfig};
-          delete selectedConfig[configId];
-          backend.close?.(this.rec.backendSessionId!);
-          this.hub.backends.stop(this.agentId);
-          this.hub.rotateBridge(this);
-          this.backend = undefined;
-          this.save({backendSessionId:undefined,renew:true,workflowModel:undefined,selectedConfig});
-          await this.ensureBackend();
-        }
-      }
     } catch (e) {
       if (this.current === turn) this.end({ stopReason: "error", failure: e });
       return;
@@ -1511,7 +1439,7 @@ export class LiveSession {
     // Stopped meanwhile: it ended already, or ends now.
     if (this.current !== turn) return;
     if (turn.cancelledBy) return this.end({ stopReason: "cancelled" });
-    if (!this.currentBatch(turn, turn.inputs).length) return this.end({ stopReason: "cancelled" });
+    if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
     first = turn.first;
     turn.held = turn.held.filter(i => i !== first);
     turn.openingPrompt = "withInbox";
@@ -1533,7 +1461,7 @@ export class LiveSession {
   }
 
   private submit(turn: Turn, batch: Input[]): void {
-    batch = this.currentBatch(turn, batch.filter(i => turn.inputs.includes(i)));
+    batch = batch.filter(i => turn.inputs.includes(i));
     if (!batch.length) {
       if (!turn.inputs.length && !turn.inserted) this.end({ stopReason: "cancelled" });
       return;
@@ -1550,32 +1478,20 @@ export class LiveSession {
     const sessionId = this.rec.backendSessionId!;
     const policy = this.hub.policy(this.agentId);
     const opening = turn.openingPrompt && batch.includes(turn.first);
-    const providers = [...this.hub.sessionProviders];
-    const context: ContentBlock[] = [];
-    for (const input of batch) input.promptProviders = undefined;
-    if (opening) {
-      for (const [, provider] of providers) {
-        const body = provider.context?.(this, turn);
-        if (body) {
-          context.push(assistantOnly(text(body)));
-          (turn.first.promptProviders ??= new Set()).add(provider);
-        }
-      }
-      if (turn.openingPrompt === "withInbox") {
-        const reserved = this.standingTokens + policy.reserveTokens + contentTokens(batch.flatMap(i => i.content)) +
-          contentTokens(this.prefaces.map(text)) + contentTokens(context);
-        const digest = this.hub.delivery.digest(this, Math.max(0, policy.promptTokens - reserved)).map(inputOf);
-        turn.inputs.splice(1, 0, ...digest);
-        turn.order!.splice(1, 0, ...digest);
-        turn.items.push(...itemsOf(digest));
-        batch.splice(1, 0, ...digest);
-        turn.openingPrompt = "context";
-      }
+    if (opening && turn.openingPrompt === "withInbox") {
+      const reserved = this.standingTokens + policy.reserveTokens + contentTokens(batch.flatMap(i => i.content)) +
+        contentTokens(this.prefaces.map(text));
+      const digest = this.hub.delivery.digest(this, Math.max(0, policy.promptTokens - reserved)).map(inputOf);
+      turn.inputs.splice(1, 0, ...digest);
+      turn.order!.splice(1, 0, ...digest);
+      turn.items.push(...itemsOf(digest));
+      batch.splice(1, 0, ...digest);
+      turn.openingPrompt = "context";
     }
     for (const input of batch) this.deliveryView(input, "sending");
     if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
       const left = policy.promptTokens - policy.reserveTokens - this.standingTokens - contentTokens(batch.flatMap((i) => i.content)) -
-        contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text)) - contentTokens(context);
+        contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text));
       if (textTokens(this.handoffPreface) > left && this.rec.contextCheckpoint) {
         const file = contextFile(this.agentId, this.rec.contextCheckpoint);
         const shorter = left >= 512 ? boundedText(this.hub.paths, this.agentId,
@@ -1585,24 +1501,12 @@ export class LiveSession {
         this.handoffPreface = shorter;
       }
     }
-    const content = [...this.prefaces.map(p => assistantOnly(text(p))), ...context, ...batch.flatMap(i => {
+    const content = [...this.prefaces.map(p => assistantOnly(text(p))), ...batch.flatMap(i => {
       if (!users(i)) return i.content;
       const given = this.spill(i.content, policy);
-      const scopes: ContentBlock[] = [];
-      for (const [, provider] of providers) {
-        const scope = provider.userScope?.(this, turn, i);
-        if (scope) {
-          scopes.push(assistantOnly(text(scope)));
-          (i.promptProviders ??= new Set()).add(provider);
-        }
-      }
-      i.deliveredAs = deliveredAs(i.content, given, scopes.length > 0, backend.caps.image);
-      return [...scopes, ...given];
+      i.deliveredAs = deliveredAs(i.content, given, backend.caps.image);
+      return given;
     })];
-    // Preparation can emit updates that revoke an input or unregister a contributor.
-    const current = this.currentBatch(turn, batch);
-    if (current.length !== batch.length || providers.some(([name, provider]) => this.hub.sessionProviders.get(name) !== provider))
-      return this.submit(turn, current);
     const tokens = contentTokens(content);
     if (tokens + this.standingTokens + policy.reserveTokens > policy.promptTokens) {
       const error = new RpcError(-32602, "This input exceeds the agent's prompt budget. The original is preserved in the conversation; split the input or reference a file.", { errorKind: "input_too_large" });
@@ -1616,7 +1520,7 @@ export class LiveSession {
     }
     if (!turn.inserted && !turn.recovering && this.rec.compact) return void this.recover(turn, new Error(
       "The conversation reached its context limit at the end of its last turn."), false);
-    if (!turn.inserted && !turn.recovering && !this.prefaces.length && !context.length && (this.used ?? 0) > 0) {
+    if (!turn.inserted && !turn.recovering && !this.prefaces.length && (this.used ?? 0) > 0) {
       const limit = this.contextLimit();
       const projected = this.estimated + tokens + policy.reserveTokens;
       if (projected > limit) return void this.recover(turn, new Error(
@@ -1865,8 +1769,7 @@ export class LiveSession {
     // Session-scoped async questions can still be answered in an idle main conversation.
     // Task attempts, stops, failures and backend replacement always retire their pending requests.
     if (this.hub.elicitations) {
-      const retainAsync = !turn.cancelledBy && !end.failure && end.stopReason === "end_turn" &&
-        !this.hub.agent(this.agentId).workflowOwner;
+      const retainAsync = !turn.cancelledBy && !end.failure && end.stopReason === "end_turn";
       this.hub.elicitations.cancel(this, retainAsync ? "blocking" : "turn");
     }
     // What is not in the conversation: on its way, or held by the hub.
@@ -1942,7 +1845,6 @@ export class LiveSession {
       this.hub.state.atomic(() => {
         this.hub.state.afterCommit(() => this.lifecycle.emit("turn.ended", source, { stopReason: end.stopReason, failed: !!end.failure }));
         this.hub.state.afterCommit(() => this.hub.kernel.hooks.emit("acp.turn_ended", { agentId: this.agentId, sessionId: this.id, turnId: turn.id, stopReason: end.stopReason, failed: !!end.failure }));
-        for (const provider of this.hub.sessionProviders.values()) provider.ended?.(this, turn, end);
         this.hub.delivery.turnEnded(this, turn, end);
         this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
       });
@@ -1952,7 +1854,7 @@ export class LiveSession {
     turn.done.resolve(end);
     this.releaseUserStop(false);
     if (!end.failure) this.save({ contextRecovery: undefined });
-    if (next.length && !this.hub.stopping) return this.resume(next,turn);
+    if (next.length && !this.hub.stopping) return this.resume(next);
     this.renewIfLong(end.failure);
     this.pump();
   }
@@ -2013,7 +1915,7 @@ export class LiveSession {
       turn.recovering = false;
       if (turn.cancelledBy || this.userStopping || this.hub.kernel.sourceStopped({ agentId: this.agentId, sessionId: this.id })) return this.end({ stopReason: "cancelled" });
       // Existing receipts stay valid; only the new backend's insertion is reset. Keep original order and tasks.
-      if (!this.currentBatch(turn, turn.inputs).length) return this.end({ stopReason: "cancelled" });
+      if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
       for (const input of turn.inputs) {
         if (input.item) {
           const rendered = this.hub.delivery.render(input.item, this);
@@ -2042,13 +1944,12 @@ export class LiveSession {
    * in the backend for later work), or was cancelled before insertion, and it is given
    * again, as a prompt.
    */
-  private resume(inputs: Input[], previous: Turn): void {
+  private resume(inputs: Input[]): void {
     const turn: Turn = { id: newId("turn"), protected: inputs.some(users), first: inputs[0], inputs, order: [...inputs], held: [], inserted: false, items: itemsOf(inputs), started: true, done: deferred() };
     turn.taskIds = this.hub.kernel.openTasks(this.id).filter((t) => !t.stopping).map((t) => t.id);
     this.current = turn;
     this.lifecycle.emit("turn.started", this.source(), { protected: turn.protected, taskIds: turn.taskIds });
     this.turnChanged();
-    for (const provider of this.hub.sessionProviders.values()) provider.inheritSeen?.(previous, turn);
     this.users(inputs[0]);
     this.hub.agentChanged(this.agentId);
     this.state("running");
@@ -2171,17 +2072,6 @@ export class LiveSession {
     turn.cancelledBy = "user";
     if (turn.started && this.backend) this.backend.cancel(this.rec.backendSessionId!);
     this.settle();
-  }
-
-  /** A provider has withdrawn its input. Only stop a turn that still belongs exclusively to it. */
-  revokeProviderInput(provider: string, messageId: string, notice: string): void {
-    const turn = this.current;
-    if (!turn || turn.cancelledBy || turn.first.provider !== provider || turn.first.messageId !== messageId ||
-        this.acceptsInput(provider, messageId)) return;
-    const shared = turn.protected || turn.inputs.some(input => input !== turn.first) || this.hub.kernel.openTasks(this.id).some(task => !task.stopping);
-    if (!shared) return this.halt(turn.id);
-    // An unsubmitted assignment will be filtered by the admission check. Once offered, its real receipt still owns it.
-    if (turn.first.in || turn.first.sent) this.steer({ origin: { kind: "system" }, prompt: [assistantOnly(text(notice))] }, turn.id);
   }
 
   /** The hub stops the running turn, for the work it ran for was stopped. */

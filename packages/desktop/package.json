@@ -34,7 +34,6 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "test:editor-ui": "npm run build && node test/editor-window.cjs",
-    "test:workflow-ui": "npm run build && node test/workflow-window.cjs",
     "test:menus-ui": "npm run build && node test/context-menu-window.cjs",
     "test:archive-ui": "npm run build && node test/archive-window.cjs",
     "test:ask-ui": "npm run build && node test/ask-window.cjs",

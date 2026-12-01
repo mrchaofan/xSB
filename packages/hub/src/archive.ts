@@ -5,18 +5,17 @@ import type { Hub } from "./hub.ts";
 import { Paths } from "./paths.ts";
 import type { LiveSession } from "./session.ts";
 import { ops } from "./state.ts";
-import { completed } from "./workflow-state.ts";
 
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 
-function isMessage(update: SessionUpdate, session: LiveSession): boolean {
-  const visible = userVisibleUpdate(update, session.supplementalInput);
+function isMessage(update: SessionUpdate): boolean {
+  const visible = userVisibleUpdate(update);
   if (!visible) return false;
   return ["user_message", "user_message_chunk", "agent_message", "agent_message_chunk"].includes(visible.sessionUpdate) ||
     !!visible._meta?.[Accepted.key] || !!visible._meta?.[ConversationEvent.key] || !!visible._meta?.[Question.key];
 }
 
-/** The archive is a directory of main conversations. Its mutations only change the root agent's metadata. */
+/** The archive is a directory of main conversations. Its mutations only change the agent's metadata. */
 export class Archive {
   private hub: Hub;
   private timer?: NodeJS.Timeout;
@@ -43,32 +42,17 @@ export class Archive {
     return this.sweep();
   }
 
-  root(agent?: AgentSpec): AgentSpec | undefined {
-    if (!agent?.workflowOwner) return agent;
-    const owner = this.hub.state.sessions.get(agent.workflowOwner);
-    return owner && this.hub.state.agents.get(owner.agentId);
-  }
-
   /** Cached for history subscriptions and frequent directory notifications. Mutations always recheck. */
   blockedHint(agentId: string): boolean { return this.lastBlocked.has(agentId); }
 
   /** One pass for a directory snapshot or sweep. The commit path reads live state anew. */
-  blockedRoots(): Set<string> {
+  blockedAgents(): Set<string> {
     const { state } = this.hub;
     const blocked = new Set<string>();
-    const add = (agentId: string) => {
-      const root = this.root(state.agents.get(agentId));
-      if (root) blocked.add(root.id);
-    };
+    const add = (agentId: string) => { if (state.agents.has(agentId)) blocked.add(agentId); };
     for (const session of this.hub.live.values()) {
       if (session.hasExecution || session.rec.openForms?.length || this.hub.permissions.waitingOn(session.agentId) ||
           this.hub.elicitations.waitingOn(session.agentId) || this.hub.urlElicitations.waitingOn(session.agentId)) add(session.agentId);
-    }
-    for (const flow of state.workflows.values()) {
-      if (flow.active && !flow.paused && !completed(flow)) {
-        const owner = state.sessions.get(flow.owner);
-        if (owner) add(owner.agentId);
-      }
     }
     for (const task of state.tasks.values()) {
       if (isTerminal(task.status)) continue;
@@ -89,7 +73,7 @@ export class Archive {
     queueMicrotask(() => {
       this.refreshPending = false;
       if (this.hub.stopping) return;
-      const blocked = this.blockedRoots();
+      const blocked = this.blockedAgents();
       const previous = this.lastBlocked;
       this.lastBlocked = blocked;
       for (const id of new Set([...blocked, ...previous])) {
@@ -103,8 +87,8 @@ export class Archive {
 
   /** A real prompt accepted for an archived conversation makes it visible, even when the turn finishes immediately. */
   newInput(session: LiveSession): void {
-    const root = this.root(this.hub.state.agents.get(session.agentId));
-    if (root?.archivedAt && !root.deleted) this.write(root, false, Date.now());
+    const agent = this.hub.state.agents.get(session.agentId);
+    if (agent?.archivedAt && !agent.deleted) this.write(agent, false, Date.now());
   }
 
   private write(agent: AgentSpec, archived: boolean, at: number): AgentSpec {
@@ -117,9 +101,9 @@ export class Archive {
 
   update(agentId: string, archived: boolean): AgentSpec {
     const agent = this.hub.state.agents.get(agentId);
-    if (!agent?.conversation || agent.workflowOwner || agent.deleted) throw RpcError.notFound("main conversation");
+    if (!agent?.conversation || agent.deleted) throw RpcError.notFound("main conversation");
     if (!!agent.archivedAt === archived) return agent;
-    if (archived && this.blockedRoots().has(agentId)) throw failure("archive_busy");
+    if (archived && this.blockedAgents().has(agentId)) throw failure("archive_busy");
     return this.write(agent, archived, Date.now());
   }
 
@@ -135,7 +119,7 @@ export class Archive {
     for (const { record: { ts, update } } of this.hub.state.store.readBackwardEntries(file, bytes)) {
       const timestamp = Date.parse(ts);
       if (timestamp < cutoff) break;
-      if (update && isMessage(update, session)) { latest = timestamp; break; }
+      if (update && isMessage(update)) { latest = timestamp; break; }
     }
     this.messages.set(session, { bytes, cutoff, latest });
     return latest !== undefined;
@@ -147,19 +131,18 @@ export class Archive {
     const cutoff = at - WEEK;
     const candidates = new Map<string, AgentSpec>();
     for (const agent of this.hub.state.agents.values()) {
-      if (agent.conversation && !agent.workflowOwner && !agent.deleted && !agent.archivedAt &&
+      if (agent.conversation && !agent.deleted && !agent.archivedAt &&
           Date.parse(agent.createdAt) < cutoff && (!agent.restoredAt || Date.parse(agent.restoredAt) < cutoff)) {
         candidates.set(agent.id, agent);
       }
     }
     if (!candidates.size) return { autoArchive };
-    const blocked = this.blockedRoots();
+    const blocked = this.blockedAgents();
     for (const id of blocked) candidates.delete(id);
     for (const session of this.hub.live.values()) {
-      const root = this.root(this.hub.state.agents.get(session.agentId));
-      if (!root || !candidates.has(root.id)) continue;
+      if (!candidates.has(session.agentId)) continue;
       // Existing transcripts are the authoritative clock. Opening history, renaming, and changing settings add no time.
-      if (Date.parse(session.rec.createdAt) >= cutoff || this.hasRecentMessage(session, cutoff)) candidates.delete(root.id);
+      if (Date.parse(session.rec.createdAt) >= cutoff || this.hasRecentMessage(session, cutoff)) candidates.delete(session.agentId);
     }
     // No await between the eligibility snapshot and the membership commit.
     if (candidates.size) {

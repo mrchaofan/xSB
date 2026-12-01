@@ -14,7 +14,6 @@ import { Hub } from "../src/hub.ts";
 import { initProject } from "../src/config.ts";
 import { ops } from "../src/state.ts";
 import { historyPage, historyImage, historyFiles, historyUpdate } from "../src/history.ts";
-import { adopt, empty } from "../src/workflow-state.ts";
 
 test("history pages keep multi-block messages intact and fetch normal and discarded images on demand", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-"));
@@ -123,7 +122,7 @@ test("legacy steered input stays on the page of its opening message", t => {
   assert.deepEqual(historyPage(store, "a", "s", page.cursor!, 1), { updates: older, cursor: null });
 });
 
-test("a plain ACP subscriber sees only the workflow assignment title live, on replay and in paged history", async t => {
+test("a plain ACP subscriber sees only the user-facing part of a system input live, on replay and in paged history", async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-acp-audience-")));
   const home = process.env.XSB_HOME;
   process.env.XSB_HOME = path.join(dir, "home");
@@ -136,14 +135,7 @@ test("a plain ACP subscriber sees only the workflow assignment title live, on re
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await hub.start();
-  const owner = hub.createConversation(), node = "整理剧本";
-  const flow = empty(owner.id);
-  adopt(flow, { graphJsonl: [{ node, requirements: "整理人物表" }, { node: "交付", kind: "end" },
-    { from: node, to: "交付" }].map(row => JSON.stringify(row)).join("\n") }, false);
-  const worker = hub.createConversation("codex", node, { owner: owner.id, node, bind(agentId, sessionId) {
-    Object.assign(flow.instances[node], { agentId, sessionId });
-    return ops.workflow(flow);
-  } });
+  const worker = hub.createConversation("codex"), node = "整理剧本";
   const socket = net.connect(hub.paths.socket("acp"));
   await once(socket, "connect");
   client = new Connection(socket, socket, "ACP audience");
@@ -158,9 +150,7 @@ test("a plain ACP subscriber sees only the workflow assignment title live, on re
   const blocks = [{ ...text(title), annotations: { audience: ["user", "assistant"] } }, assistantOnly(text("PRIVATE assignment body"))];
   worker.accept(messageId, origin, blocks);
   for (const content of blocks) worker.emit({ sessionUpdate: "user_message_chunk", messageId, content, _meta: { [OriginExt.key]: origin } });
-  // Old workers saved peer inputs without audience annotations and audited model context in transcript metadata.
-  worker.emit({ sessionUpdate: "user_message_chunk", messageId: "old-peer", content: text("PRIVATE peer input"),
-    _meta: { [OriginExt.key]: { kind: "agent", agentId: owner.agentId, sessionId: owner.id, role: "message" } } });
+  // Older transcripts audited model context in transcript metadata.
   worker.emit({ sessionUpdate: "session_info_update", _meta: { "dev.xsb/workflow-log": { context: "PRIVATE older scope" }, "example/status": "ready" } });
   worker.emit({ sessionUpdate: "agent_message_chunk", messageId: "reply", content: text("人物表已整理") });
   const assertView = (view: SessionUpdate[]) => {
@@ -179,51 +169,39 @@ test("a plain ACP subscriber sees only the workflow assignment title live, on re
   await client.request("session/resume", { sessionId: worker.id, replayFrom: { type: "start" } });
   assertView(updates);
   assert.equal(worker.rec.backendSessionId, undefined);
-
-  const oldNotice = JSON.stringify({ escalate: node, message: "PRIVATE controller input", paused: true });
-  const oldSystemMessage = { kind: "system", role: "message" };
-  const historicalInput = (messageId: string, body: string, from: object) => owner.emit({
-    sessionUpdate: "user_message_chunk", messageId, content: text(body), _meta: { [OriginExt.key]: from },
-  });
-  historicalInput("old-notice", oldNotice, oldSystemMessage);
-  historicalInput("old-excerpt", JSON.stringify({ excerpt: oldNotice, context_ref: "ref" }), oldSystemMessage);
-  historicalInput("user", oldNotice, { kind: "user" });
-  historicalInput("ordinary", "Ordinary system mail", oldSystemMessage);
-  const mainHistory = await client.request<HistoryPage>(History.page, { sessionId: owner.id });
-  assert.deepEqual(mainHistory.updates.filter(u => u.sessionUpdate === "user_message_chunk").map(u => u.messageId), ["user", "ordinary"]);
 });
 
 test("successful native file changes across a conversation survive paging, rename, deletion and retries", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-file-history-"));
   try {
     const hub = new Hub(dir);
-    const main = hub.createConversation(), worker = hub.createConversation(), other = hub.createConversation();
+    const main = hub.createConversation(), other = hub.createConversation();
     const workspace = path.join(dir, "work");
-    hub.state.commit([ops.putAgent({ ...hub.agent(worker.agentId), workspace, workflowOwner: main.id, workflowNode: "Write" })]);
+    hub.state.commit([ops.putAgent({ ...hub.agent(main.agentId), workspace })]);
     const report = path.join(workspace, "report.md"), final = path.join(workspace, "final.md"), cover = path.join(dir, "cover.png");
     const event = (id: string, fields: object) => ({ sessionUpdate: "tool_call_update", toolCallId: id, ...fields });
     const diff = (changes: object[]) => [{ type: "diff", changes, patch: { format: "git_patch", text: "private patch text" } }];
-    const files = () => historyFiles(hub, main.id).files;
+    const files = () => historyFiles(hub, main).files;
     const start = event("write", { name: "Write", kind: "edit", status: "in_progress", content: diff([{ operation: "add", path: report }]) });
     assert.deepEqual(historyUpdate(start, main.id, 0)?.content, [{ type: "diff", changes: [{ operation: "add", path: report }] }]);
     main.emit(start);
     other.emit(event("outside", { status: "completed", content: diff([{ operation: "add", path: cover }]) }));
-    worker.emit(event("read", { status: "completed", locations: [{ path: cover }] }));
-    worker.emit(event("failed", { status: "failed", content: diff([{ operation: "modify", path: cover }]) }));
+    main.emit(event("read", { status: "completed", locations: [{ path: cover }] }));
+    main.emit(event("failed", { status: "failed", content: diff([{ operation: "modify", path: cover }]) }));
     assert.deepEqual(files(), []);
     main.emit(event("write", { status: "completed" }));
     assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
     for (const id of ["edit", "edit-again"]) {
-      worker.emit(event(id, { name: "Edit", status: "completed", content: diff([{ operation: "modify", path: "report.md" }]) }));
-      assert.deepEqual(files(), [{ path: report, agentId: worker.agentId }]);
+      main.emit(event(id, { name: "Edit", status: "completed", content: diff([{ operation: "modify", path: "report.md" }]) }));
+      assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
     }
 
-    worker.emit(event("rename", { status: "completed", content: diff([{ operation: "move", oldPath: "report.md", path: "final.md" }]) }));
+    main.emit(event("rename", { status: "completed", content: diff([{ operation: "move", oldPath: "report.md", path: "final.md" }]) }));
     main.emit(event("write", { status: "completed" })); // A repeated terminal update must not resurrect the old path.
     for (let i = 0; i < 14; i++)
       main.emit({ sessionUpdate: "user_message_chunk", messageId: "m" + i, content: { type: "text", text: "later message" } });
-    assert.deepEqual(files(), [{ path: final, agentId: worker.agentId }]);
-    worker.emit(event("delete", { status: "completed", content: diff([{ operation: "delete", path: final }]) }));
+    assert.deepEqual(files(), [{ path: final, agentId: main.agentId }]);
+    main.emit(event("delete", { status: "completed", content: diff([{ operation: "delete", path: final }]) }));
     assert.deepEqual(files(), []);
 
     const image = event("image", { status: "completed", rawOutput: { status: "completed", savedPath: cover, result: "base64" } });
@@ -245,7 +223,8 @@ test("successful native file changes across a conversation survive paging, renam
     main.emit(event("unchanged", { name: "Write", status: "completed", rawInput: { file_path: report } }));
     main.emit(event("read-notebook", { name: "Read", status: "completed", rawInput: { notebook_path: report } }));
     assert.deepEqual(files(), [cover, notebook, final].map(path => ({ path, agentId: main.agentId })));
-    assert.deepEqual(historyFiles(new Hub(dir), main.id).files, files());
+    const restarted = new Hub(dir);
+    assert.deepEqual(historyFiles(restarted, restarted.session(main.id)).files, files());
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -278,7 +257,7 @@ test("desktop history subscribers receive legacy tool starts live and in pages, 
   const page = await client.request<HistoryPage>(History.page, { sessionId: session.id });
   assert.deepEqual(live, [{ ...start, rawInput: target }, end]);
   assert.deepEqual(page.updates.filter(u => u.toolCallId === "edit"), live);
-  assert.deepEqual(historyFiles(hub, session.id).files, [{ path: path.join(dir, "notes.ipynb"), agentId: session.agentId }]);
+  assert.deepEqual(historyFiles(hub, session).files, [{ path: path.join(dir, "notes.ipynb"), agentId: session.agentId }]);
 });
 
 test("desktop subscribes without reading histories, pages the visible chat and receives live images as references", async t => {

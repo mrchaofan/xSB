@@ -8,21 +8,12 @@
  *   !background <delay> <ms|waitForInput> schedule native background notification work after this execution
  *   !bgtool <delay> <perm|elicit|none> [json] start a cancellable tool call listed in `background`; after <delay> it asks
  *                         the client (permission, or the form in json) and ends with the answer; `tool_call/cancel` ends it
- *   !call <tool> <json>   call a tool of the "workflow" MCP server and emit its result;
- *                         "$last" in the JSON is the id of the task or job started last,
- *                         "$task" the id of the <xsb-task> it stands in, or else of the one
- *                         the session was given last (left as it is without one: it may be
- *                         meant for the instructions of a task this session dispatches)
  *   !plugin <tool> <json> call a real additional stdio MCP server selected with --plugin <name>
- *   !done <result>        report_result on that task
  *   !echo                 emit the whole prompt, as a prompt without directives is
  *   !readFile <path>      read a file in the backend's working directory
  *   !audiences            report the ACP audiences on the last inserted prompt's blocks
- *   !await <json>         subscribe to every task dispatched since the last !await
  *   !perm                 ask the client for permission and emit the outcome
  *   !servers              emit the names of the MCP servers the session was given
- *   !tools                emit the names of the team's tools the session has now
- *   --choose-saved NODE   call choose(NODE) when a routing continuation presents a saved delivery
  *   !usage <n>            report that the conversation uses n tokens of context
  *   !update <json>        emit a native ACP session update
  *   !images               emit image data retained in this backend conversation
@@ -50,16 +41,12 @@ type Session = {
   /** How many times `/compact` compacted it. */
   compacted?: number;
   id: string;
-  mcp?: Connection;
   plugin?: Connection;
   running: boolean;
   cancelled: boolean;
   lines: string[];
   wake?: () => void;
   onInput?: () => void;
-  taskIds: string[];
-  /** The <xsb-task> the session was given last. */
-  task?: string;
   /** The prompt of the running work, as text. */
   prompt: string;
   audiences?: (string[] | null)[];
@@ -89,13 +76,12 @@ let formElicitation = false;
 let rejectedContext = false;
 
 async function open(id: string, mcpServers: any[]): Promise<Session> {
-  const session: Session = { id, running: false, cancelled: false, lines: [], taskIds: [], prompt: "", servers: mcpServers.map((s) => s.name), held: [], images: [] };
-  for (const server of mcpServers.filter((s) => s.name === "workflow" || s.name === plugin)) {
+  const session: Session = { id, running: false, cancelled: false, lines: [], prompt: "", servers: mcpServers.map((s) => s.name), held: [], images: [] };
+  for (const server of mcpServers.filter((s) => s.name === plugin)) {
     const env = Object.fromEntries(server.env.map((e: any) => [e.name, e.value]));
     const proc = spawn(server.command, server.args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
     const bridge = new Connection(proc.stdout, proc.stdin, "mcp");
-    if (server.name === plugin) session.plugin = bridge;
-    else session.mcp = bridge;
+    session.plugin = bridge;
     await bridge.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "mock", version: "0" } });
     bridge.notify("notifications/initialized");
   }
@@ -112,19 +98,17 @@ const say = (session: Session, text: string): void => {
   update(session, { sessionUpdate: "agent_message_chunk", messageId: session.message, content: { type: "text", text } });
 };
 
-async function tool(session: Session, name: string, args: unknown, pluginTool = false): Promise<string> {
+async function tool(session: Session, name: string, args: unknown): Promise<string> {
   const toolCallId = `call_${++counter}`;
   session.message = undefined;
-  update(session, { sessionUpdate: "tool_call_update", toolCallId, title: name, name: `mcp__${pluginTool ? plugin : "workflow"}__${name}`, status: "in_progress" });
-  const server = pluginTool ? session.plugin : session.mcp;
-  const result = await server!.request("tools/call", { name, arguments: args });
+  update(session, { sessionUpdate: "tool_call_update", toolCallId, title: name, name: `mcp__${plugin}__${name}`, status: "in_progress" });
+  const result = await session.plugin!.request("tools/call", { name, arguments: args });
   update(session, { sessionUpdate: "tool_call_update", toolCallId, status: result.isError ? "failed" : "completed" });
   return result.content[0].text;
 }
 
 async function step(session: Session, line: string): Promise<void> {
-  const [, directive, own, rest = ""] = /^!(\w+)(?:@(t_\w+))?\s*(.*)$/.exec(line) ?? [];
-  const task = own ?? session.task ?? "";
+  const [, directive, rest = ""] = /^!(\w+)\s*(.*)$/.exec(line) ?? [];
   switch (directive) {
     case "update":
       return update(session, JSON.parse(rest));
@@ -177,7 +161,8 @@ async function step(session: Session, line: string): Promise<void> {
           const answer = await conn.request("elicitation/create", { ...JSON.parse(json), mode: "form", sessionId: session.id, toolCallId }).catch(() => ({ action: "cancel" }));
           update(session, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: `bg answer: ${JSON.stringify(answer)}` } }] });
           end(answer.action === "accept" ? "completed" : "failed");
-        } else end("completed");
+        } else if (kind === "silent") tasks.delete(toolCallId); // ends without telling the client
+        else end("completed");
       }, Number(delay));
       return;
     }
@@ -191,17 +176,9 @@ async function step(session: Session, line: string): Promise<void> {
       });
       session.wake = undefined;
       return;
-    case "plugin":
-    case "call": {
+    case "plugin": {
       const [, name, json = "{}"] = /^(\w+)\s*(.*)$/.exec(rest)!;
-      const out = await tool(session, name, JSON.parse(json.replaceAll("$last", session.taskIds.at(-1) ?? "").replaceAll("$task", task || "$task")), directive === "plugin");
-      const id = /"task_id": "(t_\w+)"/.exec(out)?.[1];
-      if ((name === "dispatch_task" || name === "start_job") && id) session.taskIds.push(id);
-      return say(session, `result(${name}): ${out}\n`);
-    }
-    case "done": {
-      const out = await tool(session, "report_result", { task_id: task, result: rest });
-      return say(session, `result(report_result): ${out}\n`);
+      return say(session, `result(${name}): ${await tool(session, name, JSON.parse(json))}\n`);
     }
     case "echo":
       return say(session, `echo: ${session.prompt.replaceAll("\n", " | ")}\n`);
@@ -225,14 +202,6 @@ async function step(session: Session, line: string): Promise<void> {
       return say(session, `images: ${JSON.stringify(session.images)}\n`);
     case "servers":
       return say(session, `servers: ${session.servers.join(", ")}\n`);
-    case "tools": {
-      const { tools } = await session.mcp!.request("tools/list", {});
-      return say(session, `tools: ${tools.map((t: any) => t.name).join(", ")}\n`);
-    }
-    case "await": {
-      const out = await tool(session, "subscribe", { ...JSON.parse(rest || "{}"), task_ids: session.taskIds.splice(0) });
-      return say(session, `result(subscribe): ${out}\n`);
-    }
     case "perm": {
       const toolCallId = `call_${++counter}`;
       const answer = await conn.request("session/request_permission", {
@@ -269,22 +238,6 @@ async function step(session: Session, line: string): Promise<void> {
 }
 
 const textOf = (prompt: any[]): string => prompt.map((b) => b.text ?? `<${b.type} ${b.mimeType ?? b.uri}>`).join("\n");
-/**
- * Take note of the tasks a prompt gives; the directives in a task's instructions are that task's. What a result
- * quotes (a peer may repeat the task it was given) is not given to this session.
- */
-const given = (session: Session, text: string): string =>
-  text
-    .split(/(<xsb-task-results?[\s\S]*?<\/xsb-task-results?>)/)
-    .map((part) =>
-      part.startsWith("<xsb-task-result")
-        ? part
-        : part.replace(/(<xsb-task [^>]*task-id="(t_\w+)"[^>]*>)([\s\S]*?)(<\/xsb-task>)/g, (_, head, id, body, tail) => {
-            session.task = id;
-            return head + body.replace(/^!(\w+)/gm, `!$1@${id}`) + tail;
-          }),
-    )
-    .join("");
 const program = (source: string): string[] => {
   const lines = source.split("\n").filter((l) => l.startsWith("!"));
   return lines.length ? lines : [`!say echo: ${source.replaceAll("\n", " | ")}`];
@@ -299,17 +252,13 @@ function insert(session: Session, prompt: any[], answer?: (r: { messageId: strin
   answer?.({ messageId });
   const text = textOf(prompt);
   session.prompt = session.running ? `${session.prompt}\n${text}` : text;
-  const chooseSaved = flags.indexOf("--choose-saved");
-  if (chooseSaved >= 0 && /^## (Saved delivery|已保存的交付)$/m.test(text) && /^## (Candidate nodes|候选节点)$/m.test(text))
-    session.lines.unshift("!call choose " + JSON.stringify({node: flags[chooseSaved + 1]}));
-  else session.lines.unshift(...program(given(session, text)));
+  session.lines.unshift(...program(text));
 }
 
 /** Work until there is nothing left, then take what was held: each held prompt is the next work. */
 async function work(session: Session, origin?: unknown): Promise<void> {
   session.running = true;
   session.cancelled = false;
-  session.taskIds = [];
   update(session, { sessionUpdate: "state_update", state: "running" });
   while (session.lines.length && !session.cancelled) {
     await step(session, session.lines.shift()!);
@@ -409,7 +358,8 @@ conn.onRequest("session/prompt", (p) => {
 });
 conn.onRequest("tool_call/cancel", (p) => {
   const end = sessions.get(p.sessionId)?.background?.get(p.toolCallId);
-  if (!end) throw RpcError.notFound("tool call");
+  // As claude-agent-acp and codex-acp answer for work that is no longer running in the background.
+  if (!end) throw RpcError.invalidParams(`Tool call ${p.toolCallId} is not running in the background, so it cannot be cancelled.`);
   end("cancelled");
   return {};
 });

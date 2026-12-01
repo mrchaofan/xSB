@@ -1,10 +1,10 @@
 # 模型未看到的内容：多角色方案下的评估（2026-11-25）
 
-范围：当前 main 工作树的多角色模型（主会话 + 工作流节点会话，见 [WORKFLOWS.md](WORKFLOWS.md)），覆盖中枢（packages/hub）与桌面端（packages/desktop）。只读评估，未改代码。行号以评估时工作树为准。
+范围：当前 main 工作树的多角色模型（主会话 + 工作流节点会话），覆盖中枢（packages/hub）与桌面端（packages/desktop）。只读评估，未改代码。行号以评估时工作树为准。
 
 ## 修复状态（同日）
 
-P0-1 至 P2-10 已按第四节实现，规则写入 [TURN-LIFECYCLE.md](TURN-LIFECYCLE.md) 第 4 节"用户所见即模型所见"和 [WORKFLOWS.md](WORKFLOWS.md)。
+P0-1 至 P2-10 已按第四节实现，规则写入 [TURN-LIFECYCLE.md](TURN-LIFECYCLE.md) 第 4 节"用户所见即模型所见"和当时的 WORKFLOWS.md。
 
 - 中枢新增测试：turns.test 4 条（失败补交且只补一次、补交后拒绝重发；同 id 重发只投一份并可查状态；停止撤回有记录且不补交；关闭期间输入留在收件箱）、workflow.test 2 条（重启只扣留工作流插话、已插入交给 kernel.resume；未送达的插话不挡图）。
 - 桌面端新增测试：desktop.test 2 条（中枢未收到的消息不删除、重启后仍在并用原 id 重发；按记录显示待送达、欠交、已补交，回显取代待送达而不追加）。

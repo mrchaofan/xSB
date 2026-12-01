@@ -2,9 +2,9 @@
  * The hub as an ACP v2 agent: what an editor, the CLI or the desktop app talks to.
  *
  * Each new ACP session starts an independent main conversation. Extensions expose
- * its workflow, active task conversations and installed backends.
+ * the conversations, their history and tasks, and the installed backends.
  */
-import { ConversationArchive, SessionControls, ToolServers, Workflow, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
+import { ConversationArchive, SessionControls, ToolServers, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
 import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
 import { describeBackends, loadProjectConfig, saveProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
@@ -64,7 +64,6 @@ export class Client {
             [ConversationArchive.capability]: { version: 1 },
             [History.capability]: { version: 1 },
             [SessionControls.capability]: { version: 1 },
-            ["dev.xsb/workflow"]: { version: 1 },
             [Backends.capability]: { version: 1 },
             [Tasks.capability]: { version: 1 },
             [OriginExt.capability]: { version: 1 },
@@ -79,7 +78,7 @@ export class Client {
 
     conn.onRequest("session/new", async (p) => {
       if (p._meta?.[Agents.sessionKey]) throw RpcError.invalidParams("Use session/resume to open an existing conversation");
-      const session = hub.createConversation(p._meta?.[Workflow.backend],p.title,undefined,Array.isArray(p.mcpServers) ? p.mcpServers : []);
+      const session = hub.createConversation(p._meta?.[Agents.backendKey], p.title, Array.isArray(p.mcpServers) ? p.mcpServers : []);
       this.attach(session);
       return { sessionId: session.id, ...setup(session), _meta: sessionMeta(session) };
     });
@@ -87,11 +86,10 @@ export class Client {
     // Resuming with `replayFrom` replays the transcript first, then says where the session's work stands.
     conn.onRequest("session/resume", (p) => {
       const session = hub.session(p.sessionId);
-      hub.workflows.accessible(session);
       if (p.replayFrom && p.replayFrom.type !== "start") throw RpcError.invalidParams(`unsupported replayFrom "${p.replayFrom.type}"`);
       if (p.replayFrom) {
         for (const { update } of hub.state.store.read(Paths.transcript(session.agentId, session.id))) {
-          const view = userVisibleUpdate(update, session.supplementalInput);
+          const view = userVisibleUpdate(update);
           if (view) conn.notify("session/update", { sessionId: session.id, update: view });
         }
       }
@@ -102,34 +100,31 @@ export class Client {
 
     conn.onRequest(History.page, (p) => {
       const session = hub.session(p.sessionId);
-      hub.workflows.readable(session);
       if (p.before !== undefined && (!Number.isSafeInteger(p.before) || p.before < 0)) throw RpcError.invalidParams("invalid history cursor");
       // Subscribe at the end of the log without reading it. Later pages stop at this same
       // offset, so records arriving after attachment appear exactly once as live updates.
       const page = p.attachOnly === true && p.before === undefined
         ? { updates: [], cursor: hub.state.store.completeBytes(Paths.transcript(session.agentId, session.id)) || null, deferred: true }
-        : historyPage(hub.state.store, session.agentId, session.id, p.before, 10, session.supplementalInput);
+        : historyPage(hub.state.store, session.agentId, session.id, p.before, 10);
       if (p.before === undefined) this.attach(session);
-      return { ...page, state: session.busy ? "running" : "idle", agent: hub.agentInfo(hub.agent(session.agentId)) };
+      const plans = Object.values(session.rec.plans ?? {});
+      return { ...page, state: session.busy ? "running" : "idle", agent: hub.agentInfo(hub.agent(session.agentId)), ...(plans.length && { plans }) };
     });
     conn.onRequest(History.files, (p) => {
       const session = hub.session(p.sessionId);
-      hub.workflows.readable(session);
-      if (hub.isDeleted(hub.agent(session.agentId)) || hub.workflows.owner(session) !== session.id)
-        throw RpcError.notFound("main conversation");
-      return historyFiles(hub, session.id);
+      if (hub.agent(session.agentId).deleted) throw RpcError.notFound("main conversation");
+      return historyFiles(hub, session);
     });
     conn.onRequest(History.image, (p: HistoryImage) => {
       const session = hub.session(p.sessionId);
-      hub.workflows.readable(session);
       if (!this.attached.has(session)) throw RpcError.notFound("unattached session");
-      return historyImage(hub.state.store, session.agentId, p, session.supplementalInput);
+      return historyImage(hub.state.store, session.agentId, p);
     });
 
     conn.onRequest("session/list", (p) => {
       const agentId = p._meta?.[Agents.sessionKey];
       const sessions = [...hub.live.values()]
-        .filter((s) => hub.state.agents.has(s.agentId) && (!agentId || s.agentId === agentId) && hub.agent(s.agentId).conversation && !hub.agent(s.agentId).workflowOwner)
+        .filter((s) => hub.state.agents.has(s.agentId) && (!agentId || s.agentId === agentId) && hub.agent(s.agentId).conversation)
         .filter((s) => !hub.agent(s.agentId).deleted && !hub.agent(s.agentId).archivedAt)
         .map((s) => ({
           sessionId: s.id,
@@ -143,7 +138,6 @@ export class Client {
 
     conn.onRequest("session/close", (p) => {
       const session = hub.session(p.sessionId);
-      hub.workflows.accessible(session);
       // Closing detaches this client. The session belongs to the agent and lives on.
       session.clients.delete(this);
       this.attached.delete(session);
@@ -160,23 +154,17 @@ export class Client {
       // Answered once it is in the conversation; the user's word never waits behind work (kernel.ts, `deliveryPolicy`).
       const origin = userOrigin(p);
       origin.messageId ??= newId("m");
-      // The same message sent again (its answer was lost): no second copy, and no second workflow interruption.
+      // The same message sent again (its answer was lost): no second copy.
       if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
       session.clearSuggestions();
       hub.elicitations.cancel(session, "blocking");
-      hub.workflows.input(session,origin.messageId,p.prompt,p._meta?.[Workflow.target]);
-      if (!hub.agent(session.agentId).workflowOwner) {
-        const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
-        const title = typeof first === "string" ? conversationTitle(first) : "";
-        session.save({ promptedAt: now(), ...(title && { title }) });
-        hub.agentChanged(session.agentId);
-      }
-      const messageId = origin.messageId;
-      // An interruption is the workflow's only once the model has it: one that never gets there blocks nothing.
-      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this)).catch((e) => {
-        session.userInputDiscarded(messageId);
-        throw e;
-      });
+      // Accepted user input protects the current turn at once (docs/TURN-LIFECYCLE.md).
+      session.protect();
+      const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
+      const title = typeof first === "string" ? conversationTitle(first) : "";
+      session.save({ promptedAt: now(), ...(title && { title }) });
+      hub.agentChanged(session.agentId);
+      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
     });
 
     conn.onRequest(MessageDelivery.cancel, (p) => {
@@ -198,7 +186,7 @@ export class Client {
     // The user's stop: the session's work, and the tasks it works on (delivery.ts, `userStop`).
     conn.onNotification("session/cancel", (p) => {
       const session = hub.live.get(p?.sessionId);
-      if (session) { hub.workflows.accessible(session); hub.workflows.userStop(session); }
+      if (session) hub.delivery.userStop(session);
     });
 
     conn.onRequest(Boundaries.clear, (p) => {
@@ -228,10 +216,9 @@ export class Client {
     // ---- agents ------------------------------------------------------------
 
     conn.onRequest(Agents.list, (p) => {
-      const blocked = hub.archive.blockedRoots();
-      const agents = [...hub.state.agents.values()].filter(a => a.conversation && !hub.isDeleted(a) &&
-        (p?.includeArchived === true || !hub.archive.root(a)?.archivedAt) &&
-        (!a.workflowOwner || hub.workflows.read(a.workflowOwner).instances[a.workflowNode!]?.agentId === a.id || hub.workflows.retired(a.id)));
+      const blocked = hub.archive.blockedAgents();
+      const agents = [...hub.state.agents.values()].filter(a => a.conversation && !a.deleted &&
+        (p?.includeArchived === true || !a.archivedAt));
       return { agents: agents.map(a => hub.agentInfo(a, blocked)) };
     });
     conn.onRequest(ConversationArchive.get, () => hub.archive.sweep());
@@ -248,7 +235,7 @@ export class Client {
     // The user's choices for a main conversation: its title, icon and backend.
     conn.onRequest(Agents.set, (p) => {
       const agent = hub.state.agents.get(p?.agentId);
-      if (!agent || hub.isDeleted(agent) || agent.workflowOwner) throw RpcError.notFound(`agent ${p?.agentId}`);
+      if (!agent || agent.deleted) throw RpcError.notFound(`agent ${p?.agentId}`);
       if (p.title !== undefined && (typeof p.title !== "string" || !p.title.trim() || p.title.trim().length > 64))
         throw RpcError.invalidParams("title must be a nonempty string of at most 64 characters");
       let next = agent;
@@ -279,7 +266,7 @@ export class Client {
     });
     conn.onRequest(Agents.migrate, (p) => {
       const agent = hub.state.agents.get(p?.agentId);
-      if (!agent || agent.workflowOwner) throw RpcError.notFound(`agent ${p?.agentId}`);
+      if (!agent) throw RpcError.notFound(`agent ${p?.agentId}`);
       if (typeof p.backend !== "string" || !p.backend) throw RpcError.invalidParams("backend must be a name");
       const created = hub.migrate(agent.id, p.backend);
       return { agent: hub.agentInfo(hub.agent(created.agentId)) };
@@ -289,16 +276,6 @@ export class Client {
       return {};
     });
     conn.onRequest(Agents.purge, () => hub.purgeDeleted());
-    conn.onRequest(Workflow.get, p => hub.workflows.get(p.sessionId));
-    conn.onRequest(Workflow.list, () => ({ workflows: hub.workflows.list() }));
-    conn.onRequest(Workflow.stop, p => {
-      if (!p || typeof p.sessionId !== "string" || typeof p.version !== "string" ||
-          (p.node !== undefined && typeof p.node !== "string") ||
-          Object.keys(p).some(k => !["sessionId", "version", "node", "_meta"].includes(k)))
-        throw RpcError.invalidParams("Expected sessionId, version and optionally one node name");
-      return hub.workflows.stop(p.sessionId, p.version, p.node);
-    });
-    for (const action of ["pause","resume","rollback"] as const) conn.onRequest(Workflow[action], p => hub.workflows.control(p.sessionId,action,p.nodes));
 
     // ---- backends and tasks ---------------------------------------
 
@@ -331,7 +308,6 @@ export class Client {
   /** A session this client may drive. Attaching is implicit: the hub is local and single-user. */
   private own(sessionId: string): LiveSession {
     const session = this.hub.session(sessionId);
-    this.hub.workflows.accessible(session);
     if (!this.attached.has(session)) this.attach(session);
     return session;
   }

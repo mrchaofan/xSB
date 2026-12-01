@@ -4,11 +4,10 @@ import path from "node:path";
 import readline from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Paths, describeBackends, findProject, globalConfigPath, hubSocket, initProject, readHubInfo, stopHub } from "@xsb/hub";
-import { Agents, Backends, Workflow, Tasks, exitCode, explain, isTerminal, text } from "@xsb/protocol";
+import { Agents, Backends, Tasks, exitCode, explain, isTerminal, text } from "@xsb/protocol";
 import type { AgentInfo, BackendInfo, Connection, PermissionRequest, PermissionResponse, Task, Language } from "@xsb/protocol";
 import { connectHub } from "./client.ts";
 import type { HubConnection } from "./client.ts";
-import type { WorkflowView } from "@xsb/protocol";
 import { Printer } from "./printer.ts";
 import { language, t } from "./text.ts";
 import type { Shown } from "./text.ts";
@@ -19,7 +18,7 @@ const why = (e: unknown): string => explain(e, language);
 type Args = { _: string[]; [flag: string]: string | boolean | string[] };
 
 /** Flags that take no value: what follows them is the next argument, not theirs. */
-const SWITCHES = new Set(["new", "history", "help", "keep", "history-only", "workflow-target"]);
+const SWITCHES = new Set(["new", "history", "help", "keep"]);
 
 function parse(argv: string[]): Args {
   const args: Args = { _: [] };
@@ -35,11 +34,6 @@ function parse(argv: string[]): Args {
 
 const flag = (args: Args, name: string): string | undefined =>
   typeof args[name] === "string" ? (args[name] as string) : undefined;
-
-function messageScope(args: Args) {
-  if (args["history-only"] && args["workflow-target"]) throw Error("Choose one message target");
-  return args["history-only"] ? "history" : args["workflow-target"] ? "workflow" : undefined;
-}
 
 function project(args: Args): Paths {
   const dir = flag(args, "project") ?? findProject();
@@ -71,17 +65,6 @@ async function run(args: Args): Promise<void> {
       }
       if (rest[0] === "list" || rest.length === 0) return report(args,"sessions");
       throw Error("xsb session new [title] [--backend NAME] | list");
-    case "workflow": {
-      const [action,id,...nodes] = rest;
-      if (!id || !(action === "show" || action === "pause" || action === "resume" || action === "rollback"))
-        throw Error("xsb workflow show|pause|resume|rollback SESSION [NODE ...]");
-      const conn = await connectHub(project(args),false);
-      try {
-        const graph = await conn.request<WorkflowView>(action === "show" ? Workflow.get : Workflow[action],{sessionId:id,...(nodes.length ? {nodes} : {})});
-        console.log(JSON.stringify(graph,null,2));
-      } finally { conn.close(); }
-      return;
-    }
     case "backends":
       return listBackends(args);
     case "chat":
@@ -158,7 +141,7 @@ async function openSession(
       cwd: process.cwd(),
       title,
       mcpServers: [],
-      _meta: { [Workflow.backend]: backend },
+      _meta: { [Agents.backendKey]: backend },
     })
   ).sessionId;
 }
@@ -209,7 +192,7 @@ async function chat(args: Args, agentId: string | undefined): Promise<void> {
       if (running > 0) printer.line(t.interjecting);
       running++;
       conn
-        .turn(sessionId, [text(input)],messageScope(args))
+        .turn(sessionId, [text(input)])
         .then((stopReason) => stopReason !== "end_turn" && printer.line(t.stopped(stopReason)), (e) => printer.line(t.failed(why(e))))
         .finally(() => {
           running--;
@@ -241,7 +224,7 @@ async function send(args: Args, agentId: string | undefined, message: string): P
   printer.labels.set(sessionId, sessionId);
   try {
     // To an agent at work, it goes into the running turn, and this follows that turn to its end.
-    const stopReason = await conn.turn(sessionId, [text(message)],messageScope(args));
+    const stopReason = await conn.turn(sessionId, [text(message)]);
     if (stopReason !== "end_turn") printer.line(t.stopped(stopReason));
   } finally {
     printer.endLine();

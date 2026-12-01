@@ -3,15 +3,13 @@ import type { ContentBlock, SessionUpdate } from "./acp.ts";
 import { Accepted, DeliveredAs, Discarded, OriginExt } from "./ext.ts";
 import type { OriginMeta } from "./ext.ts";
 
-export type SupplementalInput = (origin: OriginMeta, block?: ContentBlock) => boolean;
-
 /** Project model content onto a human-facing ACP connection, including records written before audiences were stored. */
-export function userVisibleUpdate(update: SessionUpdate, supplementalOrigin?: SupplementalInput): SessionUpdate | undefined {
+export function userVisibleUpdate(update: SessionUpdate): SessionUpdate | undefined {
   const meta = update._meta;
   const origin = meta?.[OriginExt.key] as OriginMeta | undefined;
-  const internal = (from?: OriginMeta, block?: ContentBlock) => !!from && (from.kind === "system" && !from.role || supplementalOrigin?.(from, block) === true);
+  const internal = (from?: OriginMeta) => !!from && from.kind === "system" && !from.role;
   const visible = (block: ContentBlock, from?: OriginMeta) => !isAssistantOnly(block) &&
-    (block.annotations?.audience?.includes("user") === true || !internal(from, block));
+    (block.annotations?.audience?.includes("user") === true || !internal(from));
   let result = update;
   if (update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") {
     if (update.content && !visible(update.content, update.sessionUpdate === "user_message_chunk" ? origin : undefined)) return;

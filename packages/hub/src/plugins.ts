@@ -67,9 +67,8 @@ type Found = { name: string; scope: PluginScope; dir: string; servers?: Record<s
 
 export const MANIFEST = ".mcp.json";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-/** Keep the workflow server and xSB's historical built-in namespace reserved for existing sessions. */
-const RESERVED = new Set(["workflow", "xsb"]);
-const named = (name: string) => NAME.test(name) && !RESERVED.has(name);
+/** xSB's historical built-in namespace stays reserved for existing sessions. */
+const named = (name: string) => NAME.test(name) && name !== "xsb";
 
 /** The plugin folder of each place: all that tells the places apart. */
 export function pluginRoot(scope: PluginScope, paths?: Paths): string | undefined {

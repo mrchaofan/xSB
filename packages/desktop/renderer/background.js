@@ -19,7 +19,7 @@ export function elapsed(since, now = Date.now()) {
  * agentId 的后台条。
  * 返回 { el, update(items), tick() }；items 是中枢的 ComposerState.background。
  */
-export function backgroundBar(agentId, readonly = false) {
+export function backgroundBar(agentId) {
   let items = [], open = false;
   const stopping = new Set(), errors = new Map();
   const el = h("div", { class: "background-bar", hidden: true, role: "region", "aria-label": t("background.title") });
@@ -44,7 +44,7 @@ export function backgroundBar(agentId, readonly = false) {
       h("small", { class: "background-kind" }, KINDS.includes(item.type) ? t(`background.type.${item.type}`) : item.type),
       h("span", { class: "background-title", title: item.title ?? item.id }, item.title ?? t("background.untitled")),
       h("small", { class: "background-elapsed", "data-since": item.since ?? "" }, elapsed(item.since)),
-      !readonly && h("button", { type: "button", class: "btn sm", disabled: !!blocked, title: blocked || t("background.stop.title"),
+      h("button", { type: "button", class: "btn sm", disabled: !!blocked, title: blocked || t("background.stop.title"),
         onclick: () => stop(item) }, busy ? t("background.stopping") : t("background.stop")),
       errors.has(key) && h("small", { class: "background-error", role: "alert" }, errors.get(key)));
   }

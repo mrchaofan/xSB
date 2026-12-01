@@ -8,7 +8,6 @@ import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
 import { hubSocket, readHubInfo, stopHub } from "../src/daemon.ts";
 import { State, ops, F } from "../src/state.ts";
-import { empty, adopt, normalize } from "../src/workflow-state.ts";
 import { turnsSinceCleared } from "../src/transcript.ts";
 
 function scratch(t: test.TestContext) {
@@ -48,34 +47,32 @@ test("turn settlement recovers both consumed mail and its task outcome", async t
   assert.equal(restored.state.mail.has("m"), false); assert.equal(restored.state.tasks.get(task.id)?.status, "completed");
 });
 
-test("workflow stop atomically pauses the graph and cancels its user backlog", async t => {
-  const h = hub(t), s = h.createConversation(), flow = empty(s.id);
-  adopt(flow, { graphJsonl: [{ node: "A", prompt: "A" }, { node: "E", kind: "end" }, { from: "A", to: "E" }].map(v => JSON.stringify(v)).join("\n") }, false); normalize(flow);
-  h.state.commit([ops.workflow(flow)]);
-  const task = h.kernel.dispatchUser({ agentId: s.agentId, sessionId: s.id }, [{ type: "text", text: "request" }], "m", "request");
-  assert.ok(!("veto" in task)); await h.kernel.hooks.settled();
-  h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted stop"); };
-  assert.throws(() => h.workflows.userStop(s), /interrupted stop/);
-  assert.equal(h.state.workflows.get(s.id)?.paused, false);
+test("loading an older project leaves out workflow task agents, their sessions and the mail its service held", t => {
+  const h = hub(t), s = h.createConversation();
+  const [agent] = h.state.store.read(F.agents), [session] = h.state.store.read(F.sessions);
+  const to = { agentId: "node-1", sessionId: "node-session" }, from = { kind: "system" } as const;
+  const mail = (id: string, extra: object, address = { agentId: s.agentId, sessionId: s.id }) =>
+    ops.enqueue({ id, to: address, from, kind: "message", content: id, ts: "now", ...extra } as any);
+  h.state.store.tx([
+    { file: F.agents, rec: { op: "put", agent: { ...agent.agent, id: to.agentId, workflowOwner: s.id, workflowNode: "A" } } },
+    { file: F.sessions, rec: { op: "put", session: { ...session.session, id: to.sessionId, agentId: to.agentId } } },
+    mail("to-node", {}, to), mail("provided", { provider: "workflow" }), mail("held", { heldBy: "workflow" }),
+    mail("notice", { workflowNotice: true }), mail("ordinary", {}),
+  ]);
   const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.equal(restored.state.workflows.get(s.id)?.paused, true);
-  assert.equal(restored.state.sessions.get(s.id)?.workGeneration, 1);
-  assert.equal(restored.state.mail.has("m"), false);
-  assert.equal(restored.state.tasks.get(task.id)?.status, "cancelled");
+  assert.deepEqual([...restored.state.agents.keys()], [s.agentId]);
+  assert.deepEqual([...restored.state.sessions.keys()], [s.id]);
+  assert.deepEqual([...restored.live.keys()], [s.id]);
+  assert.deepEqual([...restored.state.mail.keys()], ["ordinary"]);
 });
 
-test("compaction preserves graph, deduplication, topic counts, workflow deltas and transcript offsets", t => {
-  const h = hub(t), s = h.createConversation(), flow = empty(s.id);
-  h.state.commit([ops.workflow(flow)]);
-  const changed = structuredClone(flow); changed.receipts.r = { ok: true }; changed.paused = true;
-  h.state.commit([ops.workflow(changed)]);
-  assert.equal(h.state.store.read(F.workflows).at(-1)?.op, "patch");
+test("compaction preserves graph, deduplication, topic counts and transcript offsets", t => {
+  const h = hub(t), s = h.createConversation();
   s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
   const file = `agents/${s.agentId}/sessions/${s.id}.jsonl`, transcript = h.state.store.read(file);
   h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "agent", agentId: "peer", sessionId: "peer-session" }, kind: "message", topic: "topic", content: "one", ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
   h.state.compact();
   assert.equal(h.state.store.deltaBytes(F.agents), 0);
-  assert.equal(h.state.store.deltaBytes(F.workflows), 0);
   h.state.commit([ops.enqueue({ id: "later", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "agent", agentId: "peer", sessionId: "peer-session" }, kind: "message", topic: "topic", content: "two", ts: "later" })]);
   const after = new Hub(h.paths.project); after.stopping = true;
   assert.equal(after.state.store.deltaBytes(F.agents), 0);
@@ -83,7 +80,6 @@ test("compaction preserves graph, deduplication, topic counts, workflow deltas a
   assert.deepEqual(after.state.store.read(file), transcript);
   assert.equal(after.state.ledger.get("consumed")?.state, "seen");
   assert.equal(after.state.topics.get(s.agentId)?.get("topic")?.peers.get("peer")?.count, 2);
-  assert.deepEqual(after.state.workflows.get(s.id), changed);
 });
 
 test("snapshot publication restores an entire generation at every interruption point", t => {
@@ -214,17 +210,3 @@ test("a pre-upgrade cleanup journal leaves formerly registered files in place", 
   assert.equal(fs.readFileSync(file, "utf8"), "original");
 });
 
-test("workflow deltas omit unchanged version definitions and retain durable receipt replay", t => {
-  const h = hub(t), s = h.createConversation(), flow = empty(s.id);
-  flow.versions.large = { nodes: [{ node: "A", kind: "task", prompt: "x".repeat(20000), input: {}, multi: false }], edges: [] };
-  h.state.commit([ops.workflow(flow)]);
-  for (let i = 0; i < 10; i++) {
-    const next = structuredClone(h.state.workflows.get(s.id)!); next.receipts[`receipt-${i}`] = { ok: i };
-    h.state.commit([ops.workflow(next)]);
-  }
-  const last = h.state.store.read(F.workflows).at(-1)!;
-  assert.ok(JSON.stringify(last).length < 1000);
-  const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.deepEqual(restored.state.workflows.get(s.id)?.receipts["receipt-9"], { ok: 9 });
-  assert.equal(restored.state.workflows.get(s.id)?.versions.large.nodes[0].prompt, "x".repeat(20000));
-});

@@ -1,5 +1,5 @@
 /**
- * The native views laid over an app window's own document, in layers.
+ * The native views of an app window, its own document among them, in layers.
  *
  * Electron draws its last child on top. Insert each view at its layer so showing
  * a control shield never reattaches the page, an open menu or an active editor.
@@ -8,11 +8,12 @@
  *   annotation   the editor of a note on the page shown (page-host.ts)
  *   control      the shield over a page an agent drives (page-host.ts)
  *   page         the web page shown (pages.ts)
- *   ─────────    the window's own document (index.html, page.html)
+ *   document     the window's own document (app-window.ts: index.html, page.html)
+ *   under        the web page shown, while the document draws a dialog or popover over it (page-host.ts)
  */
 import type { View } from "electron";
 
-export const LAYERS = ["page", "control", "annotation", "overlay"] as const;
+export const LAYERS = ["under", "document", "page", "control", "annotation", "overlay"] as const;
 export type Layer = (typeof LAYERS)[number];
 
 export class ViewStack {

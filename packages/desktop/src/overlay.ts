@@ -12,7 +12,7 @@
  * shows is up to `kind`, which only the overlay's document knows how to draw.
  */
 import { WebContentsView } from "electron";
-import type { BrowserWindow, WebContents } from "electron";
+import type { BaseWindow, WebContents } from "electron";
 import type { ViewStack } from "./view-stack.ts";
 
 /** A request the overlay's document draws: `kind` picks how (renderer/overlay.js). */
@@ -22,12 +22,12 @@ export class Overlay {
   private view?: WebContentsView;
   private current?: { seq: number; opener: WebContents; answer: (result: unknown) => void };
   private seq = 0;
-  private win: BrowserWindow;
+  private win: BaseWindow;
   private stack: ViewStack;
   private url: string;
   private preload: string;
 
-  constructor(win: BrowserWindow, stack: ViewStack, url: string, preload: string) {
+  constructor(win: BaseWindow, stack: ViewStack, url: string, preload: string) {
     this.win = win;
     this.stack = stack;
     this.url = url;

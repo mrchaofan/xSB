@@ -1,4 +1,4 @@
-import type { ComposerState, ConversationEntry, FileChange, WorkflowView } from "@xsb/protocol";
+import type { ComposerState, ConversationEntry, FileChange } from "@xsb/protocol";
 /**
  * What crosses between main and the renderer: the shapes `window.xsb` returns
  * and the events it delivers. The renderer is plain JavaScript, so this file
@@ -12,7 +12,7 @@ import type { ComposerState, ConversationEntry, FileChange, WorkflowView } from 
  * for each (../renderer/text.js). Main hands it facts, and errors already
  * worded in that language, since only main can tell what an error is about.
  */
-import type { AgentInfo, BackendRun, Boundary, DeliveredAs, DiscardReason, OriginMeta, QuestionAnswer, QuestionItem, QuestionState, Task } from "@xsb/protocol";
+import type { AgentInfo, BackendRun, Boundary, DeliveredAs, DiscardReason, OriginMeta, Plan, QuestionAnswer, QuestionItem, QuestionState, Task } from "@xsb/protocol";
 import type { Content } from "./content.ts";
 import type { WebAnnotation } from "./page-annotations.ts";
 
@@ -83,7 +83,6 @@ export type { ArkModel, ArkPlan, ArkStatus } from "./ark.ts";
 
 /** Everything a window shows at first. A window without a workspace gets `{ workspace: null, recent }` instead. */
 export type Snapshot = {
-  workflows: Record<string,WorkflowView>;
   workspace: { name: string; path: string; id?: string; previousPaths?: string[] };
   autoArchive: boolean;
   backends: BackendView[];
@@ -98,6 +97,8 @@ export type Snapshot = {
   partialTurnIds: Record<string, string[]>;
   /** Agent id -> what it is doing, for those with a turn running. */
   activities: Record<string, Activity>;
+  /** Agent id -> the plans its backend shows now (ACP v2 `plan_update`), for those that show any. */
+  plans: Record<string, Plan[]>;
   /** The page tabs. */
   pages: PageView[];
 };
@@ -105,7 +106,6 @@ export type Snapshot = {
 /** What changed since. Things are replaced by key: an agent, task, artifact and entry by `id`, a role by `name`. */
 export type Event =
   | { agentId: string; controls: ComposerState }
-  | { workflow: WorkflowView }
   | { agent: AgentInfo }
   | { autoArchive: boolean }
   | { removedAgent: string }
@@ -137,6 +137,8 @@ export type Event =
   | { workspaceChanged: true }
   /** What the agent is doing now; `null` when its turn is over. */
   | { agentId: string; activity: Activity | null }
+  /** The plans the agent's backend shows now: all of them, empty when it shows none. */
+  | { agentId: string; plans: Plan[] }
   | { agentId: string; entry: Entry }
   | { agentId: string; transcript: TranscriptPage }
   | { agentId: string; partialTurnIds: string[] }

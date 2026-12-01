@@ -10,8 +10,6 @@ import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
 import { initProject } from "../src/config.ts";
 import { activePlugins, approvePlugin, listPlugins, pluginRoot, setPluginEnabled } from "../src/plugins.ts";
-import { ops } from "../src/state.ts";
-import { empty } from "../src/workflow-state.ts";
 
 function setup(t: test.TestContext) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-plugins-")));
@@ -119,11 +117,10 @@ test("nothing it finds breaks it: missing folders, broken plugins and config fil
   put("global", "nourl", { nourl: { type: "http" } });
   put("global", "badserver", { "has space": { command: "node" } });
   put("global", "takes", { xsb: { command: "node" } });
-  put("global", "workflow");
   fs.writeFileSync(path.join(roots.global, "a-file.json"), "{}");
   const problems = Object.fromEntries(listPlugins(paths).filter((v) => v.scope !== "builtin").map((v) => [v.name, v.problem ?? null]));
   assert.deepEqual(problems, { badargs: "bad_field", badenv: "bad_field", badserver: "bad_name", badtype: "bad_field", broken: "bad_json", empty: "no_manifest",
-    good: null, list: "bad_json", nocommand: "bad_field", nourl: "bad_field", takes: "bad_name", workflow: "bad_name" });
+    good: null, list: "bad_json", nocommand: "bad_field", nourl: "bad_field", takes: "bad_name" });
   assert.deepEqual(active(paths), ["good"]);
   fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), "{ broken");
   assert.deepEqual(active(paths), ["good"], "an unreadable config file turns nothing off");
@@ -168,18 +165,14 @@ test("only installed stdio plugins receive a publication credential, fenced at e
     remote: { type: "http", url: "https://example.test/mcp" },
   });
   const hub = new Hub(paths.project);
-  const session = hub.createConversation("claude", "Talk", undefined, [
+  const session = hub.createConversation("claude", "Talk", [
     { type: "stdio", name: "from-client", command: "node", env: [forged] },
-    { type: "stdio", name: "workflow", command: "shadow-workflow" },
   ]);
   const granted: string[] = [];
   const backend = { caps: { systemPrompt: true }, open() {}, close() {}, conn: {
     isClosed: false,
     request: async (method: string, params: { mcpServers: McpServer[] }) => {
       const servers = params.mcpServers;
-      const workflow = servers.filter(s => s.name === "workflow");
-      assert.equal(workflow.length, 1, "both new and resumed bindings expose the registered provider exactly once");
-      assert.ok(workflow[0].type === "stdio" && workflow[0].command === process.execPath);
       const token = env(servers, "render", PluginPublication.tokenEnv)!;
       assert.match(token, /^[0-9a-f]{64}$/);
       assert.equal(hub["publisher"](token), undefined, "a binding attempt has no write authority yet");
@@ -210,27 +203,15 @@ test("only installed stdio plugins receive a publication credential, fenced at e
   assert.equal(hub["publisher"](rebound), undefined);
 });
 
-test("plugin publications follow their host-selected main conversation and lose authority on update, retirement and deletion", async t => {
+test("plugin publications go to their own conversation and lose authority on update, disabling and deletion", async t => {
   const { paths, put } = setup(t);
   const folder = put("project", "reports");
   approvePlugin(paths, "reports");
   const hub = new Hub(paths.project);
-  const owner = hub.createConversation(), other = hub.createConversation();
-  const flow = empty(owner.id);
-  const worker = hub.createConversation("claude", "Proof", {
-    owner: owner.id, node: "Proof", bind(agentId, sessionId) {
-      flow.instances.Proof = { id: "instance", agentId, sessionId, goals: [], extras: [], paused: false, interruptions: [] };
-      return ops.workflow(flow);
-    },
-  });
-  const grant = (s: typeof owner) => env(hub.backendToolServers(s, () => true), "reports", PluginPublication.tokenEnv)!;
-  const workerToken = grant(worker), otherToken = grant(other);
-  assert.deepEqual(hub["publisher"](workerToken), { session: owner, pluginId: "reports" });
+  const other = hub.createConversation();
+  const grant = (s: typeof other) => env(hub.backendToolServers(s, () => true), "reports", PluginPublication.tokenEnv)!;
+  const otherToken = grant(other);
   assert.deepEqual(hub["publisher"](otherToken), { session: other, pluginId: "reports" });
-  hub.state.commit([ops.workflow({ ...flow, instances: {} })]);
-  assert.equal(hub["publisher"](workerToken), undefined);
-  assert.equal(env(hub.backendToolServers(worker, () => true), "reports", PluginPublication.tokenEnv), undefined,
-    "opening a retired node's historical session cannot grant new publication credentials");
 
   fs.appendFileSync(path.join(folder, "index.js"), "\n// revision 2");
   approvePlugin(paths, "reports");

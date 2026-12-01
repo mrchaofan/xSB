@@ -5,11 +5,11 @@ const { windowTest } = require("./window-harness.cjs");
 
 process.env.XSB_TEST_LANGUAGE = "en";
 windowTest(__filename, async ({ win, js, click, draft, until, untilJS, workspace, inWindow }) => {
-  const { app, BrowserWindow, dialog, Menu } = require("electron");
+  const { app, BaseWindow, dialog, Menu } = require("electron");
   const second = path.join(path.dirname(workspace), "second");
   const third = path.join(path.dirname(workspace), "third");
   for (const dir of [second, third]) fs.mkdirSync(path.join(dir, ".xsb2"), { recursive: true });
-  const all = () => BrowserWindow.getAllWindows();
+  const all = () => BaseWindow.getAllWindows();
   const fileMenu = () => Menu.getApplicationMenu().items.find(item => item.label === "File").submenu;
   const openRecent = name => {
     const recent = fileMenu().items.find(item => item.label === "Open Recent").submenu;

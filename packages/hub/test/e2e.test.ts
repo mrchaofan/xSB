@@ -1,6 +1,6 @@
 import { MessageDelivery, ConversationArchive } from "@xsb/protocol";
 /**
- * End to end: a real hub, real sockets, the real MCP bridge, and scripted
+ * End to end: a real hub, real sockets, and scripted
  * agents in place of models: test/mock-agent.ts speaks ACP itself, and
  * test/third-party-agent.ts does not and is wrapped with @xsb/adapter.
  */
@@ -9,17 +9,15 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { workflowJournal } from "../src/workflow-journal.ts";
+import { fileURLToPath } from "node:url";
 import { F, State } from "../src/state.ts";
-import { Workflow, Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
-import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task, WorkflowView } from "@xsb/protocol";
+import { Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
+import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { isVeto } from "../src/hooks.ts";
 import { isTerminal as isTerminalStatus } from "@xsb/protocol";
 import { USER, agentPrincipal } from "../src/kernel.ts";
 import type { LiveSession } from "../src/session.ts";
-import { bridgeServer } from "../src/mcp.ts";
 import { Paths } from "../src/paths.ts";
 import { loadProjectConfig, saveProjectConfig } from "../src/config.ts";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,10 +29,6 @@ const GENERATOR = fileURLToPath(new URL("./mock-generator.ts", import.meta.url))
 const THIRD_PARTY = fileURLToPath(new URL("./third-party-agent.ts", import.meta.url));
 const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-e2e-")));
 const paths = new Paths(project);
-// MCP hosts can filter inherited variables. Electron must still run the bridge
-// as Node when only the explicitly declared MCP environment is forwarded.
-const bridge = bridgeServer(paths.socket("mcp"), "test-token");
-assert.equal(bridge.type === "stdio" && bridge.env?.find((e) => e.name === "ELECTRON_RUN_AS_NODE")?.value, "1");
 fs.mkdirSync(paths.dir);
 // Backends are machine settings: they live in the global directory, here a scratch one.
 process.env.XSB_HOME = path.join(project, "home");
@@ -61,7 +55,6 @@ fs.writeFileSync(
       "compact-fails": { command: node, args: [MOCK, "--compact-fails"] },
       "compacting-refusal": { command: node, args: [MOCK, "--compact", "--context-refusal", "--context-refusal-file", path.join(project, "refused-before-compacting")] },
       unisolated: { command: node, args: [MOCK, "--no-turn-isolation"] },
-      "route-test": { command: node, args: [MOCK, "--no-turn-isolation", "--choose-saved", "Merge"] },
       publisher: { command: node, args: [MOCK, "--plugin", "audit-output"] },
     },
   }),
@@ -184,28 +177,24 @@ let conn = await connect();
 
 const prompt = (sessionId: string, text: string) => conn.turn(sessionId, text);
 const create = async (backend = "mock") => {
-  const {sessionId} = await conn.request("session/new",{cwd:project,mcpServers:[],_meta:{[Workflow.backend]:backend}});
+  const {sessionId} = await conn.request("session/new",{cwd:project,mcpServers:[],_meta:{[Agents.backendKey]:backend}});
   return hub.session(sessionId);
 };
-const call = (tool: string, args: unknown): string => `!call ${tool} ${JSON.stringify(args)}`;
 const idle = (agentId: string) => until("agent idle",() => !hub.mainSession(agentId).busy);
 
-/** Read the history file exactly as the backend was told to find it, in a conversation without a workflow. */
+/** Read the history file exactly as the backend was told to find it. */
 async function readOfferedHistory(session: LiveSession, offer: string): Promise<string> {
   const file = offer.match(/(?<![\w.\/\\-])\.xsb2[/\\]agents[/\\]([\w-]+)[/\\]context[/\\][\da-f]{64}\.txt/);
   assert.ok(file, "the backend receives a workspace-relative path to its historical record");
   assert.equal(file[1], session.agentId);
   const before = said.get(session.id)?.length ?? 0;
   await prompt(session.id, `!readFile ${file[0]}`);
-  assert.equal(hub.state.workflows.has(session.id), false);
-  assert.deepEqual(hub.state.store.read(workflowJournal(session)), [], "reading history causes no workflow calls");
   return said.get(session.id)!.slice(before);
 }
 
 const root = await create(), a = root.id;
 await prompt(a,"hello");
 assert.match(said.get(a)!, /echo: hello/);
-assert.equal(hub.state.workflows.size,0);
 await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/Method not found/);
 
 // Native background notifications have real ACP execution boundaries but no hub turn or task of their own.
@@ -285,10 +274,9 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.ok(!moved.conversed, "no records yet: its own backend can still change");
   const next = moved.mainSessionId;
   assert.deepEqual(marks(next, moved.id), ["migrated"]);
-  await prompt(next, "!echo\n!tools");
+  await prompt(next, "!echo");
   const offer = said.get(next)!;
   assert.match(offer, /continues an earlier one/, "told with the first message");
-  assert.match(offer, /^tools: .*plan/m);
   assert.doesNotMatch(offer, /previous_conversation|read_context|REMEMBER-THE-RED-COAT/);
   const migrated = hub.session(next);
   assert.equal(migrated.rec.migratedFrom?.pending, false, "file handoff confirmed by its insertion receipt");
@@ -372,7 +360,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await conn.request(Agents.set, { agentId: empty.agentId, title: "Named before chatting" });
   await prompt(empty.id, "!say FIRST MESSAGE");
   assert.equal(hub.session(empty.id).rec.title, "Named before chatting");
-  const explicit = await conn.request("session/new", { title: "Title chosen on creation", _meta: { [Workflow.backend]: "mock" } });
+  const explicit = await conn.request("session/new", { title: "Title chosen on creation", _meta: { [Agents.backendKey]: "mock" } });
   await prompt(explicit.sessionId, "!title Backend title");
   assert.equal(hub.session(explicit.sessionId).rec.title, "Title chosen on creation");
   observer.close();
@@ -437,7 +425,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   script.updates.push((_, update) => {
     if (update.sessionUpdate === "agent_message_chunk") heard += update.content.text;
   });
-  const own = (await script.request("session/new", { cwd: project, mcpServers: [], _meta: { [Workflow.backend]: "mock" } })).sessionId;
+  const own = (await script.request("session/new", { cwd: project, mcpServers: [], _meta: { [Agents.backendKey]: "mock" } })).sessionId;
   await script.turn(own, "!perm");
   assert.equal(permissionAsked, before + 2);
   assert.match(heard, /perm: selected yes/);
@@ -456,103 +444,10 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   const session = await create("bare");
   await prompt(session.id,"hi");
   assert.match(said.get(session.id)!,/Each conversation has one effective execution turn/);
-  assert.match(said.get(session.id)!, /workflow\.plan/);
-  assert.doesNotMatch(said.get(session.id)!, /graphJsonl|Read request|整理需求/);
   said.set(session.id,"");
   await prompt(session.id,"again");
   assert.equal(said.get(session.id),"echo: again\n");
-  await prompt(session.id, call("guide", {}));
-  assert.match(answered(session.agentId), /result\(guide\):[^]*```jsonl\n\{"node":/);
-  assert.equal(hub.state.workflows.has(session.id), false, "on-demand MCP help leaves an ordinary conversation without a workflow");
 }
-// Node profiles reach ACP session/new, survive rebinding, and expose portable skills through real MCP.
-for (const backend of ["mock", "bare"]) {
-  const main = await create(backend);
-  const profile = { systemPrompt: "E2E stable reviewer role", skills: [{ name: "review", description: "Inspect evidence", content: "E2E portable skill procedure" }] };
-  const program = "!audiences\n!instructions\n!echo\n" + call("load_skill", { name: "review" }) + "\n" + call("finish", { summary: "profile tested" });
-  const rows = [{ node: "reviewer", prompt: program, agent: profile }, { node: "done", kind: "end" }, { from: "reviewer", to: "done" }];
-  await prompt(main.id, call("execute", { graphJsonl: rows.map(row => JSON.stringify(row)).join("\n") }));
-  await until("configured node completes", () => hub.workflows.read(main.id).instances.reviewer.last?.valid);
-  const instance = hub.workflows.read(main.id).instances.reviewer;
-  const worker = hub.session(instance.sessionId!);
-  await idle(worker.agentId);
-  const prefix = worker.rec.workflowPrompt!;
-  assert.ok(prefix.includes(profile.systemPrompt) && !prefix.includes(profile.skills[0].content));
-  assert.match(answered(worker.agentId), /E2E portable skill procedure/);
-  const audiences = JSON.parse(/^audiences: (.+)$/m.exec(answered(worker.agentId))![1]);
-  assert.deepEqual(audiences.slice(-2), [["user", "assistant"], ["assistant"]], "actual ACP prompt separates the visible action from its model-only assignment");
-  assert.ok(audiences.slice(0, -2).every((audience: string[]) => JSON.stringify(audience) === '["assistant"]'), "fallback standing instructions are model-only");
-  const source = received(worker.agentId).find(message => /^(Start|开始) reviewer\n# /.test(message.text))!.text;
-  assert.ok(source.includes(program));
-  const result = await until("main conversation displays the workflow publication", () => publications.get(main.id)?.[0]);
-  assert.equal(result.source.id, "workflow");
-  assert.match(result.markdown, /reviewer[\s\S]*profile tested/);
-  const page = await conn.request(History.page, { sessionId: main.id });
-  assert.deepEqual(page.updates.map((u: SessionUpdate) => conversationEntry(u, main.id)).filter(Boolean), [result]);
-  assert.equal(received(main.agentId).length, 1, "only the original execute request entered the main backend");
-  assert.equal(main.busy, false);
-  if (backend === "mock") assert.ok(answered(worker.agentId).includes(JSON.stringify({ mode: "append", content: [{ type: "text", text: prefix }] })), "the exact prefix was applied as ACP systemPrompt");
-  else assert.ok(answered(worker.agentId).includes("E2E stable reviewer role"), "fallback instructions are in the received prompt");
-  hub.backends.stop(worker.agentId);
-  await prompt(worker.id, "!instructions");
-  await idle(worker.agentId);
-  assert.equal(worker.rec.workflowPrompt, prefix);
-  if (backend === "mock") assert.ok(said.get(worker.id)!.includes(JSON.stringify({ mode: "append", content: [{ type: "text", text: prefix }] })), "resume receives the identical prefix");
-}
-
-// Ordinary ACP text and MCP calls carry a typed delivery through the graph, even on a backend without systemPrompt.
-{
-  const main = await create("bare");
-  const number = { type: "integer" };
-  const emptyInput = { type: "object", additionalProperties: false };
-  const quantities = { type: "array", items: number };
-  const resultSchema = { type: "object", properties: { counts: quantities, note: { type: "string" } }, required: ["counts"] };
-  const rows = [
-    { node: "Count", inputSchema: emptyInput, schema: resultSchema, prompt: [
-      call("finish", { summary: "OK", result: { counts: ["0"] } }),
-      call("finish", { summary: "OK", result: { counts: [0, 3], note: "producer-only-field" } }),
-    ].join("\n") },
-    { node: "Compare", inputSchema: { type: "object", properties: { quantities }, required: ["quantities"] },
-      schema: { type: "boolean" }, prompt: "!echo\n" + call("finish", { summary: "OK", result: false }) },
-    { node: "End", kind: "end", inputSchema: { type: "object", properties: { higher: { type: "boolean" } }, required: ["higher"] } },
-    { from: "Count", to: "Compare", bind: { quantities: "/counts" } },
-    { from: "Compare", to: "End", bind: { higher: "" } },
-  ];
-  await prompt(main.id, call("execute", { graphJsonl: rows.map(row => JSON.stringify(row)).join("\n") }));
-  const report = await until("typed final delivery", () => publications.get(main.id)?.[0]);
-  const { Count, Compare, End } = hub.workflows.read(main.id).instances;
-  assert.match(answered(Count.agentId!), /counts\/0.*integer/);
-  const assignment = received(Compare.agentId!).find(m => m.text.includes("quantities"))!.text;
-  assert.match(assignment, /"quantities"\s*:\s*\[\s*0,\s*3\s*\]/);
-  assert.ok(!assignment.includes("producer-only-field"), "unbound fields stay at the producer");
-  assert.deepEqual(End.last?.result, { higher: false });
-  const detail = hub.workflows.get(main.id).nodes.find(n => n.name === "Compare")!.contract!;
-  assert.deepEqual(detail.inputSources, { quantities: { node: "Count", pointer: "/counts", delivery: Count.last!.id } });
-  assert.deepEqual(detail.input, { quantities: [0, 3] });
-  assert.equal(detail.result, false);
-  assert.match(report.markdown, /higher[\s\S]*false/);
-  assert.equal(received(main.agentId).length, 1, "publishing a contracted end starts no parent turn");
-  console.log("ok typed workflow inputs, result validation, field binding and publication over ACP/MCP");
-}
-
-// Workspace file links stay usable in workflow inputs, task summaries and the published result.
-{
-  const main = await create();
-  const file = path.join(project, "cover draft.txt"), uri = pathToFileURL(file).href;
-  fs.writeFileSync(file, "Original cover text");
-  const link = `[Cover draft](<${uri}>)`;
-  await prompt(main.id, "!echo\nUse " + link);
-  assert.ok(answered(main.agentId).includes("Use " + link));
-  const worker = "!echo\n" + call("finish", { summary: "Cover checked. " + link });
-  const graph = [{ node: "Check", prompt: worker, input: { cover: uri } }, { node: "End", kind: "end" }, { from: "Check", to: "End" }];
-  await prompt(main.id, call("execute", { graphJsonl: graph.map(n => JSON.stringify(n)).join("\n") }));
-  const report = await until("published Markdown includes the working file link", () => publications.get(main.id)?.[0]);
-  assert.ok(report.markdown.includes("Cover checked. " + link));
-  assert.equal(received(main.agentId).length, 2);
-  const { agentId } = hub.workflows.read(main.id).instances.Check;
-  assert.ok(received(agentId!).some(m => m.text.includes("### cover") && m.text.includes(uri)));
-}
-
 // 14. An agent without ACP, wrapped with @xsb/adapter, goes through the same chain as the others.
 {
   const e = (await create("wrapped")).id;
@@ -576,7 +471,7 @@ for (const backend of ["mock", "bare"]) {
     if (update.sessionUpdate === "user_message_chunk") seen.push(`in ${update.messageId}${update._meta[OriginExt.key].steered ? " steered" : ""}`);
     if (update.sessionUpdate === "agent_message_chunk" && /ONE|TWO/.test(update.content.text)) seen.push(`out ${update.content.text.trim()}`);
   });
-  const sessionId = (await echoing.request("session/new", { cwd: project, mcpServers: [], _meta: { [Workflow.backend]: "steerable" } })).sessionId;
+  const sessionId = (await echoing.request("session/new", { cwd: project, mcpServers: [], _meta: { [Agents.backendKey]: "steerable" } })).sessionId;
   const mine = (messageId: string) => ({ [OriginExt.key]: { messageId } });
   const first = echoing.turn(sessionId, "!sleep 300\n!say ONE", mine("mine-1"));
   await until("first turn running", () => seen.includes("in mine-1"));
@@ -700,7 +595,7 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
   console.log("ok 12 error codes");
 }
 
-// 40. Confirmed stops keep the backend conversation, image context and attached MCP bridge.
+// 40. Confirmed stops keep the backend conversation, image context and tool bridge.
 {
   for (const backend of ["mock", "steerable"]) {
     const session = await create(backend), agentId=session.agentId, sessionId=session.id;
@@ -723,9 +618,9 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
       assert.equal(session.bridgeToken, bridgeToken);
       assert.notEqual(session.rec.renew, "stopped");
       const before = answered(agentId).length;
-      await prompt(sessionId, `${call("guide", {})}\n!images\n!say CONTEXT-AFTER-${n}`);
+      await prompt(sessionId, `!images\n!say CONTEXT-AFTER-${n}`);
       await idle(agentId);
-      assert.match(answered(agentId).slice(before), /result\(guide\):[^]*```jsonl/);
+      assert.match(answered(agentId).slice(before), new RegExp(`CONTEXT-AFTER-${n}`));
       assert.doesNotMatch(answered(agentId), /work was stopped|revoked|MUST-NOT-RUN/);
       if (backend === "steerable") assert.ok(answered(agentId).includes(`images: ["${image.data}"]`), "original image bytes remain in backend context");
       assert.equal(session.rec.backendSessionId, backendId);
@@ -734,7 +629,7 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
       assert.equal(boundaries().length, boundaryCount, "normal stop adds no summary handoff boundary");
     }
   }
-  console.log("ok 40 repeated stops preserve context, images and subsequent MCP calls");
+  console.log("ok 40 repeated stops preserve context, images and the tool bridge");
 }
 
 // 41. Tools can observe runtime turns without posting prompts or waking an agent.
@@ -764,7 +659,7 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
   console.log('ok 41 runtime turn identity is read-only, changes between turns, and never wakes the model');
 }
 
-// 41b. An installed stdio plugin publishes its own Markdown into the conversation that owns its node.
+// 41b. An installed stdio plugin publishes its own Markdown into its conversation without starting a turn.
 {
   const plugin = path.join(process.env.XSB_HOME!, "plugins", "audit-writer");
   fs.mkdirSync(plugin, { recursive: true });
@@ -774,35 +669,27 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
     const main = await create("publisher");
     const audit = { id: "inspection-12", project: "Station", checks: ["Lighting", "Signage"] };
     const publish = (probe?: string) => "!plugin inspection " + JSON.stringify({ ...audit, probe });
-    const worker = [publish(), publish(), ...["role", "tool", "lifecycle", "readOnly"].map(publish),
-      call("finish", { summary: "Inspection filed." })].join("\n");
-    const graph = [{ node: "Inspection", prompt: worker }, { node: "Done", kind: "end" }, { from: "Inspection", to: "Done" }];
-    await prompt(main.id, call("execute", { graphJsonl: graph.map(row => JSON.stringify(row)).join("\n") }));
-    await until("external plugin and workflow both finish", () => publications.get(main.id)?.some(e => e.source.id === "workflow"));
+    await prompt(main.id, [publish(), publish(), ...["role", "tool", "lifecycle", "readOnly"].map(publish)].join("\n"));
     const reports = (publications.get(main.id) ?? []).filter(e => e.source.id === "audit-writer");
     assert.equal(reports.length, 1, "retrying the same plugin report does not duplicate it");
     const [report] = reports;
     assert.deepEqual(report.source, { kind: "plugin", id: "audit-writer", label: "audit-writer" }, "the host attributes the installed plugin");
     assert.equal(report.markdown, "## Station inspection\n\n- Lighting\n- Signage");
-    const node = hub.workflows.read(main.id).instances.Inspection;
-    const output = answered(node.agentId!);
+    const output = answered(main.agentId);
     assert.equal(output.split("published " + report.id).length - 1, 2, "both attempts got the same host receipt");
     for (const probe of ["role", "tool", "lifecycle"])
       assert.ok(output.includes("rejected " + probe + ": Expected a publication credential"), probe);
     assert.ok(output.includes("rejected readOnly: Unknown or revoked publication credential"));
-    assert.deepEqual(hub.state.store.read(Paths.transcript(node.agentId!, node.sessionId!)).flatMap(row =>
-      conversationEntry(row.update, node.sessionId!) ?? []), [], "the plugin's node is not the destination conversation");
-    assert.equal(received(main.agentId).length, 1, "only the user's execute request reached the main model");
+    assert.equal(received(main.agentId).length, 1, "a publication starts no turn");
     const page = await conn.request(History.page, { sessionId: main.id });
     assert.deepEqual(page.updates.flatMap((u: SessionUpdate) => conversationEntry(u, main.id) ?? []).filter((e: ConversationEntry) =>
       e.source.id === "audit-writer"), reports, "the published entry is the same over ACP history and live updates");
-    const plain = await create("publisher");
-    await prompt(plain.id, publish());
-    const [standalone] = publications.get(plain.id)!;
-    assert.equal(standalone.markdown, report.markdown, "the same plugin also publishes from an ordinary conversation");
-    assert.notEqual(standalone.id, report.id, "the same idempotency key in another main conversation has its own receipt");
-    assert.equal(received(plain.agentId).length, 1);
-    console.log("ok 41b installed MCP plugin publishes Markdown from ordinary and workflow-node conversations without starting a main turn");
+    const other = await create("publisher");
+    await prompt(other.id, publish());
+    const [standalone] = publications.get(other.id)!;
+    assert.equal(standalone.markdown, report.markdown);
+    assert.notEqual(standalone.id, report.id, "the same idempotency key in another conversation has its own receipt");
+    console.log("ok 41b installed MCP plugin publishes Markdown without starting a turn");
   } finally {
     fs.rmSync(plugin, { recursive: true, force: true });
   }
@@ -919,7 +806,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
 // 43b. A new conversation's backend session is opened for its settings and given nothing: one that cannot be resumed
 // is replaced without a boundary, keeping the settings chosen. One that was given input and cannot be resumed says so.
 {
-  const { sessionId } = await conn.request("session/new", { cwd: project, mcpServers: [], _meta: { [Workflow.backend]: "forgetful" } });
+  const { sessionId } = await conn.request("session/new", { cwd: project, mcpServers: [], _meta: { [Agents.backendKey]: "forgetful" } });
   const controls = await conn.request(SessionControls.get, { sessionId, discover: true });
   const agentId = hub.session(sessionId).agentId;
   assert.ok(Array.isArray(controls.configOptions) && controls.configOptions.length, "settings before the first message");
@@ -956,20 +843,16 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   console.log("ok 43c a lost setting does not break the resume");
 }
 
-// 44. Without an ordering guarantee, even an already-attached old bridge cannot submit into a new turn.
+// 44. Without an ordering guarantee, a stop revokes the old turn's already-attached tools before the next turn.
 {
   const session = await create("unisolated"),sessionId=session.id;
   await session.ensureBackend();
   const originalId = session.rec.backendSessionId, oldToken = session.bridgeToken;
+  const scoped = hub.withToolContext({ type: "stdio", name: "browser", command: "browser" }, session);
+  assert.ok(scoped.type === "stdio");
   const socket = net.connect(paths.socket("mcp")); await new Promise(resolve => socket.once("connect", resolve));
-  const oldBridge = new Connection(socket, socket, "old-turn-tools");
-  await oldBridge.request("_xsb/attach", { token: oldToken });
-  hub.sessionProviders.delete("workflow");
-  try {
-    await assert.rejects(oldBridge.request("tools/list", {}), /bridge revoked/);
-  } finally {
-    hub.sessionProviders.set("workflow", hub.workflows);
-  }
+  const oldTools = new Connection(socket, socket, "old-turn-tools");
+  await oldTools.request(ToolContext.attach, { token: scoped.env!.find(e => e.name === ToolContext.tokenEnv)!.value });
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "!sleep 5000\n!say MUST-NOT-RESUME" }] });
   conn.notify("session/cancel", { sessionId });
   await idle(session.agentId);
@@ -977,183 +860,12 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(session.rec.backendSessionId, originalId);
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "!say NEW-TURN\n!sleep 500" }] });
   assert.equal(session.current?.started, true);
-  await assert.rejects(oldBridge.request("tools/call", { name: "start_job", arguments: {} }), /bridge revoked/);
-  oldBridge.close();
+  await assert.rejects(oldTools.request(ToolContext.current), /revoked|connection closed/);
+  oldTools.close();
   await idle(session.agentId);
   assert.doesNotMatch(answered(session.agentId), /MUST-NOT-RESUME/);
   assert.match(answered(session.agentId), /NEW-TURN/);
   console.log("ok 44 unisolated stop fences old tools before the next turn");
-}
-
-// Real ACP/MCP attempts, including an old worker still inside a prompt when its
-// delivery basis disappears. The independent sibling must keep the same turn.
-{
-  const session = await create(), id = session.id;
-  const finish = (summary: string, ms = 0) => (ms ? "!sleep " + ms + "\n" : "") + call("finish",{summary});
-  const graphJsonl = [
-    {node:"A",prompt:finish("A1")},{node:"D",prompt:finish("composition",1000)},
-    {node:"E",prompt:finish("music",2800)},{node:"end",kind:"end"},
-    {from:"A",to:"D"},{from:"D",to:"end"},{from:"E",to:"end"}
-  ].map(v => JSON.stringify(v)).join("\n");
-  await prompt(id,call("plan",{graphJsonl}));
-  assert.deepEqual(hub.workflows.get(id).nodes,[]);
-  await prompt(id,call("execute",{}));
-  const instances = () => hub.workflows.read(id).instances;
-  await until("D and E have inserted old assignments",() => instances().D.work?.inserted && instances().E.work?.inserted);
-  const oldD = instances().D.work!.attempt, music = instances().E.work!.attempt, dSession = instances().D.sessionId;
-  await prompt(id,call("execute",{replaceNode:{node:"A",prompt:finish("A2",450)}}));
-  assert.equal(instances().E.work?.attempt,music);
-  assert.notEqual(instances().D.work?.attempt,oldD);
-  await until("D received updated basis",() => instances().D.work?.inserted);
-  assert.equal(instances().D.sessionId,dSession);
-  assert.equal((instances().D.work!.assignment.predecessors as any[])[0].summary,"A2");
-  await until("adopted film delivered",() => instances().end.last?.valid);
-  assert.match(instances().end.last!.summary,/A2/);
-  assert.doesNotMatch(instances().end.last!.summary,/A1/);
-  // A user speaks to an idle node about the current delivery. Only its scope
-  // pauses. A single explicit resume must clear this exact redirection.
-  const paint=instances().A.sessionId!;
-  await prompt(paint,call("escalate",{message:"wrong base",pauseSelf:true,invalidateSelf:true}));
-  assert.equal(instances().A.replan,"wrong base");
-  assert.equal(instances().A.interruptions.length,0);
-  assert.equal(instances().end.last?.valid,false);
-  await conn.request(Workflow.resume,{sessionId:id,nodes:["A"]});
-  await until("resumed end delivered",()=>instances().end.last?.valid);
-  assert.equal(instances().A.replan,undefined);
-  console.log("ok workflow revisions, task chat redirection, scoped resume and unaffected siblings");
-}
-
-// A paused task retains its Markdown delivery. A fresh source turn chooses the
-// next node, which reads both accepted direct outputs when the join is ready.
-{
-  const owner = await create("route-test");
-  const decide = (input: string, output: string, action: string) => ({
-    node: "Decision", input, requirements: [call("finish", {output}), action].join("\n"),
-  });
-  const graph = [
-    decide("杭州和苏州", "两座城市", "!waitForInput"),
-    {node:"Preference", input:"公共交通", requirements:call("finish", {output:"首选高铁"})},
-    {node:"Merge", requirements:call("finish", {output:"杭州 → 苏州（高铁）"})},
-    {node:"Local", requirements:call("finish", {output:"杭州（市内公交）"})},
-    {node:"End", kind:"end"},
-    {from:"Decision", to:"Merge", case:"跨城"}, {from:"Decision", to:"Local", case:"单城"},
-    {from:"Preference", to:"Merge"}, {from:"Preference", to:"Local"},
-    {from:"Merge", to:"End"}, {from:"Local", to:"End"},
-  ];
-  const graphJsonl = graph.map(r => JSON.stringify(r)).join("\n");
-  const view = () => conn.request<WorkflowView>(Workflow.get,{sessionId:owner.id});
-  const at = (v: WorkflowView, name: string) => v.nodes.find(n => n.name === name)!;
-  await prompt(owner.id, call("execute",{graphJsonl}));
-  const staged = await until("Markdown source submitted its output", async () => {
-    const v = await view();
-    return at(v,"Decision")?.markdown?.output === "两座城市" && at(v,"Preference")?.status === "completed" ? v : undefined;
-  });
-  assert.equal(at(staged,"Merge").markdown?.input, undefined);
-  const source = hub.session(at(staged,"Decision").sessionId!);
-  const socket = net.connect(paths.socket("mcp"));
-  await new Promise(resolve => socket.once("connect", resolve));
-  const bridge = new Connection(socket, socket, "retired-source-turn");
-  try {
-    const token = source.bridgeToken;
-    await bridge.request("_xsb/attach", {token});
-    const info = await bridge.request<{ instructions: string }>("initialize", {protocolVersion:"2025-11-25"});
-    assert.match(info.instructions, /workflow\.finish/);
-    assert.doesNotMatch(info.instructions, /graphJsonl|Read request|整理需求/);
-    const { tools } = await bridge.request<{ tools: { name: string }[] }>("tools/list", {});
-    assert.ok(!tools.some(t => t.name === "guide"), "task agents only see their own tool catalog");
-    assert.ok(!tools.some(t => t.name === "read_context" || t.name === "previous_conversation"), "native file reads need no workflow tools");
-    await assert.rejects(conn.request(Workflow.stop, {sessionId:owner.id,version:staged.version,nodes:["Decision"]}), /one node name/);
-    await assert.rejects(conn.request(Workflow.stop, {sessionId:owner.id,version:"expired",node:"Decision"}), /version changed/);
-    const paused = await conn.request<WorkflowView>(Workflow.stop,{sessionId:owner.id,version:staged.version,node:"Decision"});
-    assert.equal(at(paused,"Decision").markdown?.output, "两座城市");
-    assert.equal(at(paused,"Decision").markdown?.choice, undefined);
-    await until("paused source backend fenced", () => source.bridgeToken !== token);
-    await conn.request(Workflow.resume,{sessionId:owner.id,nodes:["Decision"]});
-    await assert.rejects(bridge.request("tools/call", {name:"choose",arguments:{node:"Local"}}), /bridge revoked/);
-  } finally { bridge.close(); }
-  const completed = await until("Markdown route completed", async () => {
-    const v = await view();
-    return v.state === "completed" ? v : undefined;
-  });
-  assert.equal(at(completed,"Decision").markdown?.choice, "Merge");
-  assert.deepEqual(at(completed,"Merge").markdown?.sources?.map(s => s.node), ["Decision","Preference"]);
-  assert.match(at(completed,"Merge").markdown!.input!, /两座城市[^]*首选高铁/);
-  assert.equal(at(completed,"Local").markdown?.input, undefined);
-  assert.equal(at(completed,"End").markdown?.output, "杭州 → 苏州（高铁）");
-  const prompts = received(source.agentId).map(e => e.text);
-  assert.equal(prompts.length, 2);
-  assert.ok(prompts[0].includes("杭州和苏州"));
-  assert.ok(prompts[1].includes("两座城市") && prompts[1].includes("跨城"));
-  assert.ok(!prompts[1].includes("!call finish"), "resume only asks for the missing choice");
-  assert.equal(received(owner.agentId).length, 1, "routing never wakes the main conversation");
-  const publication = await until("Markdown completion published", () => publications.get(owner.id)?.[0]);
-  assert.match(publication.markdown, /杭州 → 苏州（高铁）/);
-  assert.doesNotMatch(publication.markdown, /首选高铁|两座城市/);
-  const cleared = await conn.request<WorkflowView>(Workflow.rollback,{sessionId:owner.id,nodes:["Decision"]});
-  assert.equal(at(cleared,"Decision").markdown?.output, undefined);
-  assert.equal(at(cleared,"Decision").markdown?.choice, undefined);
-  assert.equal(at(cleared,"Merge").markdown?.input, undefined);
-  assert.equal(at(cleared,"End").markdown?.output, undefined);
-  assert.equal(at(cleared,"Preference").markdown?.output, "首选高铁");
-  await until("published old route marked withdrawn", () =>
-    publications.get(owner.id)?.find(e => e.id === publication.id && e.withdrawn));
-  const replacement = decide("只游杭州", "一座城市", call("choose",{node:"Local"}));
-  await prompt(owner.id, call("execute",{replaceNode:replacement}));
-  const rerun = await until("replacement route completed after rollback", async () => {
-    const v = await view();
-    return at(v,"End")?.markdown?.output === "杭州（市内公交）" ? v : undefined;
-  });
-  assert.equal(at(rerun,"Decision").markdown?.choice, "Local");
-  assert.equal(at(rerun,"Merge").markdown?.output, undefined);
-  assert.match(at(rerun,"Local").markdown!.input!, /一座城市[^]*首选高铁/);
-  assert.equal(received(at(rerun,"Preference").agentId!).length, 1, "the independent input is reused");
-  await until("new route published with a fresh delivery ID", () =>
-    publications.get(owner.id)?.find(e => !e.withdrawn && e.id !== publication.id && e.markdown === "杭州（市内公交）"));
-  console.log("ok Markdown worker routing, scoped resume, direct joins and rollback over ACP/MCP");
-}
-
-// Additional assignments survive losing the issuing process between receipt and
-// completion. The first inserted work is resumed before the next duplicate text.
-{
-  const main=await create(), owner=main.id;
-  const finish=call("finish",{summary:"base"});
-  const graphJsonl=[{node:"A",prompt:finish},{node:"end",kind:"end"},{from:"A",to:"end"}].map(v=>JSON.stringify(v)).join("\n");
-  await prompt(owner,call("execute",{graphJsonl}));
-  const state=()=>hub.workflows.read(owner);
-  await until("initial result",()=>state().instances.end?.last?.valid);
-  const extra={node:"A",text:"!sleep 750\n"+call("finish",{summary:"extra"})};
-  await prompt(owner,[call("prompt",extra),call("prompt",extra)].join("\n"));
-  await until("first extra inserted",()=>state().instances.A.work?.inserted);
-  const first=state().instances.A.work!, id=state().instances.A.sessionId!;
-  assert.equal(state().instances.A.extras.length,1);
-  await hub.shutdown(); conn.close();
-  hub=new Hub(project); await hub.start(); conn=await connect();
-  await conn.request("session/resume",{sessionId:owner});
-  assert.equal(state().instances.A.work?.state,"suspended");
-  assert.equal(state().instances.A.work?.id,first.id);
-  await prompt(owner,"!say STATUS");
-  assert.equal(state().instances.A.work?.attempt,undefined);
-  await conn.request(Workflow.resume,{sessionId:owner});
-  await until("first extra resumed",()=>state().instances.A.work?.inserted && state().instances.A.work?.attempt);
-  assert.notEqual(state().instances.A.work?.attempt,first.attempt);
-  assert.equal(state().instances.A.sessionId,id);
-  const returned=()=>received(main.agentId).filter(i=>i.text.startsWith('{"additionalResult":"A"'));
-  await until("two additional deliveries in the ledger",()=>state().instances.A.additionalResults?.length === 2);
-  assert.equal(returned().length, 0, "additional calls do not prompt results to their caller");
-  const deliveries = state().instances.A.additionalResults!;
-  assert.notEqual(deliveries[0].id, deliveries[1].id);
-  assert.equal(state().instances.A.extras.length,0);
-  assert.equal(state().instances.A.work,undefined);
-  assert.equal(state().instances.A.last!.summary,"base");
-  console.log("ok additional results persist across restart without return prompts");
-
-  await idle(main.agentId);
-  const busy = prompt(owner,call("prompt",{node:"A",text:finish})+"\n!sleep 1200");
-  await until("additional result stored while caller is busy",() => state().instances.A.additionalResults?.length === 3);
-  assert.ok(!state().outbox.some(n => n.text.includes("additionalResult")));
-  await busy;
-  assert.equal(returned().length, 0);
-  console.log("ok additional completion does not queue a return prompt behind a busy caller");
 }
 
 // Queue controls cross the real ACP connection, preserving the unresolved head.
@@ -1180,6 +892,37 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   await until("first queued input inserted", () => hub.state.ledger.get(first)?.state === "inserted");
   assert.ok(!received(session.agentId).some(i => i.text.includes("MUST-NOT-SEND")));
   console.log("ok queue head send-now and cancellation over ACP v2");
+}
+
+// ACP v2 plans: the hub keeps the backend session's current plans, shows them live and on attach, and drops them with
+// that backend session.
+{
+  const session = await create(), live: any[] = [];
+  conn.updates.push((id, update) => { if (id === session.id && update.sessionUpdate.startsWith("plan_")) live.push(update); });
+  const items = (status: string) => ({ type: "items", planId: "plan", entries: [
+    { content: "Read", status: "completed", priority: "medium" }, { content: "Write", status, priority: "medium" }] });
+  const update = (u: object) => `!update ${JSON.stringify(u)}`;
+  await prompt(session.id, [
+    update({ sessionUpdate: "plan_update", plan: items("pending") }),
+    update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Plan" } }),
+    update({ sessionUpdate: "plan_update", plan: items("in_progress") }),
+    update({ sessionUpdate: "plan_removed", planId: "approved" }),
+    update({ sessionUpdate: "plan_removed", planId: "unknown" }),
+  ].join("\n"));
+  assert.deepEqual(Object.values(session.rec.plans ?? {}), [items("in_progress")], "each plan is replaced whole and removed by its id");
+  assert.equal(live.length, 5, "every plan update is shown live");
+  const page = await conn.request(History.page, { sessionId: session.id });
+  assert.deepEqual(page.plans, [items("in_progress")], "an attaching client is given the current plans");
+  assert.ok(!page.updates.some((u: any) => u.sessionUpdate.startsWith("plan_")), "replaced plans are not history");
+  // They are saved: after a restart the resumed backend session still shows them.
+  const replay = new State(hub.state.store); replay.load();
+  assert.deepEqual(replay.sessions.get(session.id)?.plans, session.rec.plans);
+  live.length = 0;
+  await conn.request(Boundaries.clear, { sessionId: session.id });
+  assert.equal(session.rec.plans, undefined, "a cleared context holds none of the old backend session's plans");
+  assert.deepEqual(live, [{ sessionUpdate: "plan_removed", planId: "plan" }]);
+  assert.equal((await conn.request(History.page, { sessionId: session.id })).plans, undefined);
+  console.log("ok ACP v2 plans: kept whole, shown live and on attach, dropped with their backend session");
 }
 
 await hub.shutdown();

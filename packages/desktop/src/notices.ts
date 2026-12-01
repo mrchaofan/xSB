@@ -21,7 +21,8 @@
  * what its click does; so each is kept until it is clicked or closed.
  */
 import path from "node:path";
-import { BrowserWindow, Notification, app, shell } from "electron";
+import { Notification, app, shell } from "electron";
+import type { BaseWindow } from "electron";
 
 /** The app's `appId` in electron-builder.config.mjs: on Windows, whose notifications these are. */
 const APP_ID = "com.xsb.desktop";
@@ -37,7 +38,7 @@ export function setUpNotices(): void {
 }
 
 /** Tell the user about an unfocused window. On click, the caller opens the current destination. */
-export function notice(win: BrowserWindow, title: string, body: string, open: () => void): void {
+export function notice(win: BaseWindow, title: string, body: string, open: () => void): void {
   if (!Notification.isSupported() || win.isDestroyed() || (win.isVisible() && win.isFocused())) return;
   const note = new Notification({ title, body });
   shown.add(note);

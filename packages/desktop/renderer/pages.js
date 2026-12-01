@@ -1,8 +1,7 @@
-// 右栏的标签：工作流、文件目录、独立文件预览，以及主进程持有的网页（../src/pages.ts）。
+// 右栏的标签：文件目录、独立文件预览，以及主进程持有的网页（../src/pages.ts）。
 // 每个标签都由用户打开、可以关闭；没有当前标签时显示启动页，从那里在新标签中打开它们。
 // 网页也可以移到自己的窗口里（page-window.js）。
 import { rootSession, rememberPosition, refreshPreview, renderArtifact, revealArtifacts, state } from "./app.js";
-import { currentFlow, renderWorkflow } from "./workflow.js";
 import { artifactLabel } from "./artifacts.js";
 import { fileIcon } from "./file-icons.js";
 import { openDialog } from "./form.js";
@@ -12,11 +11,7 @@ import { t } from "./i18n.js";
 import { showWeb } from "./page-slot.js";
 import { annotateButton, showAnnotateBar } from "./annotate.js";
 
-function ownerOf(page) {
-  const agent = state.agents.find(a => a.mainSessionId === page.sessionId);
-  return agent?.workflowOwner ?? page.sessionId;
-}
-export const sessionPages = () => (state.pages ?? []).filter(p => ownerOf(p) === rootSession());
+export const sessionPages = () => (state.pages ?? []).filter(p => p.sessionId === rootSession());
 const pageOf = id => sessionPages().find(p => p.id === id);
 const titleOf = (page) => (!page.url || page.url === "about:blank" ? t("tabs.new") : page.title || page.url);
 const address = $("#web-url");
@@ -36,11 +31,10 @@ function pageIcon(page) {
     onerror: (event) => event.currentTarget.replaceWith(globe()) });
 }
 
-/** id："workflow"、"catalog"、文件标签或网页的 id；null 显示启动页。打开工作流或文件即让它的标签出现。 */
+/** id："catalog"、文件标签或网页的 id；null 显示启动页。打开文件即让它的标签出现。 */
 export function selectTab(id, focusPage = true) {
   const changed = id !== state.tab;
   if (changed) rememberPosition();
-  if (id === "workflow") state.workflowTab = true;
   if (id === "catalog") state.catalogTab = true;
   state.tab = id;
   renderSide(focusPage);
@@ -49,7 +43,7 @@ export function selectTab(id, focusPage = true) {
 
 /** 标签栏从左到右的 id。 */
 function tabIds() {
-  return ordered([state.workflowTab && "workflow", state.catalogTab && "catalog",
+  return ordered([state.catalogTab && "catalog",
     ...state.artifactTabs.map((tab) => tab.id), ...sessionPages().map((p) => p.id)].filter(Boolean));
 }
 
@@ -156,8 +150,7 @@ function closeTab(id, keepFocus = false) {
     void xsb.page(id, "close").catch(() => closingPages.delete(id));
     return;
   }
-  if (id === "workflow") state.workflowTab = false;
-  else if (id === "catalog") state.catalogTab = false;
+  if (id === "catalog") state.catalogTab = false;
   else state.artifactTabs = state.artifactTabs.filter((tab) => tab.id !== id);
   if (state.tab === id) selectTab(next);
   else renderSide();
@@ -189,15 +182,14 @@ function tabMenu(event, id) {
 }
 
 /** 启动页列出可在新标签中打开的内容。没有打开的会话时禁用这些入口。 */
-function launcher(hasWorkflow) {
+function launcher() {
   const session = !!rootSession();
   const item = (icon, title, hint, onclick, disabled = false) =>
     h("button", { class: "launcher-item", disabled: disabled || !session, onclick }, h("span", { class: "launcher-icon", html: icon }),
       h("span", { class: "row-text" }, h("strong", {}, title), h("small", {}, hint)));
   return h("div", { class: "launcher" },
     state.pages && item(ICON.globe, t("side.launcher.browser"), t("side.launcher.browserHint"), newTab),
-    item(ICON.grid, t("tabs.artifacts"), t("side.launcher.filesHint"), () => selectTab("catalog")),
-    item(ICON.flow, t("flow.title"), t(hasWorkflow || !session ? "side.launcher.workflowHint" : "side.launcher.workflowNone"), () => selectTab("workflow")));
+    item(ICON.grid, t("tabs.artifacts"), t("side.launcher.filesHint"), () => selectTab("catalog")));
 }
 
 // 用鼠标连续关标签时（像 Chromium）：关掉一个后，其余标签保持关之前的宽度，下一个标签的关闭按钮正好移到鼠标下；
@@ -225,21 +217,16 @@ function syncTabs(list, next) {
 
 /** 按 state.tab 和 state.pages 画出标签栏和当前的网页。 */
 export function renderSide(focusPage = false) {
-  const flow = currentFlow();
-  const hasWorkflow = flow?.version || flow?.candidate;
   // 标签都属于打开的会话；没有会话时只剩启动页。
-  if (!rootSession()) { state.tab = null; state.catalogTab = false; state.workflowTab = false; state.artifactTabs = []; }
+  if (!rootSession()) { state.tab = null; state.catalogTab = false; state.artifactTabs = []; }
   if (state.tab === "catalog") state.catalogTab = true;
-  const workflow = state.tab === "workflow";
   const pages = sessionPages();
   const page = pageOf(state.tab);
   const launching = state.tab === null;
-  $("#side-workflow").hidden = !workflow;
-  if (workflow || !hasWorkflow) renderWorkflow(hasWorkflow ? flow : null);
   showAnnotateBar($("#web-annotate-bar"), page && !page.window ? page : null);
   $("#side-launcher").hidden = !launching;
-  if (launching) fill($("#side-launcher"), launcher(hasWorkflow));
-  $("#side-artifacts").hidden = !!page || workflow || launching;
+  if (launching) fill($("#side-launcher"), launcher());
+  $("#side-artifacts").hidden = !!page || launching;
   $("#side-web").hidden = !page;
   $("#tabs").hidden = false;
   // 标签栏本身也留着（见 syncTabs）；它后面的按钮每次重画。
@@ -260,7 +247,6 @@ export function renderSide(focusPage = false) {
     closeButton(close));
   const fixed = (id, icon, label) => tab(id, h("span", { class: "tab-icon", "aria-hidden": "true", html: icon }), label, label, () => closeTab(id));
   const tabs = [
-    state.workflowTab && fixed("workflow", ICON.flow, t("flow.title")),
     state.catalogTab && fixed("catalog", ICON.grid, t("tabs.artifacts")),
     ...state.artifactTabs.map((item) => {
       const artifact = state.artifacts.find((a) => a.id === item.artifactId);
@@ -284,7 +270,6 @@ export function renderSide(focusPage = false) {
     h("button", { class: "icon-btn side-close", title: t("side.close"), "aria-label": t("side.close"), html: ICON.close, onclick: () => { document.body.classList.remove("artifact-focused", "artifact-expanded"); renderSide(); } }),
   ].filter(Boolean));
   tabList.querySelector('.tab[aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (workflow) return fill($("#web-body"));
   if (launching) {
     state.listing = false;
     state.artifactId = null;
@@ -342,7 +327,7 @@ async function newTab() {
 export function onPage(page, keepTab = false) {
   const known = state.pages.find(p => p.id === page.id);
   if (!page.sessionId) page.sessionId = known?.sessionId ?? rootSession();
-  const here = ownerOf(page) === rootSession();
+  const here = page.sessionId === rootSession();
   let focusPage = false;
   if (known) Object.assign(known, page);
   else {

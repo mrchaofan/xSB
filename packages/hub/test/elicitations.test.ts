@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection, History, Question, RunExt, SessionControls, TurnExt, Workflow } from "@xsb/protocol";
+import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection, History, Question, RunExt, SessionControls, TurnExt } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
@@ -30,7 +30,7 @@ async function setup(t: any, backend = "claude", extraArgs: string[] = []) {
   const updates: any[] = [];
   client.onNotification("session/update", p => updates.push(p.update));
   await client.request("initialize", { protocolVersion: 2, info: { name: "forms", version: "0" }, capabilities: { elicitation: { form: {} }, _meta: { [Agents.capability]: {} } } });
-  const { sessionId } = await client.request("session/new", { cwd: dir, mcpServers: [], _meta: { [Workflow.backend]: backend } });
+  const { sessionId } = await client.request("session/new", { cwd: dir, mcpServers: [], _meta: { [Agents.backendKey]: backend } });
   t.after(async () => { await hub.shutdown(); client.close(); socket.destroy(); fs.rmSync(dir, { recursive: true, force: true }); if (previous === undefined) delete process.env.XSB_HOME; else process.env.XSB_HOME = previous; });
   const session = hub.session(sessionId);
   return { hub, client, session, updates, send: (prompt: string) => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] }) };
@@ -174,12 +174,11 @@ test("invalid native answers cannot reach the backend as accepted choices", asyn
   assert.ok(updates.some(u => u.content?.text?.includes('native answer: {"action":"cancel"}')));
 });
 
-test("the backend receives the workflow MCP bridge and no built-in ask server", async t => {
+test("the backend receives no built-in ask server and retired answers expire", async t => {
   const { client, session, updates, send } = await setup(t);
   await send("!servers");
   await until(() => updates.some(u => u.sessionUpdate === "state_update" && u.state === "idle"));
   const names = updates.find(u => u.content?.text?.startsWith("servers: ")).content.text.trim().slice(9).split(", ");
-  assert.ok(names.includes("workflow"));
   assert.ok(!names.includes("xsb"));
 
   const answer = { questionId: "retired", answers: ["Old answer"] };
@@ -356,7 +355,19 @@ test("the user stops one listed background item through the backend's tool_call/
   await until(() => session.composerState().background?.length === 1);
   assert.equal(session.composerState().background![0].id, second.id, "the rest of the list keeps running");
   assert.ok(updates.some(u => u.sessionUpdate === "tool_call_update" && u.toolCallId === first.id && u.status === "cancelled"));
-  await assert.rejects(client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id }), /already ended/);
+  // Stopping again what has ended is no error: there is nothing left to stop.
+  await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: second.type, id: second.id });
   await until(() => !session.composerState().background?.length);
+});
+
+test("background work that ended without the backend saying so leaves the list when the user stops it", async t => {
+  const { client, session, send } = await setup(t);
+  await send("!bgtool 50 silent");
+  await until(() => !session.busy && session.composerState().background?.length === 1);
+  const [item] = session.composerState().background!;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(session.composerState().background?.length, 1, "the backend never reported its end");
+  await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
+  assert.deepEqual(session.composerState().background, [], "the backend no longer runs it: it is over");
 });

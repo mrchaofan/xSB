@@ -12,8 +12,7 @@
  * `initialize`, an unknown request answers -32601 and an unknown notification
  * is ignored.
  */
-import type { ContentBlock, SessionUpdate, StopReason } from "./acp.ts";
-import type { NodeAgentConfig } from "./workflow.ts";
+import type { ContentBlock, Plan, SessionUpdate, StopReason } from "./acp.ts";
 
 /** Namespace of the extensions this project defines itself. */
 export const NS = "dev.xsb";
@@ -28,7 +27,7 @@ export const TurnIsolation = { key: `${NS}/turn-isolation`, version: 1 } as cons
  *   opt in     capabilities._meta["dev.xsb/agents"] = {}   (receive `update`, see below)
  *   create     session/new starts a main conversation. session/resume opens an existing one.
  *   address    SessionInfo._meta["dev.xsb/agent"] identifies the conversation's agent.
- *   request    _dev.xsb/agents/list returns main agents and started, active workflow instances.
+ *   request    _dev.xsb/agents/list returns the main conversations.
  *   notify     _dev.xsb/agents/update and _dev.xsb/agents/removed update that directory.
  *   change     _dev.xsb/agents/set { agentId, avatar?, backend? } sets a main conversation's icon, or its backend (idle
  *              only: the next turn starts a session of the new backend, handed the conversation); answers the AgentInfo.
@@ -37,11 +36,6 @@ export const TurnIsolation = { key: `${NS}/turn-isolation`, version: 1 } as cons
  * of sessions nobody is attached to, so an unattended agent is never stuck.
  */
 export type AgentSpec = {
-  /** Set only for an execution instance of a workflow node. */
-  workflowOwner?: string;
-  workflowNode?: string;
-  /** Frozen when this execution instance is created; never reread from an evolving DAG. */
-  workflowAgent?: NodeAgentConfig;
   conversation?: boolean;
   /** Bundled avatar ID. Empty or absent uses the default. */
   avatar?: string;
@@ -53,7 +47,7 @@ export type AgentSpec = {
   /** Absolute working directory. */
   workspace: string;
   createdAt: string;
-  /** Workspace archive membership belongs to the main conversation, including its workflow. */
+  /** When the conversation was archived in its workspace. */
   archivedAt?: string;
   /** Restoring starts a fresh inactivity window even if the transcript has no new messages. */
   restoredAt?: string;
@@ -72,8 +66,6 @@ export type AgentInfo = AgentSpec & {
   /** Snapshot for turn-bound operations. Recheck at execution time. */
   currentTurnId?: string;
   turnProtected?: boolean;
-  /** A workflow node's agent whose node an adopted version dropped: its conversation can be read, not continued. */
-  retired?: boolean;
   /**
    * Its conversation has records: something was given to its model. Its backend cannot change in place any more;
    * switching moves the conversation to a new one (`Agents.migrate`). Before that, switching is free, though a backend
@@ -144,6 +136,8 @@ export type InsertionTrace = { phase: "observed" | "linked"; backendSessionId: s
 export const Agents = {
   capability: `${NS}/agents`,
   sessionKey: `${NS}/agent`,
+  /** `session/new` `_meta` key: the backend the new conversation runs on. */
+  backendKey: `${NS}/backend`,
   mainKey: `${NS}/main`,
   list: `_${NS}/agents/list`,
   update: `_${NS}/agents/update`,
@@ -160,9 +154,9 @@ export const Agents = {
    */
   migrate: `_${NS}/agents/migrate`,
   /**
-   * Delete a main conversation: out of the list, its backends stopped, its workflow paused, input still queued for it
-   * dropped. Refused while it or an agent of its workflow is working. Its files stay until `purge`.
-   *   request  _dev.xsb/agents/delete { agentId } -> {}   (then `removed` for it and its workflow's agents)
+   * Delete a main conversation: out of the list, its backend stopped, input still queued for it dropped. Refused
+   * while it is working. Its files stay until `purge`.
+   *   request  _dev.xsb/agents/delete { agentId } -> {}   (then `removed` for it)
    */
   delete: `_${NS}/agents/delete`,
   /**
@@ -475,7 +469,8 @@ export const History = {
   imageKey: `${NS}/history-image`,
 } as const;
 export type HistoryImage = { sessionId: string; offset: number; index: number };
-export type HistoryPage = { updates: SessionUpdate[]; cursor: number | null; state: "idle" | "running"; agent: AgentInfo; deferred?: true };
+/** `plans`: what the agent shows now (`plan_update`), which an earlier page may no longer reach; later changes come live. */
+export type HistoryPage = { updates: SessionUpdate[]; cursor: number | null; state: "idle" | "running"; agent: AgentInfo; plans?: Plan[]; deferred?: true };
 
 /**
  * A "turn" record (insertion, opening question or failure) occurs within the logical turn; "run" marks an owned run

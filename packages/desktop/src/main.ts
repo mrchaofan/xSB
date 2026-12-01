@@ -18,7 +18,8 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
+import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
+import { AppWindow } from "./app-window.ts";
 import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguageSetting, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
 import { explain, languageOf, reasonOf } from "@xsb/protocol";
 import type { Answer, Language } from "@xsb/protocol";
@@ -90,7 +91,6 @@ const TEXT: Record<Language, Words> = {
         done: { title: `${name} completed a task`, body: detail },
         cancelled: { title: `${name}’s task was cancelled`, body: detail },
         interrupted: { title: `${name}’s task was interrupted`, body: detail },
-        workflow: { title: `${name}’s workflow finished`, body: detail },
         failed: { title: `${name}: something failed`, body: detail },
         confirm: { title: `${name} needs your decision`, body: detail },
         permission: { title: `${name} asks for permission`, body: detail },
@@ -103,9 +103,9 @@ const TEXT: Record<Language, Words> = {
       quit: "Quit anyway",
       stay: "Keep working",
     }),
-    menu: { settings: "Settings…", file: "File", newWindow: "New Window", openFolder: "Open Folder…", openRecent: "Open Recent", clearRecent: "Clear Recently Opened",
+    menu: { settings: "Settings…", file: "File", newWindow: "New Workspace", openFolder: "Open Folder…", openRecent: "Open Recent", clearRecent: "Clear Recently Opened",
       noRecent: "No Recent Folders", closeTabOrWindow: "Close Tab or Window", edit: "Edit", view: "View", window: "Window", help: "Help", reload: "Reload", devTools: "Developer Tools" },
-    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations and workflows in a .xsb2 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
+    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations in a .xsb2 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
   },
   "zh-CN": {
     locate: (command) => `选择 ${command} 程序`,
@@ -118,7 +118,6 @@ const TEXT: Record<Language, Words> = {
         done: { title: `${name}的任务已完成`, body: detail },
         cancelled: { title: `${name}的任务已取消`, body: detail },
         interrupted: { title: `${name}的任务已中断`, body: detail },
-        workflow: { title: `${name}的工作流已完成`, body: detail },
         failed: { title: `${name}：有工作失败了`, body: detail },
         confirm: { title: `${name}需要你确认`, body: detail },
         permission: { title: `${name}请求授权`, body: detail },
@@ -131,9 +130,9 @@ const TEXT: Record<Language, Words> = {
       quit: "仍然退出",
       stay: "继续工作",
     }),
-    menu: { settings: "设置…", file: "文件", newWindow: "新建窗口", openFolder: "打开文件夹…", openRecent: "打开最近的工作区", clearRecent: "清除最近打开记录",
+    menu: { settings: "设置…", file: "文件", newWindow: "新建工作区", openFolder: "打开文件夹…", openRecent: "打开最近的工作区", clearRecent: "清除最近打开记录",
       noRecent: "没有最近打开的工作区", closeTabOrWindow: "关闭标签页或窗口", edit: "编辑", view: "视图", window: "窗口", help: "帮助", reload: "重新加载", devTools: "开发者工具" },
-    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb2 目录，保存会话和工作流：\n${folder}`, create: "设为工作区", cancel: "取消" }),
+    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb2 目录，保存会话：\n${folder}`, create: "设为工作区", cancel: "取消" }),
   },
 };
 
@@ -148,7 +147,7 @@ function say(e: unknown): string {
 }
 
 /** Ask the user where a program is. Whether they said. */
-async function locateProgram(win: BrowserWindow, command: string): Promise<boolean> {
+async function locateProgram(win: AppWindow, command: string): Promise<boolean> {
   const text = TEXT[language()];
   const { filePaths } = await dialog.showOpenDialog(win, { title: text.locate(command), properties: ["openFile", "showHiddenFiles"] });
   if (!filePaths[0]) return false;
@@ -157,7 +156,7 @@ async function locateProgram(win: BrowserWindow, command: string): Promise<boole
 }
 
 /** Confirmation lives in main: an IPC caller cannot create a missing config without this user decision. */
-async function revealCliConfig(win: BrowserWindow, name: "codex" | "claude"): Promise<boolean> {
+async function revealCliConfig(win: AppWindow, name: "codex" | "claude"): Promise<boolean> {
   let config = await agentClis.config(name);
   if (!config.exists) {
     const zh = language() === "zh-CN";
@@ -177,7 +176,7 @@ async function revealCliConfig(win: BrowserWindow, name: "codex" | "claude"): Pr
 }
 
 /** Ask before a step of Volcengine Ark is taken: each is the user's (ark.ts). Whether they said yes. */
-async function confirmStep(win: BrowserWindow, message: string, detail: string, ok: string): Promise<boolean> {
+async function confirmStep(win: AppWindow, message: string, detail: string, ok: string): Promise<boolean> {
   const zh = language() === "zh-CN";
   const { response } = await dialog.showMessageBox(win, { type: "question", message, detail, buttons: [zh ? "取消" : "Cancel", ok], defaultId: 1, cancelId: 0 });
   return response === 1;
@@ -194,7 +193,7 @@ const effect = (zh: boolean): string => zh
   ? "新建的对话立即生效；已打开的对话在重启应用后生效。"
   : "New conversations use this at once; conversations already open use it after the app restarts.";
 
-async function loginArk(win: BrowserWindow) {
+async function loginArk(win: AppWindow) {
   const zh = language() === "zh-CN";
   const detail = zh
     ? "将运行 arkcli auth login volc-sso，并在浏览器中打开火山引擎登录页。请在浏览器中完成登录，应用会等待登录完成。\n\n登录凭据由 arkcli 保存，xSB 不会读取或保存你的密码。"
@@ -215,7 +214,7 @@ function claudeOverrides(): string[] {
 }
 
 /** Have xSB's agent use the plan (model) or its own configuration again (null), once the user agreed. Whether it changed. */
-async function bindArk(win: BrowserWindow, name: "claude" | "codex", profile: string | null, model?: string): Promise<boolean> {
+async function bindArk(win: AppWindow, name: "claude" | "codex", profile: string | null, model?: string): Promise<boolean> {
   const zh = language() === "zh-CN";
   const agent = AGENT_NAMES[name];
   if (profile === null) {
@@ -296,14 +295,14 @@ function remember(project: string): void {
 // ---- the application menu ---------------------------------------------------
 
 /** The app's window in front, if any. */
-const focusedAppWindow = (): BrowserWindow | undefined => {
-  const win = BrowserWindow.getFocusedWindow();
+const focusedAppWindow = (): AppWindow | undefined => {
+  const win = AppWindow.focused();
   return win && panels.has(win.webContents.id) ? win : undefined;
 };
 
 /** The renderer owns its tabs, but keyboard focus inside a native page belongs to the host. */
 function closeTabOrWindow(): void {
-  const win = BrowserWindow.getFocusedWindow();
+  const win = AppWindow.focused();
   if (!win) return;
   const id = win.webContents.id;
   const pages = panels.get(id);
@@ -345,7 +344,7 @@ function buildMenu(): void {
       { role: "services" as const }, { type: "separator" as const }, { role: "hide" as const }, { role: "hideOthers" as const }, { role: "unhide" as const },
       { type: "separator" as const }, { role: "quit" as const }] }] : []),
     { label: words.file, submenu: [
-      { label: words.newWindow, accelerator: "CmdOrCtrl+Shift+N", click: () => void createWindow() },
+      { label: words.newWindow, accelerator: "CmdOrCtrl+N", click: () => void createWindow() },
       { type: "separator" },
       { label: words.openFolder, accelerator: "CmdOrCtrl+O", click: () => void openFolder() },
       { label: words.openRecent, submenu: recents.length
@@ -359,7 +358,9 @@ function buildMenu(): void {
     ] },
     { label: words.edit, role: "editMenu" },
     { label: words.view, submenu: [
-      { label: words.reload, role: "reload" }, { label: words.devTools, role: "toggleDevTools" }, { type: "separator" },
+      { label: words.reload, role: "reload" }, { label: words.devTools, accelerator: process.platform === "darwin" ? "Alt+Command+I" : "Ctrl+Shift+I",
+        // The console of what has the keyboard: a web page, a menu, a note's editor or the window's own document.
+        click: () => (webContents.getFocusedWebContents() ?? AppWindow.focused()?.webContents)?.toggleDevTools() }, { type: "separator" },
       { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
     ] },
     { label: words.window, role: "windowMenu" },
@@ -378,18 +379,18 @@ function canonical(folder: string): string {
 }
 
 /** The window showing or opening a workspace. A closing window can be replaced. */
-function windowShowing(project: string): BrowserWindow | undefined {
+function windowShowing(project: string): AppWindow | undefined {
   for (const [id, shown] of windows) {
     if (shown !== project || leaving.has(id)) continue;
     const contents = webContents.fromId(id);
-    const win = contents && BrowserWindow.fromWebContents(contents);
+    const win = contents && AppWindow.of(contents);
     if (win && !win.isDestroyed()) return win;
   }
   return undefined;
 }
 
 /** Bring a window to the front, the hidden last one included. */
-function bringForward(win: BrowserWindow): void {
+function bringForward(win: AppWindow): void {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -397,7 +398,7 @@ function bringForward(win: BrowserWindow): void {
 
 /** Create a welcome window, or start its renderer with the requested workspace already attached. */
 async function createWindow(paths?: Paths): Promise<void> {
-  const win = new BrowserWindow({
+  const win = new AppWindow({
     width: 1440,
     height: 900,
     minWidth: 960,
@@ -507,7 +508,7 @@ function connect(paths: Paths): Promise<Workspace> {
 }
 
 /** Reuse a welcome window, focus the workspace's own window, or open a new one. True asks the caller to redraw. */
-async function openWorkspace(project: string, source?: BrowserWindow): Promise<boolean> {
+async function openWorkspace(project: string, source?: AppWindow): Promise<boolean> {
   const paths = new Paths(canonical(project));
   const existing = windowShowing(paths.project);
   if (existing) {
@@ -524,7 +525,7 @@ async function openWorkspace(project: string, source?: BrowserWindow): Promise<b
   return false;
 }
 
-async function attachWorkspace(win: BrowserWindow, paths: Paths): Promise<boolean> {
+async function attachWorkspace(win: AppWindow, paths: Paths): Promise<boolean> {
   const id = win.webContents.id;
   const reconnecting = windows.has(id);
   // Reserve both the folder and the window before waiting on its Hub.
@@ -542,7 +543,7 @@ async function attachWorkspace(win: BrowserWindow, paths: Paths): Promise<boolea
   }
 }
 
-async function pickFolder(win?: BrowserWindow): Promise<{ path: string; initialized: boolean } | null> {
+async function pickFolder(win?: AppWindow): Promise<{ path: string; initialized: boolean } | null> {
   const options: Electron.OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
   const { filePaths } = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
   if (!filePaths[0]) return null;
@@ -552,10 +553,11 @@ async function pickFolder(win?: BrowserWindow): Promise<{ path: string; initiali
 // ---- window.xsb -------------------------------------------------------------
 
 /** Where a window's document laid out a page: a rectangle of numbers, or null for nowhere. */
-function boundsOf(given: unknown): Electron.Rectangle | null {
-  const r = given as Electron.Rectangle | null | undefined;
+function boundsOf(given: unknown): (Electron.Rectangle & { under?: boolean }) | null {
+  const r = given as (Electron.Rectangle & { under?: unknown }) | null | undefined;
   if (!r || typeof r !== "object") return null;
-  return [r.x, r.y, r.width, r.height].every((n) => typeof n === "number" && Number.isFinite(n)) ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+  return [r.x, r.y, r.width, r.height].every((n) => typeof n === "number" && Number.isFinite(n))
+    ? { x: r.x, y: r.y, width: r.width, height: r.height, ...(r.under === true && { under: true }) } : null;
 }
 
 /** Read a targeted renderer submission. Malformed or obsolete replies must never turn into chat input. */
@@ -567,7 +569,7 @@ function answerOf(given: unknown): Answer {
   if (!Array.isArray(a.answers) || !a.answers.every((v) => v === null || text(v) || (Array.isArray(v) && v.every(text)))) throw Error("Invalid form answers");
   return { questionId: a.questionId, answers: a.answers };
 }
-const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","stopWorkflow","history","send","resend","cancelMessage","sendMessageNow","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
+const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","history","send","resend","cancelMessage","sendMessageNow","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
 
 ipcMain.on("xsb:language", (event) => {
   event.returnValue = language();
@@ -583,12 +585,12 @@ ipcMain.handle("xsb", async (event, method: string, ...args: any[]) => {
 });
 
 async function call(event: Electron.IpcMainInvokeEvent, method: string, args: any[]): Promise<unknown> {
-  const win = BrowserWindow.fromWebContents(event.sender)!;
   const workspace = workspaceOf(event.sender.id);
   // The caller's pages: those of its window's side panel, or, for a page's own window, those the page is among.
   // The caller is a window's document, or one the window draws over its pages (its overlay, a note's editor).
   const pages = [...panels.values()].find((p) => p.hostOwning(event.sender));
   const host = pages?.hostOwning(event.sender);
+  const win = (host?.win ?? AppWindow.of(event.sender))!;
   if (!pages || !host) throw new Error("this window is closing");
   switch (method) {
     case "contextMenu": {
@@ -741,7 +743,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
   }
   // A message's id is the workspace's to choose: the renderer sends content, or names an entry to send again.
   if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
-  if (method === "send") return workspace.send(args[0], args[1], typeof args[2] === "string" ? args[2] : undefined);
+  if (method === "send") return workspace.send(args[0], args[1]);
   if (["resend", "cancelMessage", "sendMessageNow"].includes(method) && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("resend takes an agent and an entry");
   if (method === "cancelBackground" && args.slice(0, 3).some(arg => typeof arg !== "string")) throw new Error("cancelBackground takes an agent, a type and an id");
   if (WORKSPACE_CALLS.has(method)) return (workspace as any)[method](...args);
@@ -790,17 +792,13 @@ const folderOf = (argv: string[], cwd: string): string | undefined => {
   return folder && path.resolve(cwd, folder);
 };
 
-/** The app's windows, a page's own window included, the one the user used last first. */
-let used: BrowserWindow[] = [];
-app.on("browser-window-focus", (_event, win) => { used = [win, ...used.filter((w) => w !== win && !w.isDestroyed())]; });
-
 /**
  * Bring the app in front of the user: the window they used last (the hidden last one included), else a window of it,
  * or a new one when it has none.
  */
 function reveal(): void {
-  const usable = (w: BrowserWindow): boolean => !w.isDestroyed() && (panels.has(w.webContents.id) ? !leaving.has(w.webContents.id) : w.isVisible());
-  const win = used.find(usable) ?? BrowserWindow.getAllWindows().find((w) => panels.has(w.webContents.id) && usable(w));
+  const usable = (w: AppWindow): boolean => !w.isDestroyed() && (panels.has(w.webContents.id) ? !leaving.has(w.webContents.id) : w.isVisible());
+  const win = AppWindow.all().find(usable);
   if (!win) return void createWindow();
   bringForward(win);
 }
@@ -848,7 +846,7 @@ void app.whenReady().then(() => {
         } catch { return new Response(null, { status: 404 }); }
       }
       const file = decodeURIComponent(url.pathname.slice(1));
-      const shown = [...projects.values()].some((w) => w.canServeArtifact(file, url.searchParams.get("key")));
+      const shown = [...projects.values()].some((w) => w.canServeArtifact(file));
       return shown ? serveFile(file, request) : new Response(null, { status: 404 });
     });
   }
