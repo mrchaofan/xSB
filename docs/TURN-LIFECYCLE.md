@@ -146,6 +146,10 @@ turn 因非取消原因失败时，已发出但没有插入回执的输入可能
 
 Codex 主会话的异步表单可以保留到原轮正常结束之后。下一 Hub turn 开始、任务节点执行轮结束、停止、换绑、断线或重启会使相应问题失效。主会话空闲时有用户答复，适配器可自行开始后续 run。Hub 将这类执行记为回合外活动，答复不会产生 Hub prompt、业务任务或 MCP 工具权限。迟到的失效答复不得转作普通输入或待办。[向用户提问](ASK.md)
 
+**后台工作的授权与提问。** 后端列在 `background` 里的工具、终端，以及没有 turn 认领的 run，发起的授权或表单请求不属于任何 turn，而属于发起它的后端绑定（`bridgeToken` + `backendSessionId`）。Hub 照常转给用户，请求带 `_meta["dev.xsb/background"]` 而不带 `dev.xsb/turn`，问题卡标 `background: true`、不带 `turnId`。新 turn 开始、turn 结束、用户停止、用户插话都不撤销它；换绑、断线、Hub 关闭或后端自行撤回才撤销。答复只回原 ACP 请求，不保护或认领 turn，不产生 Hub prompt、业务任务或 Hub MCP 工具权限。正在运行的 turn 自己的前台请求仍归该 turn；已结束 turn 的前台请求（显式指向旧 turn 且不属于后台项）仍直接取消。实现见 `LiveSession.requestScope`。
+
+**单项停止后台工作。** `session/cancel` 不停止 `background` 里的工作（ACP v2）。用户可通过 `_dev.xsb/session-controls/cancel-background` 停止其中一项：Hub 复核该项仍在最新列表中且后端声明了 `capabilities.cancel`，再转为 `terminal/cancel`、`tool_call/cancel` 或子会话的 `session/cancel`。它不改变 turn、队列或任务图。
+
 ## 5. 两次归纳证明
 
 ### 5.1 按事件数归纳
@@ -208,11 +212,11 @@ Codex 主会话的异步表单可以保留到原轮正常结束之后。下一 H
 
 内核提供三个 hook：`acp.run_started`、`acp.run_ended` 是观察点；`acp.pre_unowned_run` 是决策点，默认 `action: show`，扩展可改为 `stop`。决策否决或抛错按 fail-closed 请求后端取消；提交前复核 run 仍是原来的无主运行。插入认领时用同一 run ID 再发 `run_started`，表示归属变化，历史输出不改写。
 
-每条后端输出附 `_meta["dev.xsb/run"] = { id, turnId, state }`；开始、认领与结束另写 `session_info_update`，结束带 `stopReason` 和后端的 `_claude/origin`（如果有）。边界与归属进入 transcript，历史查询和实时转发采用同样的数据。无主输出不推进输入消费、不成为任务交付、不授予 MCP 或工具权限。
+每条后端输出附 `_meta["dev.xsb/run"] = { id, turnId, state }`；开始、认领与结束另写 `session_info_update`，结束带 `stopReason` 和后端的 `_claude/origin`（如果有）。边界与归属进入 transcript，历史查询和实时转发采用同样的数据。无主输出不推进输入消费、不成为任务交付、不授予 Hub MCP 工具权限；无主 run 向用户请求的后端工具授权按上文“后台工作的授权与提问”处理。
 
 桌面按 run ID 和当时的 owner 分段；回合外段带“回合外”标题与结束说明，收到该 run 的 idle 后关闭所有分段的流式光标。文字、思考与工具更新只显示，不改变智能体状态、输入栏或停止目标。用户停止仍只针对 turn 及已接受的工作，不因展示回合外输出而扩大取消范围。后端自带的后台完成通知可以显示；允许使用后端原生后台命令；不得绕过中枢建立隐藏委派。
 
-验证：`turns.test.ts` 覆盖无回合运行、pending prompt、插入认领、idle 先于回执、停止/veto 策略和权限隔离；`stop.test.ts` 验证回合外结束不能确认 turn 停止；`kernel.test.ts` 验证默认策略和 hook 的 fail-closed；ACP 端到端与桌面测试验证后台完成通知、实时与历史边界，以及分段收尾。
+验证：`turns.test.ts` 覆盖无回合运行、pending prompt、插入认领、idle 先于回执、停止/veto 策略、权限隔离与后台请求归属；`elicitations.test.ts` 覆盖后台授权/提问跨 turn 与用户停止存活、随绑定失效，以及单项停止；`stop.test.ts` 验证回合外结束不能确认 turn 停止；`kernel.test.ts` 验证默认策略和 hook 的 fail-closed；ACP 端到端与桌面测试验证后台完成通知、实时与历史边界，以及分段收尾。
 
 ## 8. 输入投递与队首控制（2026-11-26）
 

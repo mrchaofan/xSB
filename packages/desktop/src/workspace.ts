@@ -16,7 +16,7 @@ import path from "node:path";
 import { findProject, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState, WorkflowView } from "@xsb/protocol";
-import { Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
@@ -36,7 +36,7 @@ type Emit = (event: Event) => void;
  * What the user is told of even when they are not looking (main.ts makes it a notification of the system):
  * the work they set going is over, or went wrong, or waits for them. `detail` is in the words it came in.
  */
-export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "workflow" | "confirm" | "permission" | "question"; detail: string; entryId?: string };
+export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "workflow" | "confirm" | "permission" | "question" | "background"; detail: string; entryId?: string };
 type Notify = (notice: Notice) => void;
 type Tool = Extract<Entry, { kind: "tool" }>;
 
@@ -202,14 +202,14 @@ export class Workspace {
     emit({ hub: "down" });
   }
 
-  /** Agents doing a turn or holding unfinished tasks, including jobs awaited between turns. */
+  /** Agents doing a turn, running background work, or holding unfinished tasks, including jobs awaited between turns. */
   working(): string[] {
     if (this.conn.isClosed) return [];
     return [...this.atWork()].map((id) => this.agents.get(id)?.name ?? id);
   }
 
   private atWork(): Set<string> {
-    const busy = new Set([...this.agents.values()].filter((agent) => agent.state !== "idle").map((agent) => agent.id));
+    const busy = new Set([...this.agents.values()].filter((agent) => agent.state !== "idle" || agent.background).map((agent) => agent.id));
     for (const task of this.tasks.values()) {
       if (!isTerminal(task.status) && this.agents.has(task.to.agentId)) busy.add(task.to.agentId);
     }
@@ -297,7 +297,10 @@ export class Workspace {
 
   private onAgent(agent: AgentInfo): void {
     this.agentVersions.set(agent.id, (this.agentVersions.get(agent.id) ?? 0) + 1);
+    const prior = this.agents.get(agent.id);
     this.agents.set(agent.id, agent);
+    // One notice when all of an agent's background work is over, not one per item.
+    if (prior?.background && !agent.background && !this.conn.isClosed) this.notify({ agentId: agent.id, kind: "background", detail: "" });
     if (!this.transcripts.has(agent.id)) this.transcripts.set(agent.id, []);
     // A history that cannot be read is said so, where it would have been shown.
     const failed = (e: unknown): void => this.put(agent.id, { id: this.newId(), kind: "error", turnId: null, text: this.why(e) });
@@ -544,14 +547,26 @@ export class Workspace {
     if (!entries.size) this.growing.delete(agentId);
   }
 
-  private setBackgroundTools(agentId: string, items?: ComposerState["background"]): void {
+  /** `items`: the Hub's view of the list (`id`), or the ACP list of a `state_update` (`toolCallId`, `terminalId`). */
+  private setBackgroundTools(agentId: string, items?: ComposerState["background"] | Record<string, unknown>[] | null): void {
     if (!Array.isArray(items)) return;
-    const ids = items.map(item => item.toolCallId ?? item.terminalId).filter((id): id is string => typeof id === "string");
+    const ids = items.map((item: Record<string, unknown>) => item.type === "subagent" ? undefined : item.id ?? item.toolCallId ?? item.terminalId).filter((id): id is string => typeof id === "string");
     this.backgroundTools.set(agentId, new Set(ids));
     const sessionId = this.agents.get(agentId)?.mainSessionId;
     if (!sessionId) return;
     for (const id of this.tools.get(agentId)?.keys() ?? []) {
       if (this.isBackgroundTool(agentId, sessionId, id)) this.toolActivity(agentId, id, undefined);
+    }
+    // A card says whether its work goes on in the background. One that left the list with no final status ended
+    // with a result nobody reported: it is not called a success or a failure.
+    for (const entry of this.transcripts.get(agentId) ?? []) {
+      if (entry.kind !== "tool") continue;
+      const listed = this.isBackgroundTool(agentId, sessionId, entry.id);
+      if (listed && TOOL_ACTIVITY[entry.status] && !entry.background) this.put(agentId, { ...entry, background: true });
+      else if (!listed && entry.background) {
+        const { background: _, ...rest } = entry;
+        this.put(agentId, TOOL_ACTIVITY[rest.status] ? { ...rest, status: "unknown", backgroundEnded: true } : rest);
+      }
     }
   }
 
@@ -565,7 +580,7 @@ export class Workspace {
   private finishTools(agentId: string): void {
     const sessionId = this.agents.get(agentId)?.mainSessionId;
     for (const entry of this.transcripts.get(agentId) ?? []) {
-      if (entry.kind === "tool" && TOOL_ACTIVITY[entry.status] && !(sessionId && this.isBackgroundTool(agentId, sessionId, entry.id)))
+      if (entry.kind === "tool" && TOOL_ACTIVITY[entry.status] && !entry.backgroundEnded && !(sessionId && this.isBackgroundTool(agentId, sessionId, entry.id)))
         this.put(agentId, { ...entry, status: "failed" });
     }
   }
@@ -622,7 +637,8 @@ export class Workspace {
         this.settle(agentId);
         this.does(agentId, null);
         this.finishTools(agentId);
-        for (const [entryId, asked] of this.asking) if (asked.agentId === agentId) this.answer(entryId, "cancelled");
+        // Background work's requests belong to no turn: the Hub withdraws them when their binding ends.
+        for (const [entryId, asked] of this.asking) if (asked.agentId === agentId && !asked.entry.background) this.answer(entryId, "cancelled");
       }
       if (agent && ["idle", "running", "requires_action"].includes(update.state)) this.onAgent({
         ...agent, state: update.state, ...(update.state === "idle" && { currentTurnId: undefined }),
@@ -669,7 +685,7 @@ export class Workspace {
       const id = `${sessionId}:question:${question.id}`;
       const prior = this.transcripts.get(agentId)?.find((e): e is Extract<Entry, { kind: "question" }> => e.id === id && e.kind === "question");
       const entry: Extract<Entry, { kind: "question" }> = { ...prior, id, kind: "question", questionId: question.id,
-        turnId: question.turnId ?? prior?.turnId, questions: question.questions ?? prior?.questions ?? [], state: question.state,
+        turnId: question.turnId ?? prior?.turnId, ...(question.background || prior?.background ? { background: true } : {}), questions: question.questions ?? prior?.questions ?? [], state: question.state,
         ...(question.source ? { source: question.source } : {}), ...(question.delivery ? { delivery: question.delivery } : {}) };
       if (question.state === "open") {
         this.settle(agentId);
@@ -781,7 +797,9 @@ export class Workspace {
       const title = update.title === undefined ? prior?.title ?? name ?? "" : update.title ?? "";
       const status = update.status === undefined ? prior?.status ?? "pending" : TOOL_STATUS.get(update.status ?? "pending") ?? "unknown";
       const toolKind = update.kind ?? prior?.toolKind;
+      const background = TOOL_ACTIVITY[status] && this.isBackgroundTool(agentId, sessionId, id);
       this.put(agentId, { id, kind: "tool", turnId: run ? run.turnId : prior?.turnId, title, status, toolKind, changes, savedFile, imagePath, name, input,
+        ...(background ? { background: true } : {}),
         output: update.output ?? update.rawOutput ?? update.content ?? prior?.output,
         terminalOutput: this.terminalViews.attach(id, sessionId, update.content) ?? prior?.terminalOutput,
       });
@@ -922,11 +940,18 @@ export class Workspace {
     if (sessionId) await this.conn.request(Boundaries.clear, { sessionId }).catch((e) => this.put(agentId, { id: this.newId(), kind: "error", turnId: null, text: this.why(e) }));
   }
 
-  /** Stop the running turn. Its open permission requests are void. */
+  /** Stop the running turn. Its open permission requests are void; background work's are not the turn's. */
   async cancel(agentId: string): Promise<void> {
-    for (const [entryId, asked] of this.asking) if (asked.agentId === agentId) this.answer(entryId, "cancelled");
+    for (const [entryId, asked] of this.asking) if (asked.agentId === agentId && !asked.entry.background) this.answer(entryId, "cancelled");
     const sessionId = await this.mains.get(agentId);
     if (sessionId) this.conn.notify("session/cancel", { sessionId });
+  }
+
+  /** Stop one item of the main session's background list; the turn and the other items go on. */
+  async cancelBackground(agentId: string, type: string, id: string): Promise<void> {
+    const sessionId = await this.mains.get(agentId);
+    if (!sessionId) throw RpcError.notFound("conversation");
+    await this.conn.request(SessionControls.cancelBackground, { sessionId, type, id });
   }
 
   private async onPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionResponse> {
@@ -936,10 +961,12 @@ export class Workspace {
     // A session this window does not show, or no window at all: leave the question to a client that can show it.
     if (!agentId || this.hidden) throw RpcError.notFound(`session ${request.sessionId}`);
     this.settle(agentId);
+    const background = request._meta?.[BackgroundRequest.key] != null;
     const entry = {
       id: `${request.sessionId}:permission:${randomUUID()}`,
       kind: "permission" as const,
-      turnId: (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id ?? this.agents.get(agentId)?.currentTurnId,
+      ...(background ? { background: true } : {}),
+      turnId: background ? null : (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id ?? this.agents.get(agentId)?.currentTurnId,
       detail: request.title || request.subject?.toolCall?.title || request.subject?.toolCall?.toolCallId || "",
     };
     return new Promise(resolve => {
@@ -968,12 +995,12 @@ export class Workspace {
     const agentId = this.sessionAgent.get(request.sessionId);
     if (!agentId || this.hidden) throw RpcError.notFound(`session ${request.sessionId}`);
     const form = elicitationForm(request);
-    const question = request._meta?.[Question.key] as Pick<Question, "id" | "turnId"> | undefined;
+    const question = request._meta?.[Question.key] as Pick<Question, "id" | "turnId" | "background"> | undefined;
     const questionId = question?.id;
     if (!questionId) throw RpcError.invalidParams("Missing question identity");
     if (this.nativeQuestions.has(questionId)) throw RpcError.invalidParams("Duplicate question identity");
     const id = `${request.sessionId}:question:${questionId}`;
-    const entry: Extract<Entry, { kind: "question" }> = { id, kind: "question", source: "acp", questionId, turnId: question?.turnId, state: "open",
+    const entry: Extract<Entry, { kind: "question" }> = { id, kind: "question", source: "acp", questionId, turnId: question?.turnId, ...(question?.background ? { background: true } : {}), state: "open",
       answerable: true, questions: form.questions, ...((request._meta?.codex as any)?.delivery === "async" ? { delivery: "async" } : {}) };
     return new Promise((resolve) => {
       let settled = false;

@@ -6,6 +6,8 @@
  *   !waitForInput         wait at this step until a prompt is queued or work is cancelled
  *   !busy <ms>            wait, and finish waiting even if cancelled (a tool call that has to run out)
  *   !background <delay> <ms|waitForInput> schedule native background notification work after this execution
+ *   !bgtool <delay> <perm|elicit|none> [json] start a cancellable tool call listed in `background`; after <delay> it asks
+ *                         the client (permission, or the form in json) and ends with the answer; `tool_call/cancel` ends it
  *   !call <tool> <json>   call a tool of the "workflow" MCP server and emit its result;
  *                         "$last" in the JSON is the id of the task or job started last,
  *                         "$task" the id of the <xsb-task> it stands in, or else of the one
@@ -68,6 +70,8 @@ type Session = {
   message?: string;
   model?: string;
   effort?: string;
+  /** Tool calls running in the background, reported on every state_update once one was started. */
+  background?: Map<string, (status: string) => void>;
 };
 
 const conn = new Connection(process.stdin, process.stdout, "mock");
@@ -94,7 +98,9 @@ async function open(id: string, mcpServers: any[]): Promise<Session> {
   return session;
 }
 
-const update = (session: Session, u: unknown): void => conn.notify("session/update", { sessionId: session.id, update: u });
+const update = (session: Session, u: any): void => conn.notify("session/update", { sessionId: session.id, update:
+  u.sessionUpdate === "state_update" && session.background ? { ...u, background: [...session.background.keys()].map(toolCallId => ({ type: "tool_call", toolCallId })) } : u });
+const state = (session: Session): void => update(session, { sessionUpdate: "state_update", state: session.running ? "running" : "idle", ...(session.running ? {} : { stopReason: "end_turn" }) });
 
 const say = (session: Session, text: string): void => {
   session.message ??= `msg_${++counter}`;
@@ -138,6 +144,35 @@ async function step(session: Session, line: string): Promise<void> {
       setTimeout(() => {
         session.lines = ["!say BACKGROUND START", wait, "!say BACKGROUND END"];
         void work(session, { kind: "task-notification" });
+      }, Number(delay));
+      return;
+    }
+    case "bgtool": {
+      const [, delay, kind, json] = /^(\d+)\s+(\w+)\s*(.*)$/.exec(rest)!;
+      const toolCallId = `bg_${++counter}`;
+      session.message = undefined;
+      const tasks = session.background ??= new Map();
+      const end = (status: string) => {
+        if (!tasks.delete(toolCallId)) return;
+        update(session, { sessionUpdate: "tool_call_update", toolCallId, status, capabilities: null });
+        state(session);
+      };
+      tasks.set(toolCallId, end);
+      update(session, { sessionUpdate: "tool_call", toolCallId, title: "Background build", status: "in_progress", capabilities: { cancel: {} } });
+      state(session);
+      setTimeout(async () => {
+        if (!tasks.has(toolCallId)) return;
+        if (kind === "perm") {
+          const answer = await conn.request("session/request_permission", { sessionId: session.id, title: "Publish the build",
+            subject: { type: "tool_call", toolCall: { toolCallId, title: "Publish the build" } },
+            options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }] }).catch(() => ({ outcome: { outcome: "cancelled" } }));
+          update(session, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: `bg perm: ${answer.outcome.outcome} ${answer.outcome.optionId ?? ""}` } }] });
+          end(answer.outcome.optionId === "yes" ? "completed" : "failed");
+        } else if (kind === "elicit") {
+          const answer = await conn.request("elicitation/create", { ...JSON.parse(json), mode: "form", sessionId: session.id, toolCallId }).catch(() => ({ action: "cancel" }));
+          update(session, { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: `bg answer: ${JSON.stringify(answer)}` } }] });
+          end(answer.action === "accept" ? "completed" : "failed");
+        } else end("completed");
       }, Number(delay));
       return;
     }
@@ -353,6 +388,12 @@ conn.onRequest("session/prompt", (p) => {
       session.onInput?.();
     }
   });
+});
+conn.onRequest("tool_call/cancel", (p) => {
+  const end = sessions.get(p.sessionId)?.background?.get(p.toolCallId);
+  if (!end) throw RpcError.notFound("tool call");
+  end("cancelled");
+  return {};
 });
 conn.onNotification("session/cancel", (p) => {
   const session = sessions.get(p.sessionId);

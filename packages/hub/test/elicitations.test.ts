@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Agents, ConversationArchive, Boundaries, Connection, History, Question, RunExt, TurnExt, Workflow } from "@xsb/protocol";
+import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection, History, Question, RunExt, SessionControls, TurnExt, Workflow } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
@@ -282,4 +282,81 @@ for (const action of ["stop", "clear", "next turn"] as const) test(`idle async r
   await send("!say STILL HERE");
   await until(() => !session.busy && updates.some(u => u.content?.text?.includes("STILL HERE")));
   assert.ok(!updates.some(u => u._meta?.[Question.key]?.state === "answered" || u.content?.text?.includes("native answer:")));
+});
+
+const toolText = (updates: any[], prefix: string) => updates.flatMap(u => u.sessionUpdate === "tool_call_update" ? u.content ?? [] : [])
+  .map((c: any) => c.content?.text).find((t: unknown) => typeof t === "string" && t.startsWith(prefix));
+
+test("background work asks for permission after its turn ended, outside any turn", async t => {
+  const { hub, client, session, updates, send } = await setup(t);
+  let asked: any, answer!: (r: PermissionResponse) => void;
+  client.onRequest("session/request_permission", p => { asked = p; return new Promise(r => answer = r); });
+  await send("!bgtool 60 perm\n!say FOREGROUND DONE");
+  await until(() => asked);
+  assert.equal(session.current, undefined, "the foreground turn is over");
+  assert.equal(asked._meta[TurnExt.key], undefined);
+  assert.deepEqual(asked._meta[BackgroundRequest.key], { toolCallId: asked.subject.toolCall.toolCallId });
+  const info = hub.agentInfo(hub.agent(session.agentId));
+  assert.equal(info.backgroundAsking, true, "a background request still needs a person");
+  assert.equal(info.background, 1);
+  assert.equal(info.state, "idle", "it holds no turn: the composer stays a composer");
+  await assert.rejects(client.request(ConversationArchive.update, { agentId: session.agentId, archived: true }),
+    (error: any) => error.data?.reason === "archive_busy");
+  answer({ outcome: { outcome: "selected", optionId: "yes" } });
+  await until(() => toolText(updates, "bg perm:"));
+  assert.equal(toolText(updates, "bg perm:"), "bg perm: selected yes");
+  await until(() => !session.composerState().background?.length);
+  assert.equal(session.current, undefined, "answering does not start or claim a turn");
+  assert.equal(session.toolContext().turns.length, 1);
+});
+
+test("a background question survives a later turn and a user stop, and its answer claims no turn", async t => {
+  const { client, session, updates, send } = await setup(t);
+  let asked: any, signal!: AbortSignal, answer!: (r: ElicitationResponse) => void;
+  client.onRequest("elicitation/create", (p, ctx) => { asked = p; signal = ctx.signal; return new Promise(r => answer = r); });
+  await send("!bgtool 30 elicit " + JSON.stringify(form));
+  await until(() => asked && !session.busy);
+  assert.equal(asked._meta[Question.key].background, true);
+  assert.equal(asked._meta[Question.key].turnId, undefined);
+  await send("!say LATER TURN");
+  await until(() => !session.busy);
+  await send("!sleep 5000");
+  client.notify("session/cancel", { sessionId: session.id });
+  await until(() => !session.busy);
+  assert.equal(signal.aborted, false, "neither a new turn nor a user stop withdraws it");
+  answer({ action: "accept", content: { question_0: "pg" } });
+  await until(() => toolText(updates, "bg answer:"));
+  assert.equal(toolText(updates, "bg answer:"), 'bg answer: {"action":"accept","content":{"question_0":"pg"}}');
+  const cards = updates.flatMap(u => u._meta?.[Question.key] ?? []).filter(q => q.id === asked._meta[Question.key].id);
+  assert.deepEqual(cards.map(q => [q.state, q.background, q.turnId]), [["open", true, undefined], ["answered", true, undefined]]);
+  assert.equal(session.current, undefined);
+});
+
+test("a background request ends with the backend binding that asked", async t => {
+  const { hub, client, session, send } = await setup(t);
+  let signal: AbortSignal | undefined;
+  client.onRequest("session/request_permission", (_, ctx) => { signal = ctx.signal; return new Promise(() => {}); });
+  await send("!bgtool 30 perm");
+  await until(() => signal && !session.busy);
+  hub.rotateBridge(session);
+  await until(() => signal!.aborted);
+  assert.equal(hub.agentInfo(hub.agent(session.agentId)).backgroundAsking, undefined);
+});
+
+test("the user stops one listed background item through the backend's tool_call/cancel", async t => {
+  const { client, session, updates, send } = await setup(t);
+  await send("!bgtool 100000 none\n!bgtool 100000 none");
+  await until(() => !session.busy && session.composerState().background?.length === 2);
+  const [first, second] = session.composerState().background!;
+  assert.equal(first.type, "tool_call");
+  assert.equal(first.title, "Background build");
+  assert.equal(first.cancellable, true);
+  assert.ok(Date.parse(first.since!) <= Date.now());
+  await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
+  await until(() => session.composerState().background?.length === 1);
+  assert.equal(session.composerState().background![0].id, second.id, "the rest of the list keeps running");
+  assert.ok(updates.some(u => u.sessionUpdate === "tool_call_update" && u.toolCallId === first.id && u.status === "cancelled"));
+  await assert.rejects(client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id }), /already ended/);
+  await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: second.type, id: second.id });
+  await until(() => !session.composerState().background?.length);
 });

@@ -10,16 +10,22 @@
  * When nobody connected can answer, the request waits for the next client,
  * with one exception: a turn that a client asked for and still waits on (a
  * script's `xsb send`) is not left hanging, and its request is declined.
+ *
+ * A request of the running turn is that turn's and ends with it. A request of
+ * work outside turns (a listed background item, an unowned run) is marked
+ * `BackgroundRequest` and ends with the backend binding that asked or the
+ * backend's withdrawal (session.ts, `requestScope`).
  */
-import { TurnExt, type PermissionRequest, type PermissionResponse } from "@xsb/protocol";
+import { BackgroundRequest, TurnExt, type PermissionRequest, type PermissionResponse } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Hub } from "./hub.ts";
-import type { LiveSession } from "./session.ts";
+import type { LiveSession, RequestScope } from "./session.ts";
 import type { Deferred } from "./util.ts";
 import { deferred } from "./util.ts";
 
 type Pending = {
   session: LiveSession;
+  scope: RequestScope;
   params: PermissionRequest;
   answer: Deferred<PermissionResponse>;
   clients: AbortController;
@@ -36,17 +42,24 @@ export class Permissions {
     this.hub = hub;
   }
 
-  /** Whether a request of this agent waits for a human. */
-  waitingOn(agentId: string): boolean {
-    return this.pending.some((p) => p.session.agentId === agentId);
+  /** Whether a request of this agent waits for a human: any, or only one of its background work (`background`) or turns. */
+  waitingOn(agentId: string, which: "any" | "turn" | "background" = "any"): boolean {
+    return this.pending.some((p) => p.session.agentId === agentId && (which === "any" || ("turnId" in p.scope) === (which === "turn")));
   }
 
-  request(session: LiveSession, request: PermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
-    const turn = session.current!, bridgeToken = session.bridgeToken;
+  request(session: LiveSession, request: PermissionRequest, signal: AbortSignal | undefined, scope: RequestScope): Promise<PermissionResponse> {
+    const turn = session.current, bridgeToken = session.bridgeToken;
+    const owner = "turnId" in scope
+      ? { [TurnExt.key]: { id: scope.turnId } }
+      : { [BackgroundRequest.key]: scope.toolCallId ? { toolCallId: scope.toolCallId } : {} };
+    const meta = { ...request._meta };
+    delete meta[TurnExt.key];
+    delete meta[BackgroundRequest.key];
     const pending: Pending = {
       session,
+      scope,
       // The client knows the hub's session id, not the backend's.
-      params: { ...request, sessionId: session.id, _meta: { ...request._meta, [TurnExt.key]: { id: turn.id } } },
+      params: { ...request, sessionId: session.id, _meta: { ...meta, ...owner } },
       answer: deferred(),
       clients: new AbortController(),
       asked: new Set(),
@@ -60,7 +73,9 @@ export class Permissions {
     this.hub.agentChanged(session.agentId);
     return pending.answer.promise.then(answer => {
       signal?.removeEventListener("abort", cancel);
-      if (this.hub.stopping || signal?.aborted || session.current !== turn || session.bridgeToken !== bridgeToken ||
+      if (signal?.aborted) return { outcome: { outcome: "cancelled" } };
+      if (!("turnId" in scope)) return session.backgroundAnswerable(scope) ? answer : { outcome: { outcome: "cancelled" } };
+      if (this.hub.stopping || session.current !== turn || session.bridgeToken !== bridgeToken ||
           session.rec.backendSessionId !== request.sessionId || !session.acceptsTools) return { outcome: { outcome: "cancelled" } };
       return answer;
     });
@@ -84,14 +99,15 @@ export class Permissions {
           },
         );
       }
-      const waiting = pending.session.current?.first.from;
+      // Background work waits for whoever comes next; it has no caller waiting on a turn.
+      const waiting = "turnId" in pending.scope ? pending.session.current?.first.from : undefined;
       if (!targets.length && waiting && !waiting.conn.isClosed) this.settle(pending, { outcome: { outcome: "cancelled" } });
     }
   }
 
-  /** The turn that asked is over or interrupted: its questions are void. */
-  cancel(session: LiveSession): void {
-    for (const pending of this.pending.filter((p) => p.session === session)) {
+  /** `turn`: the turn that asked is over or interrupted, and its requests are void. `all`: so is the backend binding. */
+  cancel(session: LiveSession, which: "turn" | "all"): void {
+    for (const pending of this.pending.filter((p) => p.session === session && (which === "all" || "turnId" in p.scope))) {
       this.settle(pending, { outcome: { outcome: "cancelled" } });
     }
   }

@@ -5,7 +5,7 @@
  * its workflow, active task conversations and installed backends.
  */
 import { ConversationArchive, SessionControls, ToolServers, Workflow, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
-import type { Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
+import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
 import { describeBackends, loadProjectConfig, saveProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
@@ -95,7 +95,7 @@ export class Client {
           if (view) conn.notify("session/update", { sessionId: session.id, update: view });
         }
       }
-      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.composerState().background } });
+      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.backgroundList } });
       this.attach(session);
       return { ...setup(session), _meta: sessionMeta(session) };
     });
@@ -210,6 +210,13 @@ export class Client {
       // Its settings are the backend session's: a new conversation opens one here, given nothing yet (`backendFresh`).
       if (p.discover === true) await hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => session.ensureBackend());
       return session.composerState();
+    });
+
+    // The user stops one background item; the turn and the rest of the list are untouched.
+    conn.onRequest(SessionControls.cancelBackground, async (p: CancelBackground) => {
+      if (typeof p?.type !== "string" || typeof p.id !== "string") throw RpcError.invalidParams("type and id are required");
+      await this.own(p.sessionId).cancelBackground(p.type, p.id);
+      return {};
     });
 
     conn.onRequest("session/set_config_option", (p, ctx) => {

@@ -82,6 +82,10 @@ export type AgentInfo = AgentSpec & {
   conversed?: boolean;
   /** The agent asked the user something (`Question`) and waits for the reply; its state stays what its work is. */
   asking?: boolean;
+  /** How many items its main session's ACP `background` list has; the state stays the foreground's. */
+  background?: number;
+  /** Background work waits for the user's permission or answer. It belongs to no turn and changes no state. */
+  backgroundAsking?: boolean;
 };
 
 /** Current backend-provided settings and token counts for one conversation. */
@@ -89,7 +93,26 @@ export const SessionControls = {
   capability: `${NS}/session-controls`,
   get: `_${NS}/session-controls/get`,
   update: `_${NS}/session-controls/update`,
+  /** Stop one listed background item through the backend's `terminal/cancel`, `tool_call/cancel` or a child's `session/cancel`. */
+  cancelBackground: `_${NS}/session-controls/cancel-background`,
 } as const;
+
+/**
+ * One item of a session's ACP v2 `background` list, as the Hub shows it. `id` is the item's terminal, tool call
+ * or child session id. `cancellable` follows the backend's latest `capabilities.cancel` of that entity.
+ * `since` is when the Hub first saw the entity (ISO time).
+ */
+export type BackgroundItem = { type: "terminal" | "tool_call" | "subagent" | string; id: string; title?: string; since?: string; cancellable: boolean };
+export type CancelBackground = { sessionId: string; type: string; id: string };
+
+/**
+ * On `session/request_permission` and form `elicitation/create` sent by the Hub: the request belongs to backend work
+ * outside any turn (a listed background item or an unowned run). Such a request lives as long as the backend
+ * binding that asked, not a turn; answering it neither protects nor starts a turn. A request without it is the
+ * named turn's (`TurnExt`).
+ */
+export const BackgroundRequest = { key: `${NS}/background` } as const;
+export type BackgroundRequest = { toolCallId?: string };
 
 /** Workspace-wide preference and reversible archive membership. Agents.list({includeArchived:true}) includes both lists. */
 export const ConversationArchive = {
@@ -101,7 +124,7 @@ export const ConversationArchive = {
 } as const;
 
 export type ComposerState = {
-  background?: Record<string, unknown>[];
+  background?: BackgroundItem[];
   commands?: import("./acp.ts").AvailableCommand[];
   suggestions?: import("./acp.ts").PromptSuggestion[];
   skill?: { inline: boolean };
@@ -435,7 +458,7 @@ export type QuestionItem = {
 };
 export type QuestionState = "open" | "answered" | "skipped" | "superseded" | "cancelled";
 /** `reply`: the user's message that closed it (answered, skipped or superseded). */
-export type Question = { id: string; turnId?: string; state: QuestionState; questions?: QuestionItem[]; answers?: QuestionAnswer[]; reply?: string; source?: "acp"; delivery?: "async" };
+export type Question = { id: string; turnId?: string; background?: boolean; state: QuestionState; questions?: QuestionItem[]; answers?: QuestionAnswer[]; reply?: string; source?: "acp"; delivery?: "async" };
 /** One answer per question, in order: an option or text for single and text, a list for multi. */
 export type QuestionAnswer = string | string[] | null;
 /** A desktop submission for an open form. The id selects the original live callback. */

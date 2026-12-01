@@ -95,10 +95,11 @@ const TEXT: Record<Language, Words> = {
         confirm: { title: `${name} needs your decision`, body: detail },
         permission: { title: `${name} asks for permission`, body: detail },
         question: { title: `${name} has a question for you`, body: detail },
+        background: { title: `${name}’s background work finished`, body: detail },
       })[kind],
     quit: (names) => ({
       message: names.length === 1 ? `${names[0]} is still working` : `${names.length} agents are still working`,
-      detail: `${names.length > 1 ? `${names.join(", ")}. ` : ""}Quitting stops the work in progress. It will not continue when you open xsb again: unfinished tasks are cancelled, and you will have to ask for them again.`,
+      detail: `${names.length > 1 ? `${names.join(", ")}. ` : ""}Quitting stops the work in progress, background work included. It will not continue when you open xsb again: unfinished tasks are cancelled, and you will have to ask for them again.`,
       quit: "Quit anyway",
       stay: "Keep working",
     }),
@@ -122,10 +123,11 @@ const TEXT: Record<Language, Words> = {
         confirm: { title: `${name}需要你确认`, body: detail },
         permission: { title: `${name}请求授权`, body: detail },
         question: { title: `${name}有问题想问你`, body: detail },
+        background: { title: `${name}的后台任务已结束`, body: detail },
       })[kind],
     quit: (names) => ({
       message: names.length === 1 ? `${names[0]}还在工作` : `还有 ${names.length} 个智能体在工作`,
-      detail: `${names.length > 1 ? `${names.join("、")}。` : ""}退出会中断正在进行的工作。再次打开 xsb 时它不会自动继续：未完成的任务记为已取消，需要你重新交代。`,
+      detail: `${names.length > 1 ? `${names.join("、")}。` : ""}退出会中断正在进行的工作，包括后台任务。再次打开 xsb 时它不会自动继续：未完成的任务记为已取消，需要你重新交代。`,
       quit: "仍然退出",
       stay: "继续工作",
     }),
@@ -565,7 +567,7 @@ function answerOf(given: unknown): Answer {
   if (!Array.isArray(a.answers) || !a.answers.every((v) => v === null || text(v) || (Array.isArray(v) && v.every(text)))) throw Error("Invalid form answers");
   return { questionId: a.questionId, answers: a.answers };
 }
-const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","stopWorkflow","history","send","resend","cancelMessage","sendMessageNow","migrate","deleteConversation","cleanUp","cancel","clear","permit"]);
+const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","stopWorkflow","history","send","resend","cancelMessage","sendMessageNow","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
 
 ipcMain.on("xsb:language", (event) => {
   event.returnValue = language();
@@ -741,6 +743,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
   if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
   if (method === "send") return workspace.send(args[0], args[1], typeof args[2] === "string" ? args[2] : undefined);
   if (["resend", "cancelMessage", "sendMessageNow"].includes(method) && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("resend takes an agent and an entry");
+  if (method === "cancelBackground" && args.slice(0, 3).some(arg => typeof arg !== "string")) throw new Error("cancelBackground takes an agent, a type and an id");
   if (WORKSPACE_CALLS.has(method)) return (workspace as any)[method](...args);
   throw new Error(`unknown method ${method}`);
 }

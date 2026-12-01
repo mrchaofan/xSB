@@ -22,7 +22,7 @@ import path from "node:path";
  */
 import { Question, SessionControls, InsertionTrace, Boundaries, Accepted, ConversationEvent, Discarded, DeliveredAs, OriginExt, RunExt, TurnExt, TurnFailure, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal, text } from "@xsb/protocol";
 import type { ExecutionSource, BackendRun, RunUpdate, Boundary, ContentBlock, ConversationEntry, DiscardReason, ElicitationResponse, McpServer, Origin, OriginMeta, PermissionRequest, PermissionResponse, SessionState, SessionUpdate, StopReason } from "@xsb/protocol";
-import type { ToolContextState, TurnWindow } from "@xsb/protocol";
+import type { BackgroundItem, ToolContextState, TurnWindow } from "@xsb/protocol";
 import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
@@ -61,6 +61,14 @@ export type TurnRequest = {
 const fromOf = (origin: OriginMeta): Origin => (origin.kind === "agent" ? { kind: "agent", agentId: origin.agentId, sessionId: origin.sessionId } : { kind: origin.kind });
 
 /** Updates of a backend the hub does not pass on: it reports input and the state of its turns itself. */
+/** The id that names an item of an ACP v2 background list. */
+const backgroundId = (item: Record<string, any>): string | undefined => {
+  const id = item.type === "terminal" ? item.terminalId : item.type === "tool_call" ? item.toolCallId : item.type === "subagent" ? item.sessionId : undefined;
+  return typeof id === "string" ? id : undefined;
+};
+/** A user request of the backend: the turn's, or the backend binding's for work outside turns. */
+export type BackgroundScope = { bridgeToken: string; backendSessionId: string; toolCallId?: string };
+export type RequestScope = { turnId: string } | BackgroundScope;
 const optionId = (option?: { configId?: string; id?: string }) => option?.configId ?? option?.id;
 
 const OWN = new Set(["user_message", "user_message_chunk", "state_update"]);
@@ -347,6 +355,8 @@ export class LiveSession {
   private terminalSources = new Map<string, { source: ExecutionSource; run?: BackendRun; toolCallId?: string }>();
   private background: Record<string, any>[] = [];
   private backgroundSteps = new Set<string>();
+  /** What the backend said about entities that can be listed as background work, by `type:id`. */
+  private workInfo = new Map<string, { title?: string; since: string; cancellable: boolean }>();
   private mcpSources: ExecutionSource[] = [];
   source(turnId: string | null = this.current?.id ?? null): ExecutionSource {
     return this.mcpSources.at(-1) ?? { agentId: this.agentId, sessionId: this.id, turnId,
@@ -358,7 +368,45 @@ export class LiveSession {
   }
   private closeSteps(reason: string, all = false): void {
     for (const [id, step] of this.toolSteps) if (all || !this.backgroundSteps.has(id)) { step.end({ reason }); this.toolSteps.delete(id); }
-    if (all) { this.backgroundSteps.clear(); this.background = []; this.toolSources.clear(); this.terminalSources.clear(); }
+    if (!all) return;
+    const listed = this.background.length > 0;
+    this.backgroundSteps.clear(); this.background = []; this.toolSources.clear(); this.terminalSources.clear(); this.workInfo.clear();
+    if (listed) this.hub.agentChanged(this.agentId);
+  }
+  /** Note a tool call, terminal or child session the backend described; a field it leaves out keeps its value. */
+  private noteWork(type: string, id: unknown, title: unknown, capabilities: unknown): void {
+    if (typeof id !== "string") return;
+    const key = `${type}:${id}`, known = this.workInfo.get(key);
+    const info = known ?? { since: new Date().toISOString(), cancellable: false };
+    if (typeof title === "string" && title.trim()) info.title = title.split(/\r?\n/)[0].trim();
+    if (capabilities !== undefined) info.cancellable = (capabilities as { cancel?: unknown } | null)?.cancel != null;
+    if (known) return;
+    this.workInfo.set(key, info);
+    if (this.workInfo.size > 512) {
+      const listed = new Set(this.background.map(item => `${item.type}:${backgroundId(item)}`));
+      const oldest = [...this.workInfo.keys()].find(k => !listed.has(k));
+      if (oldest) this.workInfo.delete(oldest);
+    }
+  }
+  /** The background list as the user sees it: what each item is, since when, and whether it can be stopped alone. */
+  backgroundItems(): BackgroundItem[] {
+    return this.background.flatMap(item => {
+      const id = backgroundId(item);
+      if (!id) return [];
+      const info = this.workInfo.get(`${item.type}:${id}`);
+      const owner = item.type === "terminal" ? this.terminalSources.get(id)?.toolCallId : undefined;
+      const title = info?.title ?? (owner ? this.workInfo.get(`tool_call:${owner}`)?.title : undefined);
+      return [{ type: String(item.type), id, ...(title ? { title } : {}), ...(info ? { since: info.since } : {}), cancellable: !!info?.cancellable && !!this.backend }];
+    });
+  }
+  /** The ACP background list as the backend last reported it. */
+  get backgroundList(): Record<string, any>[] { return this.background; }
+  /** The user stops one listed item. Only an item still listed, whose backend advertises a cancel, is passed on. */
+  async cancelBackground(type: string, id: string): Promise<void> {
+    const item = this.backgroundItems().find(i => i.type === type && i.id === id);
+    if (!item) throw RpcError.notFound("This background work has already ended");
+    if (!item.cancellable || !this.backend) throw RpcError.invalidParams("The agent program cannot stop this background work alone");
+    await this.backend.cancelBackground(this.rec.backendSessionId!, type, id);
   }
   private backgroundSnapshot(items: Record<string, any>[]): void {
     if (JSON.stringify(this.background) === JSON.stringify(items)) return;
@@ -366,9 +414,11 @@ export class LiveSession {
     const ids = new Set(items.map(i => i.toolCallId ?? this.terminalSources.get(i.terminalId)?.toolCallId ?? i.terminalId).filter((id): id is string => typeof id === "string"));
     for (const id of this.backgroundSteps) if (!ids.has(id)) { this.toolSteps.get(id)?.end({ reason: "background_completed" }); this.toolSteps.delete(id); }
     this.backgroundSteps = ids;
+    for (const item of items) { const id = backgroundId(item); if (id && !this.workInfo.has(`${item.type}:${id}`)) this.noteWork(item.type, id, undefined, undefined); }
     this.lifecycle.emit("session.background_changed", this.source(), { items: this.background.map(item => ({ ...item,
       source: (item.type === "terminal" ? this.terminalSources.get(item.terminalId)?.source : this.toolSources.get(item.toolCallId)?.source) ?? { ...this.source(null), turnId: null } })) });
     this.notifyControls();
+    this.hub.agentChanged(this.agentId);
   }
   private bound(resumed: boolean): void {
     const notice = questionToolNotice(this.rec.workflowPrompt);
@@ -509,6 +559,7 @@ export class LiveSession {
 
   private async bind(backend: Backend): Promise<void> {
     this.hub.elicitations?.cancel(this);
+    this.hub.permissions?.cancel(this, "all");
     this.asyncReplies = undefined;
     this.closeSteps("rebound", true);
     this.insertionRuns.clear();
@@ -745,7 +796,7 @@ export class LiveSession {
       selected: this.rec.selectedConfig ?? {}, used: this.used, size: this.contextSize,
       commands: this.backend && Array.isArray(this.setup.availableCommands) ? this.setup.availableCommands.filter(c => c && typeof c.name === "string" && (c.type === "command" || c.type === "skill" && this.backend?.caps.skill)) : [],
       suggestions: this.suggestions,
-      background: this.background,
+      background: this.backgroundItems(),
       ...(this.backend?.caps.skill ? { skill: { inline: !!this.backend.caps.inlineSkill } } : {}) };
   }
 
@@ -815,6 +866,7 @@ export class LiveSession {
   onBackendGone(backend: Backend, reason: string): void {
     if (this.backend !== backend) return;
     this.hub.elicitations?.cancel(this);
+    this.hub.permissions.cancel(this, "all");
     this.hub.revokePublications(this.id);
     this.lifecycle.emit("session.unbound", this.source(), { reason });
     this.closeSteps("disconnected", true);
@@ -825,21 +877,43 @@ export class LiveSession {
     if (this.current?.started) this.end({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
   }
 
+  /**
+   * Whose a backend request for the user is. The running turn's foreground work asks for that turn. A listed
+   * background item, or a run no turn owns, asks for the backend binding instead: the request outlives turns and
+   * stops (backend-native background work is no Hub task or job) and ends with the binding or the backend's
+   * withdrawal. A request of stopped or stale foreground work has nobody to ask.
+   */
+  requestScope(backendSessionId: string, target: string | undefined, toolCallId: unknown, signal?: AbortSignal): RequestScope | undefined {
+    if (signal?.aborted || backendSessionId !== this.rec.backendSessionId) return;
+    const turn = this.current;
+    const listed = typeof toolCallId === "string" && this.backgroundSteps.has(toolCallId);
+    if (!listed && turn?.started && this.acceptsTools && this.currentRun?.turnId === turn.id && (!target || target === turn.id)) return { turnId: turn.id };
+    const background = { bridgeToken: this.bridgeToken, backendSessionId, ...(typeof toolCallId === "string" ? { toolCallId } : {}) };
+    if (listed) return background;
+    if (target && target !== turn?.id) return;
+    if (!turn || !this.currentRun || this.currentRun.turnId !== turn.id) return background;
+  }
+
+  /** Whether a background request may still be answered: the binding that asked is still the session's. */
+  backgroundAnswerable(scope: BackgroundScope): boolean {
+    return !this.hub.stopping && this.bridgeToken === scope.bridgeToken && this.rec.backendSessionId === scope.backendSessionId;
+  }
+
   onBackendPermission(request: PermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
     const target = (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id;
-    if (signal?.aborted || request.sessionId !== this.rec.backendSessionId || !this.current?.started || !this.acceptsTools ||
-      this.currentRun?.turnId !== this.current.id || target && target !== this.current.id) return Promise.resolve({ outcome: { outcome: "cancelled" } });
-    this.observeExecution();
-    return this.hub.permissions.request(this, request, signal);
+    const scope = this.requestScope(request.sessionId, target, request.subject?.toolCall?.toolCallId, signal);
+    if (!scope) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    if ("turnId" in scope) this.observeExecution();
+    return this.hub.permissions.request(this, request, signal, scope);
   }
 
   onBackendElicitation(request: import("@xsb/protocol").FormElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
     const target = (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id ??
       (request._meta?.[OriginExt.key] as OriginMeta | undefined)?.turnId;
-    if (signal.aborted || request.sessionId !== this.rec.backendSessionId || !this.current?.started || !this.acceptsTools ||
-      this.currentRun?.turnId !== this.current.id || target && target !== this.current.id) return Promise.resolve({ action: "cancel" });
-    this.observeExecution();
-    return this.hub.elicitations.request(this, request, signal);
+    const scope = this.requestScope(request.sessionId, target, request.toolCallId, signal);
+    if (!scope) return Promise.resolve({ action: "cancel" });
+    if ("turnId" in scope) this.observeExecution();
+    return this.hub.elicitations.request(this, request, signal, scope);
   }
 
   save(patch: Partial<SessionRec>, record?: Op): void {
@@ -857,6 +931,9 @@ export class LiveSession {
   onBackendUpdate(update: SessionUpdate, backendSessionId?: string): void {
     const turn = this.current;
     if (backendSessionId && backendSessionId !== this.rec.backendSessionId) return;
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") this.noteWork("tool_call", update.toolCallId, update.title, update.capabilities);
+    else if (update.sessionUpdate === "terminal_update") this.noteWork("terminal", update.terminalId, update.command, update.capabilities);
+    else if (update.sessionUpdate === "subagent_update") this.noteWork("subagent", update.sessionId, update.title, update.capabilities);
     // Conversation events and question cards are authored by the Hub, including during replay.
     if (update._meta && (Object.hasOwn(update._meta, ConversationEvent.key) || Object.hasOwn(update._meta, Question.key))) {
       update = { ...update, _meta: { ...update._meta } };
@@ -1301,8 +1378,9 @@ export class LiveSession {
   }
 
   private async run(first: Input, more: Input[] = []): Promise<void> {
-    // A new Hub assignment must never receive an answer addressed to an earlier question.
-    this.hub.elicitations?.cancel(this);
+    // A new Hub assignment must never receive an answer addressed to an earlier turn's question. Background work's
+    // questions are addressed to no turn and stay open.
+    this.hub.elicitations?.cancel(this, "turn");
     this.suggestions = [];
     this.notifyControls();
     const turn: Turn = { id: newId("turn"), protected: [first, ...more].some(users), first, inputs: [first, ...more], order: [first, ...more], held: [...more], inserted: false, items: itemsOf([first, ...more]), started: false, done: deferred() };
@@ -1711,13 +1789,13 @@ export class LiveSession {
       turn.cancelledBy = "hub";
       end = { ...end, stopReason: "cancelled" };
     }
-    this.hub.permissions.cancel(this);
+    this.hub.permissions.cancel(this, "turn");
     // Session-scoped async questions can still be answered in an idle main conversation.
     // Task attempts, stops, failures and backend replacement always retire their pending requests.
     if (this.hub.elicitations) {
       const retainAsync = !turn.cancelledBy && !end.failure && end.stopReason === "end_turn" &&
         !this.hub.agent(this.agentId).workflowOwner;
-      this.hub.elicitations.cancel(this, retainAsync ? "blocking" : "all");
+      this.hub.elicitations.cancel(this, retainAsync ? "blocking" : "turn");
     }
     // What is not in the conversation: on its way, or held by the hub.
     const out = turn.inputs.filter((i) => !i.in);
@@ -1965,7 +2043,7 @@ export class LiveSession {
   /** Persistent mail/tasks were withdrawn already. Retire local copies and stop the backend last. */
   cancelUserWork(): void {
     this.userStopping = "cancelling";
-    this.hub.elicitations?.cancel(this);
+    this.hub.elicitations?.cancel(this, "turn");
     this.priorityTaskId = undefined;
     for (const input of [...this.queue.splice(0), ...this.carried.splice(0)]) this.discard(input);
     const turn = this.current;
@@ -1976,7 +2054,7 @@ export class LiveSession {
       this.drop(input);
       this.discard(input);
     }
-    this.hub.permissions.cancel(this);
+    this.hub.permissions.cancel(this, "turn");
     if (!turn.started) return this.end({ stopReason: "cancelled" });
     this.stopTimer = setTimeout(() => {
       if (this.current !== turn) return;
@@ -2001,8 +2079,8 @@ export class LiveSession {
   cancel(): void {
     const turn = this.current;
     if (!turn) return;
-    this.hub.permissions.cancel(this);
-    this.hub.elicitations?.cancel(this);
+    this.hub.permissions.cancel(this, "turn");
+    this.hub.elicitations?.cancel(this, "turn");
     if (!turn.started && !users(turn.first)) {
       for (const input of turn.held.filter(users)) this.leave(input, true);
       return;
@@ -2028,8 +2106,8 @@ export class LiveSession {
     const turn = this.current;
     if (!turn || turn.id !== targetTurnId) return;
     turn.cancelledBy ??= "hub";
-    this.hub.permissions.cancel(this);
-    this.hub.elicitations?.cancel(this);
+    this.hub.permissions.cancel(this, "turn");
+    this.hub.elicitations?.cancel(this, "turn");
     if (turn.started && !this.stopTimer) this.stopTimer = setTimeout(() => {
       if (this.current !== turn) return;
       this.hub.log(`${this.agentId}/${this.id}: task stop timed out; closing the old backend`);

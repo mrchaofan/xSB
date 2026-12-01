@@ -124,6 +124,20 @@
       locations: [entry("output", label("外景可选车站或河岸。", "Possible locations include the station and the riverbank."))],
     },
   };
+  // ?background：主对话有两项后台工作，其中一项在等授权（回合外，属于后端绑定）。
+  const ago = (s) => new Date(Date.now() - s * 1000).toISOString();
+  let backgroundItems = params.has("background") ? [
+    { type: "terminal", id: "bg-dev", title: "npm run dev", since: ago(754), cancellable: true },
+    { type: "tool_call", id: "bg-render", title: label("渲染预告片", "Render the trailer"), since: ago(95), cancellable: false },
+  ] : [];
+  if (backgroundItems.length) {
+    Object.assign(main, { background: backgroundItems.length, backgroundAsking: true });
+    data.transcripts.main.push(
+      { id: "session-main:bg-dev", kind: "tool", turnId: null, title: "npm run dev", status: "running", background: true, terminalOutput: "ready on :5173" },
+      { id: "session-main:bg-render", kind: "tool", turnId: null, title: label("渲染预告片", "Render the trailer"), status: "running", background: true },
+      { id: "session-main:bg-old", kind: "tool", turnId: null, title: label("压缩素材", "Compress footage"), status: "unknown", backgroundEnded: true },
+      { id: "session-main:permission:bg", kind: "permission", turnId: null, background: true, detail: label("上传预告片到素材库", "Upload the trailer to the library") });
+  }
   let opened = !params.has("welcome");
   const put = (id, e) => {
     data.transcripts[id].push(e);
@@ -138,10 +152,11 @@
   const connected = new Set();
   function composerState(id) {
     const selected = get(id).selected ?? {};
-    if (!connected.has(id)) return { connected: false, selected, configOptions: [] };
+    const background = id === "main" ? structuredClone(backgroundItems) : [];
+    if (!connected.has(id)) return { connected: false, selected, configOptions: [], background };
     const option = (id, category, values) => ({ configId: id, category, type: "select", currentValue: selected[id] ?? values[0],
       options: values.map(value => ({ name: value, value })) });
-    return { connected: true, selected, configOptions: [
+    return { connected: true, selected, background, configOptions: [
       option("model", "model", ["Preview", "Preview fast"]), option("effort", "thought_level", ["Medium", "High"]),
     ] };
   }
@@ -228,6 +243,18 @@
     composerState: async (id, discover) => {
       if (discover && !connected.has(id)) { await new Promise(r => setTimeout(r, 1500)); connected.add(id); }
       return composerState(id);
+    },
+    cancelBackground: async (id, type, itemId) => {
+      const item = backgroundItems.find(i => i.type === type && i.id === itemId);
+      if (!item) throw Error(label("这项后台工作已经结束", "This background work has already ended"));
+      if (!item.cancellable) throw Error(label("该后端不支持单独停止这一项", "This backend cannot stop this item alone"));
+      await new Promise(r => setTimeout(r, 400));
+      backgroundItems = backgroundItems.filter(i => i !== item);
+      Object.assign(main, { background: backgroundItems.length || undefined });
+      emit({ agent: main });
+      emit({ agentId: id, controls: composerState(id) });
+      const card = data.transcripts.main.find(e => e.id === `session-main:${itemId}`);
+      if (card) { delete card.background; card.status = "failed"; emit({ agentId: id, entry: card }); }
     },
     setComposerOption: async (id, configId, value) => {
       (get(id).selected ??= {})[configId] = value;

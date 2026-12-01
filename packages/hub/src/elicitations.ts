@@ -1,16 +1,20 @@
-/** Native form replies stay on the original backend RPC. Codex can leave optional questions open after foreground work. */
+/**
+ * Native form replies stay on the original backend RPC. Codex can leave optional questions open after foreground work.
+ * A question of background work belongs to no turn: it stays open across turns and stops, ends with the backend
+ * binding, and its answer neither protects nor claims a turn (session.ts, `requestScope`).
+ */
 import { Ajv } from "ajv";
-import { Question, elicitationAnswers, elicitationForm, elicitationResponseSchema } from "@xsb/protocol";
+import { BackgroundRequest, Question, elicitationAnswers, elicitationForm, elicitationResponseSchema } from "@xsb/protocol";
 import type { FormElicitationRequest, ElicitationResponse, QuestionState } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Hub } from "./hub.ts";
-import type { LiveSession } from "./session.ts";
+import type { BackgroundScope, LiveSession, RequestScope } from "./session.ts";
 import { deferred, newId } from "./util.ts";
 import { Paths } from "./paths.ts";
 
 const validator = new Ajv({ strict: false, validateFormats: false });
 type Pending = {
-  session: LiveSession; turnId: string; backendSessionId: string; bridgeToken: string; id: string; async: boolean;
+  session: LiveSession; turnId?: string; background?: BackgroundScope; backendSessionId: string; bridgeToken: string; id: string; async: boolean;
   params: FormElicitationRequest; form: ReturnType<typeof elicitationForm>;
   validate: ReturnType<typeof validator.compile>;
   answer: ReturnType<typeof deferred<ElicitationResponse>>;
@@ -22,17 +26,23 @@ export class Elicitations {
   private pending = new Set<Pending>();
   constructor(hub: Hub) { this.hub = hub; }
 
-  waitingOn(agentId: string): boolean {
-    return [...this.pending].some((p) => p.session.agentId === agentId && !p.async);
+  /** Whether a question that holds work waits for a human: any, or only one of background work or of turns. */
+  waitingOn(agentId: string, which: "any" | "turn" | "background" = "any"): boolean {
+    return [...this.pending].some((p) => p.session.agentId === agentId && !p.async && (which === "any" || !p.background === (which === "turn")));
   }
 
-  request(session: LiveSession, request: FormElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
+  request(session: LiveSession, request: FormElicitationRequest, signal: AbortSignal, scope: RequestScope): Promise<ElicitationResponse> {
     const form = elicitationForm(request);
     const id = newId("elicitation");
+    const turnId = "turnId" in scope ? scope.turnId : undefined;
+    const background = "turnId" in scope ? undefined : scope;
+    const meta = { ...request._meta };
+    delete meta[BackgroundRequest.key];
     const pending: Pending = {
-      session, id, turnId: session.current!.id, backendSessionId: request.sessionId, bridgeToken: session.bridgeToken,
+      session, id, turnId, background, backendSessionId: request.sessionId, bridgeToken: session.bridgeToken,
       async: (request._meta?.codex as { delivery?: string } | undefined)?.delivery === "async",
-      params: { ...request, sessionId: session.id, _meta: { ...request._meta, [Question.key]: { id, turnId: session.current!.id, source: "acp" } } },
+      params: { ...request, sessionId: session.id, _meta: { ...meta, [Question.key]: background ? { id, background: true, source: "acp" } : { id, turnId, source: "acp" },
+        ...(background ? { [BackgroundRequest.key]: background.toolCallId ? { toolCallId: background.toolCallId } : {} } : {}) } },
       form, validate: validator.compile(elicitationResponseSchema(request)), answer: deferred(), clients: new Map(), unable: new Set(),
       signal, onAbort: () => this.settle(pending, { action: "cancel" }),
     };
@@ -63,7 +73,7 @@ export class Elicitations {
           },
         );
       }
-      const caller = pending.session.current?.first.from;
+      const caller = pending.background ? undefined : pending.session.current?.first.from;
       if (!targets.length && caller && !caller.conn.isClosed) this.settle(pending, { action: "cancel" });
     }
   }
@@ -83,9 +93,11 @@ export class Elicitations {
     this.route();
   }
 
-  cancel(session: LiveSession, which: "all" | "blocking" = "all"): void {
+  /** `all`: every open request of the session. `turn`: the turn's. `blocking`: the turn's that hold its work. */
+  cancel(session: LiveSession, which: "all" | "turn" | "blocking" = "all"): void {
     for (const p of this.pending) {
-      if (p.session === session && (which === "all" || !p.async)) this.settle(p, { action: "cancel" });
+      if (p.session !== session || which !== "all" && p.background || which === "blocking" && p.async) continue;
+      this.settle(p, { action: "cancel" });
     }
   }
 
@@ -117,8 +129,10 @@ export class Elicitations {
   }
 
   private valid(p: Pending): boolean {
-    return !this.hub.stopping && !p.signal.aborted && p.session.bridgeToken === p.bridgeToken &&
-      p.session.rec.backendSessionId === p.backendSessionId && p.session.canAnswerForm(p.turnId, p.async);
+    if (p.signal.aborted) return false;
+    if (p.background) return p.session.backgroundAnswerable(p.background);
+    return !this.hub.stopping && p.session.bridgeToken === p.bridgeToken &&
+      p.session.rec.backendSessionId === p.backendSessionId && p.session.canAnswerForm(p.turnId!, p.async);
   }
 
   private settle(p: Pending, response: ElicitationResponse): void {
@@ -126,10 +140,10 @@ export class Elicitations {
     let answer: ElicitationResponse = response?.action === "accept" || response?.action === "decline" ? response : { action: "cancel" };
     if (!this.valid(p) || answer.action === "accept" && !p.validate(answer.content ?? {})) answer = { action: "cancel" };
     // A human's answer protects this exact turn before returning control to the backend.
-    if (answer.action !== "cancel") p.session.protect();
-    if (p.async && answer.action === "accept" && elicitationAnswers(p.form, answer.content ?? {}).some(
+    if (answer.action !== "cancel" && p.turnId) p.session.protect();
+    if (p.turnId && p.async && answer.action === "accept" && elicitationAnswers(p.form, answer.content ?? {}).some(
       value => Array.isArray(value) ? value.length > 0 : typeof value === "string" && value.trim().length > 0,
-    )) p.session.expectAsyncReplyRun(p.turnId);
+    )) p.session.expectAsyncReplyRun(p.turnId!);
     this.pending.delete(p);
     p.signal.removeEventListener("abort", p.onAbort);
     for (const abort of p.clients.values()) abort.abort();
@@ -140,7 +154,7 @@ export class Elicitations {
 
   private record(p: Pending, state: QuestionState, response?: ElicitationResponse): void {
     p.session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: {
-      id: p.id, turnId: p.turnId, source: "acp", state,
+      id: p.id, ...(p.background ? { background: true } : { turnId: p.turnId }), source: "acp", state,
       ...((p.async || state === "open") ? { questions: p.form.questions } : {}),
       ...(p.async ? { delivery: "async" } : {}),
       ...(response?.action === "accept" ? { answers: elicitationAnswers(p.form, response.content ?? {}) } : {}),

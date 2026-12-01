@@ -141,6 +141,8 @@ button.lane-avatar:hover::after { border-color: var(--accent); }
 .state[data-state="running"] { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-wash); animation: pulse 1.4s ease-in-out infinite; }
 .state:is([data-state="requires_action"], [data-state="asking"]) { background: var(--warn); border-color: var(--warn); border-radius: var(--radius-xs); transform: rotate(45deg); }
 .state[data-state="done"] { border: 0; width: 5px; height: 9px; border-radius: 0; border-right: 1.5px solid var(--ink-3); border-bottom: 1.5px solid var(--ink-3); transform: rotate(45deg) translate(-1px, -1px); }
+/* 后台运行：空心圈加虚线外圈，和“工作中”的实心点分开，表示不占用当前回合 */
+.state[data-state="background"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--paper), 0 0 0 3px var(--accent-wash); border-style: dashed; animation: pulse 2.4s ease-in-out infinite; }
 .state[data-state="failed"] { border-radius: 0; border: 0; background: linear-gradient(var(--danger), var(--danger)) center / 8px 1.5px no-repeat; }
 @keyframes pulse { 50% { opacity: .35; } }
 
@@ -343,6 +345,22 @@ body:not(.no-workspace) .welcome { display: none; }
 .workflow-request strong, .workflow-request small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); }
 /* 智能体的提问（ask.js），仿 Codex：贴在输入框上方、同宽同对齐的面板，一题一页；选项是带编号的竖向列表，
    选中的行用选中底色、编号换成强调色。对话里只留一条问答记录。 */
+/* 后台条（background.js）：输入框上方一行概况，展开后逐项可查看、可单独停止 */
+.background-bar { flex: none; margin: 0 var(--space-5) var(--space-2); max-width: 760px; width: calc(100% - 40px); align-self: center; background: var(--paper); border: 1px dashed var(--line); border-radius: var(--radius-lg); font-size: var(--text-sm); }
+.background-summary { width: 100%; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1h) var(--space-3); color: var(--ink-2); text-align: left; border-radius: inherit; }
+.background-summary:hover { background: var(--hover); }
+.background-summary > span:not(.background-chevron) { flex: 1; min-width: 0; }
+.background-chevron { display: grid; color: var(--ink-3); transition: transform .15s; }
+.background-summary[aria-expanded="true"] .background-chevron { transform: rotate(180deg); }
+.background-elapsed { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.background-list { list-style: none; margin: 0; padding: 0 var(--space-2) var(--space-2); display: flex; flex-direction: column; gap: var(--space-0); max-height: 180px; overflow-y: auto; }
+.background-item { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-1) var(--space-1); border-top: 1px solid var(--line); }
+.background-kind { flex: none; padding: 0 var(--space-1); border-radius: var(--radius-xs); background: var(--wash); color: var(--ink-3); }
+.background-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.background-error { flex-basis: 100%; color: var(--danger); }
+.background-badge { flex: none; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; display: grid; place-items: center; border: 1px dashed var(--ink-3); border-radius: 8px; color: var(--ink-3); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.background-badge[data-asking="true"] { border: 0; background: var(--warn); color: var(--paper); }
+.permission-origin { color: var(--ink-3); }
 .ask-stack { flex: 0 1 auto; min-height: 0; max-height: 45%; overflow-y: auto; display: flex; flex-direction: column; }
 .ask-panel { flex: none; display: flex; flex-direction: column; gap: var(--space-2); margin: 0 var(--space-5) var(--space-2); padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4); max-width: 760px; width: calc(100% - 40px); align-self: center; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); font-size: var(--text-md); line-height: var(--leading-tight); outline: 0; }
 .ask-head { display: flex; align-items: baseline; gap: var(--space-2); }
@@ -803,7 +821,8 @@ td code + code, td .gap + code, td code + .gap { margin-left: var(--space-3); }
 .archive-history .history-more[hidden] + .entries:empty::before { content: attr(data-empty); color: var(--ink-3); font-size: var(--text-sm); }
 .agent-advanced { padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-md); }
 .agent-advanced[open] { display: flex; flex-direction: column; gap: var(--space-3); }
-.hide-tools .entry.tool { display: none; }
+/* 隐藏工具调用时，仍在后台运行的工具卡照常显示：它还在占用资源，后台条的“查看”要能找到它 */
+.hide-tools .entry.tool:not([data-background]) { display: none; }
 @media (max-width: 1100px) {
   :root { --rail-w: 212px; --artifact-w: 340px; }
   .transcript { padding: var(--space-6); }

@@ -23,6 +23,7 @@ import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from ".
 import { confirmDialog, openDialog } from "./form.js";
 import { openNativeContextMenu } from "./menu.js";
 import { questionRecord, syncAskPanel } from "./ask.js";
+import { backgroundBar } from "./background.js";
 import { bindArtifactResize, bindWorkflowResize } from "./resize.js";
 
 import { showWeb } from "./page-slot.js";
@@ -158,6 +159,13 @@ async function deleteConversation(agent) {
   finally { deleting.delete(agent.id); renderRail(); }
 }
 
+/** 侧栏里的后台标记：与“正在工作”的状态点分开；后台工作等你批准或回答时换成提醒色。 */
+function backgroundBadge(a) {
+  if (!a.background && !a.backgroundAsking) return null;
+  const label = a.backgroundAsking ? t("background.badge.asking") : t("background.badge", { count: a.background });
+  return h("span", { class: "background-badge", "data-asking": String(!!a.backgroundAsking), title: label, "aria-label": label }, String(a.background ?? "!"));
+}
+
 function renderRail() {
   applyProviderTheme();
   const roots = state.agents.filter(visibleRoot);
@@ -171,6 +179,7 @@ function renderRail() {
       oncontextmenu: (e) => menu(e, a) },
       h("button", { type: "button", class:"session-row", "aria-pressed":String(state.open.includes(a.id)), disabled: deleting.has(a.id) },
         avatarImage(a), h("span",{class:"row-text"},h("strong",{},a.name)), backendMark(a.backend),
+        backgroundBadge(a),
         h("i",{class:"state","data-state":shownState(a),title:STATE_TEXT[shownState(a)]})),
       h("button", { type: "button", class: "icon-btn session-more", "aria-haspopup": "menu", disabled: deleting.has(a.id),
         title: t("rail.more", { name: a.name }), "aria-label": t("rail.more", { name: a.name }), html: ICON.more, onclick: e => {
@@ -343,7 +352,9 @@ function openLane(agentId, panel, readonly) {
     setReferenceTarget(agentId);
   };
   const capabilities = composerCapabilities(editor);
-  const controls = composerSettings(agentId, value => capabilities.update(value), !panel && !readonly && !agentOf(agentId).conversed);
+  const background = backgroundBar(agentId, item => viewBackground(agentId, item), !!readonly);
+  const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
+    !panel && !readonly && !agentOf(agentId).conversed);
   // 主会话可以换后端（任务节点的后端由工作流决定）。
   const picker = panel ? null : backendPicker(agentId, () => controls.discover(true));
 
@@ -355,6 +366,7 @@ function openLane(agentId, panel, readonly) {
       h("span", { class: "lane-state" }, h("i", { class: "state" }), h("span", {})),
       h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, hidden:!!panel, onclick: () => {closeLane(agentId); renderSide();} })),
     transcriptBody(agentId),
+    background.el,
     h("div", { class: "composer" },
       editor.tray, editor.el, editor.error,
       h("div", { class: "composer-row" },
@@ -362,6 +374,7 @@ function openLane(agentId, panel, readonly) {
   lane.picker = picker;
   lane.editor = editor;
   lane.controls = controls;
+  lane.background = background;
   lane.capabilities = capabilities;
   lane.send = send;
   lane.saveDraft = () => saveDraft(key, editor.snapshot());
@@ -520,7 +533,7 @@ function syncLane(agentId) {
   lane.querySelector(".lane-state .state").dataset.state = shownState(agentOf(agentId));
   lane.querySelector(".lane-state span").textContent = STATE_TEXT[shownState(agentOf(agentId))];
   const action = s !== "idle" && !lane.editor.read().length && !lane.editor.isReading() ? "stop" : "send";
-  const label = t(action === "stop" ? "lane.stop" : s === "idle" ? "lane.send" : "lane.send.queue");
+  const label = t(action === "stop" ? agentOf(agentId).background ? "lane.stop.background" : "lane.stop" : s === "idle" ? "lane.send" : "lane.send.queue");
   const button = lane.querySelector(".send");
   if (lane.dataset.action !== action) button.innerHTML = ICON[action];
   lane.dataset.action = action;
@@ -548,7 +561,24 @@ function syncActivity(lane) {
   }
   hint.dataset.elapsed = elapsed;
 }
-setInterval(() => document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity), 1000);
+setInterval(() => {
+  document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity);
+  document.querySelectorAll(".lane:has(.background-bar:not([hidden]))").forEach(lane => lane.background?.tick());
+}, 1000);
+
+/** 后台条的“查看”：展开并滚到这项的工具卡（终端由工作区并到它的工具卡上）。 */
+function viewBackground(agentId, item) {
+  const lane = laneOf(agentId);
+  const entries = state.transcripts[agentId] ?? [];
+  const entry = entries.find(e => e.kind === "tool" && e.background && (e.id.endsWith(`:${item.id}`) || item.title && e.title?.split(/\r?\n/)[0].trim() === item.title))
+    ?? entries.find(e => e.kind === "tool" && e.id.endsWith(`:${item.id}`));
+  const node = entry && lane?.querySelector(`.entry[data-id="${CSS.escape(entry.id)}"]`);
+  const details = node?.matches("details") ? node : node?.querySelector("details");
+  if (!details) return false;
+  details.open = true;
+  details.scrollIntoView({ block: "center", behavior: "smooth" });
+  return true;
+}
 
 function upsertEntry(agentId, entry) {
   const lane = transcriptOf(agentId);
@@ -585,6 +615,13 @@ function syncWorkflowRequests() {
   syncWorkflowAttentionCards(lane, requests, ({ agentId, entry }) => focusLane(agentId, entry));
   if (pinned && scroller.clientHeight !== height) scroller.scrollTop = scroller.scrollHeight;
   if (state.tab === "workflow") syncWorkflowAttention(requests);
+}
+
+/** 工具卡的状态文字：回合结束后仍在跑的是“后台运行”；没报结果就离开后台列表的不算成功也不算失败。 */
+function toolStatus(entry) {
+  if (entry.background) return t("tool.status.background");
+  if (entry.backgroundEnded) return t("tool.status.backgroundEnded");
+  return t(`tool.status.${entry.status}`);
 }
 
 function entryNode(agentId, entry, view) {
@@ -649,15 +686,15 @@ function entryNode(agentId, entry, view) {
     const body = h("div", { class: "tool-body" });
     const format = value => typeof value === "string" ? value : JSON.stringify(value, null, 2);
     const part = (label, value) => value !== undefined && h("div", { class: "tool-part" }, h("small", {}, t(label)), h("pre", {}, format(value)));
-    const details = h("details", { ...(changes?.length ? { class: "entry tool" } : base), ontoggle: e => {
+    const details = h("details", { ...(changes?.length ? { class: "entry tool" } : base), "data-background": !!entry.background, ontoggle: e => {
       if (e.currentTarget.open && !body.childNodes.length) fill(body,
         entry.title && h("pre", { class: "tool-description" }, entry.title),
         part("tool.input", entry.input), part("tool.output", entry.terminalOutput ?? entry.output));
     } },
       h("summary", { title: t("tool.details") },
         h("span", { class: "tool-chevron", "aria-hidden": "true", html: ICON.forward }),
-        h("i", { class: "state", "data-state": entry.status }),
-        h("span", { class: "tool-title" }, title), h("small", { class: "tool-status" }, t(`tool.status.${entry.status}`))), body);
+        h("i", { class: "state", "data-state": entry.background ? "background" : entry.status }),
+        h("span", { class: "tool-title" }, title), h("small", { class: "tool-status" }, toolStatus(entry))), body);
     if (!changes?.length) return details;
     const files = h("div", { class: "changed-files" });
     for (const change of changes) {
@@ -674,6 +711,7 @@ function entryNode(agentId, entry, view) {
   const answer = (allow) => xsb.permit(entry.id, allow);
   return h("div", { ...base, "data-outcome": entry.outcome },
     h("strong", {}, t("permission.title", { name: nameOf(agentId) })),
+    entry.background && h("small", { class: "permission-origin" }, t("background.origin")),
     h("code", {}, entry.detail),
     entry.outcome
       ? h("span", {}, { allowed: t("permission.allowed"), rejected: t("permission.rejected"), cancelled: t("permission.cancelled") }[entry.outcome])
