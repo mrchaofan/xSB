@@ -1,6 +1,6 @@
 {
   "name": "@xsb/store",
-  "version": "1.0.40",
+  "version": "1.0.41",
   "description": "Append-only JSONL event logs with a write-ahead log for multi-file changes",
   "type": "module",
   "private": true,
