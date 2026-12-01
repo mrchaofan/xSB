@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PassThrough } from "node:stream";
 import { Paths } from "@xsb/hub";
-import { Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, SessionControls, Tasks } from "@xsb/protocol";
+import { BackgroundRequest, Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, SessionControls, Tasks } from "@xsb/protocol";
 import { address } from "../src/address.ts";
 import { Driven } from "../src/browser.ts";
 import { holdDebugger, injectedCommand, installInputGuard } from "../src/page-input.ts";
@@ -1014,5 +1014,57 @@ test("queued input projects user controls and in-flight input cannot be cancelle
   const interrupted = inputs(await ws.load()).find((e: any) => e.id === "s:q2");
   assert.equal(interrupted.discarded, true);
   assert.equal(interrupted.content[0].text, "q2");
+  ws.close();
+});
+
+test("background work: its approval outlives the turn, it counts as work at quit, its card says so and its end notifies once", async () => {
+  const peer = new Peer();
+  const a = { ...agent("a"), mainSessionId: "sa" };
+  snapshot(peer, [a]);
+  peer.requests.set(History.page, () => ({ updates: [], cursor: null, agent: a }));
+  const notices: Notice[] = [];
+  const ws = workspace(peer, n => notices.push(n));
+  await ws.load();
+  await ws.history("a");
+  const update = (u: object) => peer.emit("session/update", { sessionId: "sa", update: u });
+  update({ sessionUpdate: "tool_call", toolCallId: "bg", title: "Build", status: "in_progress" });
+  // The Hub's order: the controls with the list, then the agent, then the backend's state_update.
+  peer.emit(SessionControls.update, { agentId: "a", controls: { connected: true, configOptions: [], selected: {},
+    background: [{ type: "tool_call", id: "bg", title: "Build", cancellable: true }] } });
+  peer.emit(Agents.update, { agent: { ...a, background: 1 } });
+  update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "tool_call", toolCallId: "bg" }] });
+  const card = () => ws["transcripts"].get("a").find((e: any) => e.id === "sa:bg");
+  assert.equal(card().background, true);
+  assert.equal(card().status, "running", "a background tool is not failed when its turn ends");
+  assert.deepEqual(ws.working(), ["a"], "quitting asks while background work runs");
+
+  const signal = new AbortController().signal;
+  const approval = peer.requests.get("session/request_permission")({ sessionId: "sa", title: "Publish",
+    subject: { type: "tool_call", toolCall: { toolCallId: "bg" } }, _meta: { [BackgroundRequest.key]: { toolCallId: "bg" } },
+    options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }] }, { signal });
+  await Promise.resolve();
+  const entry = ws["transcripts"].get("a").find((e: any) => e.kind === "permission");
+  assert.equal(entry.background, true);
+  assert.equal(entry.turnId, null);
+  // Neither another idle nor the user's stop of the turn withdraws it.
+  update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "tool_call", toolCallId: "bg" }] });
+  (peer as any).notify = () => {};
+  await ws.cancel("a");
+  ws.permit(entry.id, true);
+  assert.deepEqual(await approval, { outcome: { outcome: "selected", optionId: "yes" } });
+
+  update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [] });
+  assert.equal(card().background, undefined);
+  assert.equal(card().backgroundEnded, true, "it left the list with no final status");
+  assert.equal(card().status, "unknown");
+  peer.emit(Agents.update, { agent: a });
+  peer.emit(Agents.update, { agent: a });
+  assert.deepEqual(notices.filter(n => n.kind === "background").map(n => n.name), ["a"]);
+  assert.deepEqual(ws.working(), []);
+
+  let asked: any;
+  peer.requests.set(SessionControls.cancelBackground, (p: any) => { asked = p; return {}; });
+  await ws.cancelBackground("a", "terminal", "t1");
+  assert.deepEqual(asked, { sessionId: "sa", type: "terminal", id: "t1" });
   ws.close();
 });

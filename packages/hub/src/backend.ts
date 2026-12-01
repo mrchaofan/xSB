@@ -97,6 +97,14 @@ export class Backend {
     this.conn.notify("session/cancel", { sessionId });
   }
 
+  /** Stop one item of a session's background list. ACP v2 `session/cancel` leaves those running. */
+  async cancelBackground(sessionId: string, type: string, id: string): Promise<void> {
+    if (type === "terminal") await this.conn.request("terminal/cancel", { sessionId, terminalId: id });
+    else if (type === "tool_call") await this.conn.request("tool_call/cancel", { sessionId, toolCallId: id });
+    else if (type === "subagent") this.conn.notify("session/cancel", { sessionId: id });
+    else throw RpcError.invalidParams(`cannot stop background work of type "${type}"`);
+  }
+
   /** Start the backend `backendName` for the agent `name` and shake hands. */
   static async start(
     name: string,

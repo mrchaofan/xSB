@@ -10,7 +10,7 @@ const shown = (answer) => [answer ?? ""].flat().join("、");
 export function questionRecord(base, entry, readonly = false) {
   if (entry.state === "open" && entry.answerable && !readonly) return h("div", { ...base, hidden: true });
   return h("div", { ...base, "data-state": entry.state },
-    h("div", { class: "ask-record-head" }, h("span", { class: "ask-record-icon", html: ICON.info }), h("span", {}, t("ask.title")), h("small", {}, t(`ask.state.${entry.state}`))),
+    h("div", { class: "ask-record-head" }, h("span", { class: "ask-record-icon", html: ICON.info }), h("span", {}, t("ask.title")), h("small", {}, [entry.background && t("background.origin"), t(`ask.state.${entry.state}`)].filter(Boolean).join(" · "))),
     entry.questions.length > 0 && h("ol", { class: "ask-answers" }, ...entry.questions.map((q, n) =>
       h("li", {}, h("span", {}, q.question), entry.state === "answered" && h("strong", {}, shown(entry.answers?.[n]) || t("ask.unanswered"))))));
 }
@@ -84,7 +84,7 @@ function askPanel(entry, send) {
     panel.replaceChildren(
       h("div", { class: "ask-head" },
         h("strong", {}, q.question),
-        h("small", {}, [entry.delivery === "async" && t("ask.async"), q.kind === "multi" && t("ask.kind.multi"), questions.length > 1 && `${page + 1}/${questions.length}`].filter(Boolean).join(" · "))),
+        h("small", {}, [entry.background && t("background.origin"), entry.delivery === "async" && t("ask.async"), q.kind === "multi" && t("ask.kind.multi"), questions.length > 1 && `${page + 1}/${questions.length}`].filter(Boolean).join(" · "))),
       q.kind === "text"
         ? h("textarea", { class: "ask-text", rows: 2, placeholder: t("ask.placeholder"), disabled: sending, oninput: typed, onkeydown: enter })
         : h("div", { class: "ask-rows", role: "menu" },

@@ -234,7 +234,7 @@ export class Hub {
     this.archive.close();
     this.urlElicitations.close();
     this.jobs.close();
-    for (const session of this.live.values()) this.elicitations.cancel(session);
+    for (const session of this.live.values()) { this.elicitations.cancel(session); this.permissions.cancel(session, "all"); }
     this.contextTokens.clear();
     this.publicationTokens.clear();
     for (const conn of this.mcpClients) conn.close();
@@ -271,8 +271,11 @@ export class Hub {
   agentInfo(agent: AgentSpec, blocked?: Set<string>): AgentInfo {
     const rec = this.state.mainSession(agent.id);
     const session = rec && this.live.get(rec.id);
-    const asking = this.elicitations.waitingOn(agent.id);
-    const state = this.permissions.waitingOn(agent.id) || asking ? "requires_action" : session?.busy ? "running" : "idle";
+    // A request of background work waits on no turn: it is shown on its own and leaves the state to the turn's work.
+    const asking = this.elicitations.waitingOn(agent.id, "turn");
+    const state = this.permissions.waitingOn(agent.id, "turn") || asking ? "requires_action" : session?.busy ? "running" : "idle";
+    const background = session?.backgroundList.length ?? 0;
+    const backgroundAsking = this.permissions.waitingOn(agent.id, "background") || this.elicitations.waitingOn(agent.id, "background");
     const turn = session?.current;
     return {
       ...agent,
@@ -282,6 +285,8 @@ export class Hub {
       mainSessionId: rec?.id,
       ...(rec && conversed(rec) ? { conversed: true } : {}),
       ...(asking ? { asking: true } : {}),
+      ...(background ? { background } : {}),
+      ...(backgroundAsking ? { backgroundAsking: true } : {}),
       ...(turn ? { currentTurnId: turn.id, turnProtected: turn.protected } : {}),
       ...(agent.workflowOwner && this.workflows.retired(agent.id) ? { retired: true } : {}),
     };
@@ -593,6 +598,7 @@ export class Hub {
   /** Revoke an unresponsive backend's existing tool bridges before accepting a new run. */
   rotateBridge(session: LiveSession): void {
     this.elicitations.cancel(session);
+    this.permissions.cancel(session, "all");
     this.revokePublications(session.id);
     for (const [token, owner] of this.contextTokens)
       if (owner.session === session) this.contextTokens.delete(token);

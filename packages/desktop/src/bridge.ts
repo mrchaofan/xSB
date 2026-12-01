@@ -35,10 +35,12 @@ export type Entry = { id: string } & (
   | { kind: "output"; content: Content; streaming?: boolean; run?: BackendRun; stopReason?: string; runOrigin?: unknown }
   /** A source published this readable entry directly to the conversation. */
   | { kind: "publication"; source: ConversationEntry["source"]; markdown: string; withdrawn?: true }
-  | { kind: "tool"; turnId?: string | null; title: string; status: "pending" | "running" | "paused" | "unknown" | "done" | "failed"; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminalOutput?: string }
-  | { kind: "permission"; turnId?: string; detail: string; outcome?: "allowed" | "rejected" | "cancelled" }
+  | { kind: "tool"; turnId?: string | null; title: string; status: "pending" | "running" | "paused" | "unknown" | "done" | "failed";
+      /** Its work goes on in the background (ACP `background`); `backgroundEnded`: it left that list with no final status. */
+      background?: boolean; backgroundEnded?: boolean; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminalOutput?: string }
+  | { kind: "permission"; turnId?: string | null; background?: boolean; detail: string; outcome?: "allowed" | "rejected" | "cancelled" }
   /** Historical questions can be read. Only the client holding a live ACP request can submit an answer. */
-  | { kind: "question"; turnId?: string; questionId: string; questions: QuestionItem[]; state: QuestionState; answers?: QuestionAnswer[]; source?: "acp"; delivery?: "async"; answerable?: boolean }
+  | { kind: "question"; turnId?: string; background?: boolean; questionId: string; questions: QuestionItem[]; state: QuestionState; answers?: QuestionAnswer[]; source?: "acp"; delivery?: "async"; answerable?: boolean }
   | { kind: "error"; turnId?: string | null; text: string }
   /** Where what the model sees starts anew: before it, the model sees nothing (`cleared`) or only a handoff. */
   | { kind: "boundary"; boundary: Boundary }

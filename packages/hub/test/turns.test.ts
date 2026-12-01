@@ -35,7 +35,8 @@ function setup(t: test.TestContext, reopen?: string) {
   const promptBlocks: ContentBlock[][] = [];
   const hub: any = {
     state, paths, live: new Map(), sessionProviders: new Map(), stopping: false,
-    agentChanged() {}, archive: { newInput() {}, refreshSoon() {} }, log() {}, permissions: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, archive: { newInput() {}, refreshSoon() {} }, log() {},
+    permissions: { asked: [] as any[], cancel() {}, request(_s: unknown, _r: unknown, _signal: unknown, scope: any) { this.asked.push(scope); return Promise.resolve({ outcome: { outcome: "cancelled" } }); } }, policy: () => contextPolicy("mock"),
     agent: (id: string) => state.agents.get(id), role: () => ({ grants: ["dispatch", "message"], skills: [] }),
     toolServers: () => [{ from: "role", server: { name: "render" } }],
     rotateBridge() { effects.push("revoke"); }, revokePublications() {}, backends: { stop() { effects.push("stop process"); } },
@@ -1215,7 +1216,10 @@ for (const afterAnswer of [false, true]) test(afterAnswer
   session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("old late tail") });
   assert.equal(turn.executed, undefined);
   assert.equal(session.acceptsTools, false, "late idle work cannot acquire the pending turn's tools");
-  assert.equal((await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "late permission", options: [] } as any)).outcome.outcome, "cancelled");
+  await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "late permission", options: [] } as any);
+  assert.equal(hub.permissions.asked.length, 1);
+  assert.equal(hub.permissions.asked[0].turnId, undefined, "unowned work asks the user for itself, never for the pending turn");
+  assert.equal(turn.protected, true);
   await settle();
   assert.equal(session.current, turn);
   assert.equal(turn.inserted, false);
@@ -1462,12 +1466,34 @@ for (const policy of ["stop", "veto", "throw"]) test(`unowned execution policy $
   assert.equal(state.tasks.size, 0);
 });
 
-test("autonomous execution cannot ask for a pending turn's permissions", async (t) => {
-  const { session } = setup(t);
+test("autonomous execution asks the user for itself, outside any turn", async (t) => {
+  const { session, hub } = setup(t);
   await session.ensureBackend();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
-  const result = await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "background write", options: [] } as any);
-  assert.equal(result.outcome.outcome, "cancelled");
+  await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "background write", options: [] } as any);
+  assert.deepEqual(hub.permissions.asked, [{ bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId }]);
+  assert.equal(session.current, undefined);
+});
+
+test("listed background work asks for itself while a later turn runs; stale foreground of an ended turn cannot ask", async (t) => {
+  const { session, hub, A, B, give, settle } = setup(t);
+  give(A, B, "first"); await settle();
+  const old = session.current!.id;
+  session.onBackendUpdate({ sessionUpdate: "tool_call", toolCallId: "bg", title: "Background", status: "in_progress" });
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "tool_call", toolCallId: "bg" }] });
+  await settle();
+  give(A, B, "second"); await settle();
+  const next = session.current!;
+  const ask = (toolCallId: string, turnId?: string) => session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "write",
+    subject: { type: "tool_call", toolCall: { toolCallId } }, options: [], ...(turnId ? { _meta: { [TurnExt.key]: { id: turnId } } } : {}) } as any);
+  await ask("bg", old);
+  assert.deepEqual(hub.permissions.asked.at(-1), { bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId, toolCallId: "bg" });
+  assert.equal(next.executed, undefined, "a background request is no evidence that the new turn executed");
+  const asked = hub.permissions.asked.length;
+  assert.equal((await ask("foreground", old)).outcome.outcome, "cancelled");
+  assert.equal(hub.permissions.asked.length, asked, "the ended turn's foreground request reaches nobody");
+  await ask("foreground", next.id);
+  assert.deepEqual(hub.permissions.asked.at(-1), { turnId: next.id });
 });
 
 test("failed user input stays in history but is not automatically added to the next prompt", async (t) => {
