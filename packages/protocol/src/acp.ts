@@ -32,6 +32,14 @@ export type McpServer =
 
 export type SessionUpdate = { sessionUpdate: string; _meta?: Meta; [k: string]: any };
 
+/** A plan entry (`plan_update` of type `items`): agents send `pending`, `in_progress`, `completed` or `cancelled`. */
+export type PlanEntry = { content: string; status: string; priority?: string; _meta?: Meta };
+/**
+ * A plan the agent shows, whole (`plan_update`), until it replaces or removes it (`plan_removed`): a checklist
+ * (`items`) or Markdown. Other types are kept as sent.
+ */
+export type Plan = { type: string; planId: string; entries?: PlanEntry[]; content?: string; path?: string | null; _meta?: Meta; [k: string]: unknown };
+
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "error";
 export type SessionState = "idle" | "running" | "requires_action";
 /** `state_update`; `error` comes with the stop reason `error`, as a JSON-RPC error object. */

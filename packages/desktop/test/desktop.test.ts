@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PassThrough } from "node:stream";
 import { Paths } from "@xsb/hub";
-import { BackgroundRequest, Workflow, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, SessionControls, Tasks } from "@xsb/protocol";
+import { BackgroundRequest, Agents, Connection, ConversationArchive, ConversationEvent, History, Question, RunExt, SessionControls, Tasks } from "@xsb/protocol";
 import { address } from "../src/address.ts";
 import { Driven } from "../src/browser.ts";
 import { holdDebugger, injectedCommand, installInputGuard } from "../src/page-input.ts";
@@ -42,7 +42,6 @@ function workspace(peer: Peer, notify: (notice: Notice) => void = () => {}) {
 }
 function snapshot(peer: Peer, agents = []) {
   peer.requests.set(ConversationArchive.get, () => ({ autoArchive: true }));
-  peer.requests.set(Workflow.list, () => ({ workflows: [] }));
   peer.requests.set(Agents.list, () => ({ agents }));
   peer.requests.set(Tasks.list, () => ({ tasks: [] }));
 }
@@ -67,16 +66,6 @@ test("a browser connection belongs to the Hub that launched it even with nested 
   assert.equal(Workspace.forBrowser([projects[0]], child), undefined);
   assert.equal(Workspace.forBrowser([projects[0]], shared), projects[0]);
   assert.throws(() => Workspace.forBrowser(projects, shared), /several xsb workspaces/i);
-});
-
-test("desktop stop targets the displayed workflow version and optional selected node", async () => {
-  const peer = new Peer(), ws = workspace(peer);
-  const calls = [];
-  peer.requests.set(Workflow.stop, params => calls.push(params));
-  await ws.stopWorkflow("main", "plan-1", "A");
-  await ws.stopWorkflow("main", "plan-2");
-  assert.deepEqual(calls, [{ sessionId: "main", version: "plan-1", node: "A" }, { sessionId: "main", version: "plan-2", node: undefined }]);
-  ws.close();
 });
 
 test("tool status patches retain input/output and the original tool description", async () => {
@@ -105,7 +94,7 @@ test("a pending tool can return before any execution update and late result patc
   const activity = () => ws["activities"].get("a");
   const tool = () => ws["transcripts"].get("a").find(entry => entry.kind === "tool");
 
-  finish({ title: "workflow: finish", status: "pending", rawInput: {} });
+  finish({ title: "finish", status: "pending", rawInput: {} });
   assert.equal(tool().status, "pending");
   assert.equal(activity()?.kind, "preparing");
   const since = activity().since;
@@ -224,6 +213,27 @@ test("opening history recovers the active run's parallel tools and preserves liv
   }
 });
 
+test("the plans the backend shows come with the snapshot and change live, never from history", async () => {
+  const peer = new Peer();
+  const a = { ...agent("a"), mainSessionId: "main" };
+  const plan = (status: string) => ({ type: "items", planId: "plan", entries: [{ content: "Write", status, priority: "medium" }] });
+  snapshot(peer, [a]);
+  peer.requests.set(History.page, () => ({ agent: a, cursor: null, plans: [plan("pending")],
+    updates: [{ sessionUpdate: "plan_update", plan: plan("completed") }] }));
+  const events = [];
+  const ws = new Workspace(new Paths("/tmp/xsb-plan-events"), peer, String, event => events.push(event), () => {});
+  const loaded = await ws.load();
+  assert.deepEqual(loaded.plans, { a: [plan("pending")] }, "the page's current plans, not a replayed one");
+  const update = (u: object) => peer.emit("session/update", { sessionId: "main", update: u });
+  update({ sessionUpdate: "plan_update", plan: plan("in_progress") });
+  update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Plan" } });
+  update({ sessionUpdate: "plan_removed", planId: "plan" });
+  update({ sessionUpdate: "plan_removed", planId: "approved" });
+  assert.deepEqual(events.filter(e => "plans" in e).map(e => e.plans.map(p => p.planId)), [["plan"], ["plan", "approved"], ["approved"], []]);
+  assert.equal(events.find(e => "plans" in e).plans[0].entries[0].status, "in_progress");
+  assert.ok(!ws["transcripts"].get("a").length, "plans are no transcript entries");
+});
+
 test("successful backend file operations and saved images are linked by call ID without treating reads as edits", async () => {
   const peer = new Peer();
   snapshot(peer, [{ ...agent("a"), mainSessionId: "main" }]);
@@ -268,27 +278,26 @@ test("successful backend file operations and saved images are linked by call ID 
   ws.close();
 });
 
-test("Files refreshes for edits completed before a task attached or started before its first history page", async () => {
-  const peer = new Peer(), main = { ...agent("main"), mainSessionId: "owner" };
-  const worker = { ...agent("worker"), mainSessionId: "task-session", workflowOwner: "owner", state: "running" };
-  snapshot(peer, [main]);
+test("Files refreshes for edits completed before a conversation attached or started before its first history page", async () => {
+  const peer = new Peer();
+  const worker = { ...agent("worker"), mainSessionId: "task-session", state: "running" };
+  snapshot(peer);
   const taskPage = Promise.withResolvers();
   const start = (id, path) => ({ sessionUpdate: "tool_call_update", toolCallId: id, kind: "edit", status: "in_progress",
     content: [{ type: "diff", changes: [{ operation: "add", path }] }] });
   const done = id => ({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
-  peer.requests.set(History.page, ({ sessionId, before }) => {
-    if (sessionId === "owner") return { updates: [], cursor: null, agent: main };
+  peer.requests.set(History.page, ({ before }) => {
     if (before === undefined) return taskPage.promise;
     return { updates: [start("earlier", "/tmp/earlier.md")], cursor: null, agent: worker };
   });
   const events = [];
   const ws = new Workspace(new Paths("/tmp/xsb-file-events"), peer, String, event => events.push(event), () => {});
   await ws.load();
-  const refreshes = () => events.filter(event => event.filesChanged === "owner").length;
+  const refreshes = () => events.filter(event => event.filesChanged === worker.mainSessionId).length;
   peer.emit(Agents.update, { agent: worker });
   taskPage.resolve({ updates: [start("attached", "/tmp/one.md"), done("attached")], cursor: 10, agent: worker });
   await ws["mains"].get("worker");
-  assert.equal(refreshes(), 1, "one owner refresh covers the whole initial replay");
+  assert.equal(refreshes(), 1, "one refresh covers the whole initial replay");
   const emit = update => peer.emit("session/update", { sessionId: worker.mainSessionId, update });
   emit({ sessionUpdate: "tool_call_update", toolCallId: "read", kind: "read", status: "in_progress" });
   emit(done("read"));
@@ -304,9 +313,9 @@ test("Files refreshes for edits completed before a task attached or started befo
   ws.close();
 });
 
-test("a permission received while attaching a workflow node survives history loading", async () => {
+test("a permission received while attaching a conversation survives history loading", async () => {
   const peer = new Peer();
-  const worker = { ...agent("worker"), mainSessionId: "node-session", workflowOwner: "owner", state: "running" };
+  const worker = { ...agent("worker"), mainSessionId: "node-session", state: "running" };
   snapshot(peer);
   const page = Promise.withResolvers();
   peer.requests.set(History.page, () => page.promise);
@@ -401,11 +410,11 @@ test("both address entry points share web and local-file normalization", () => {
 test("agent idle and removal events during loading win over the earlier list", async () => {
   const peer = new Peer();
   snapshot(peer, [{ ...agent("a"), state: "running" }, agent("b")]);
-  peer.requests.set(Workflow.list, async () => {
+  peer.requests.set(ConversationArchive.get, async () => {
     await new Promise((resolve) => setTimeout(resolve));
     peer.emit(Agents.update, { agent: agent("a") });
     peer.emit(Agents.removed, { id: "b" });
-    return { workflows: [] };
+    return { autoArchive: true };
   });
   const ws = workspace(peer);
   const loaded = await ws.load();
@@ -437,7 +446,6 @@ test("coalesced RPC responses and later notifications cannot restore busy snapsh
   const task = { id: "t", status: "running", to: { agentId: "a" } };
   const lists = {
     [ConversationArchive.get]: { autoArchive: true },
-    [Workflow.list]: { workflows: [] },
     [Agents.list]: { agents: [{ ...agent("a"), state: "running" }, agent("b")] },
     [Tasks.list]: { tasks: [task] },
   };
@@ -766,39 +774,9 @@ test("each terminal task notifies once while other conversations are still worki
   ws.close();
 });
 
-test("workflow task deliveries notify independently of the ledger and snapshot replay", async () => {
-  const peer = new Peer();
-  const root = { ...agent("main"), mainSessionId: "owner" };
-  const worker = { ...agent("worker"), mainSessionId: "node-session", workflowOwner: "owner" };
-  snapshot(peer, [root, worker]);
-  peer.requests.set(History.page, ({ sessionId }) => ({ updates: [], cursor: null, agent: sessionId === "owner" ? root : worker }));
-  const node = { name: "Draft", kind: "task", agentId: "worker", target: "work", status: "running" };
-  const flow = { sessionId: "owner", version: "1", state: "running", nodes: [node], edges: [], paused: false };
-  peer.requests.set(Workflow.list, () => ({ workflows: [flow] }));
-  const notices: Notice[] = [];
-  const ws = workspace(peer, n => notices.push(n));
-  await ws.load();
-  const update = workflow => peer.emit(Workflow.update, { workflow });
-  const choosing = { ...flow, nodes: [{ ...node, status: "choosing", target: "delivery", deliveryId: "delivery" }] };
-  update(choosing);
-  const done = { ...flow, nodes: [{ ...choosing.nodes[0], status: "completed" }] };
-  update(done);
-  update(done);
-  // A new graph result can be accepted with an additional assignment already running on that agent.
-  const extra = { ...done, nodes: [{ ...node, status: "running", deliveryId: "second-delivery" }] };
-  update(extra);
-  const end = { ...done, state: "completed", nodes: [{ ...extra.nodes[0], status: "completed", target: "second-delivery", additionalResults: [{ id: "extra", summary: "Review" }] }] };
-  update(end);
-  update(end);
-  assert.deepEqual(notices.map(n => [n.kind, n.name, n.detail]), [
-    ["done", "worker", "Draft"], ["done", "worker", "Draft"], ["done", "worker", "Review"], ["workflow", "main", ""],
-  ]);
-  ws.close();
-});
-
 test("live ask and approval requests carry their exact entry and close on withdrawal", async () => {
   const peer = new Peer();
-  const worker = { ...agent("worker"), mainSessionId: "node-session", workflowOwner: "owner" };
+  const worker = { ...agent("worker"), mainSessionId: "node-session" };
   snapshot(peer, [worker]);
   const id = "q";
   const record = { sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "open", source: "acp",

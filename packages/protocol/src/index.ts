@@ -12,7 +12,6 @@ export * from "./acp.ts";
 export * from "./ext.ts";
 export * from "./errors.ts";
 export * from "./tool-context.ts";
-export * from "./workflow.ts";
 export * from "./conversation-event.ts";
 export * from "./visible-update.ts";
 export * from "./elicitation.ts";

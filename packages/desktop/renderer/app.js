@@ -7,8 +7,6 @@ import { avatarImage, avatarPicker } from "./avatars.js";
 import { AVATARS } from "./avatar-catalog.js";
 import { backendIcon, backendKind, backendMark } from "./backend-icons.js";
 import { createArtifactBrowser, artifactLabel, artifactNavigation } from "./artifacts.js";
-import { currentFlow, focusRequest, pendingWorkflowRequests, renderWorkflow, showTask, syncWorkflowAttention, workflowPanelState, restoreWorkflowPanel } from "./workflow.js";
-import { syncWorkflowAttentionCards } from "./workflow-attention-cards.js";
 import { contentView, createEditor, markdownView } from "./content.js";
 import { transcriptMarkers } from "./transcript-turns.js";
 import { dropPageAnnotations } from "./web-annotation.js";
@@ -24,26 +22,27 @@ import { confirmDialog, openDialog } from "./form.js";
 import { openNativeContextMenu } from "./menu.js";
 import { questionRecord, syncAskPanel } from "./ask.js";
 import { backgroundBar } from "./background.js";
-import { bindArtifactResize, bindWorkflowResize } from "./resize.js";
+import { planBar } from "./plan.js";
+import { bindArtifactResize } from "./resize.js";
 
 import { showWeb } from "./page-slot.js";
 
 export const state = {
   workspace: null, recent: [],
   autoArchive: true,
-  workflows: {}, agents: [], backends: [], tasks: [], artifacts: [],
+  agents: [], backends: [], tasks: [], artifacts: [],
   activities: {},        // 智能体的标识 → 它此刻在做什么（有一轮在进行时）
+  plans: {},            // 智能体的标识 → 后端此刻显示的计划（待办清单等）
   pages: [],            // 右栏打开的网页；null 表示这个 Electron 显示不了网页
-  tab: null,            // null = 启动页；"workflow"、"catalog"（文件）、文件标签或网页的 id
-  workflowTab: false,   // 工作流、文件的标签是否开着
-  catalogTab: false,
+  tab: null,            // null = 启动页；"catalog"（文件）、文件标签或网页的 id
+  catalogTab: false,    // 文件的标签是否开着
   tabOrder: [],         // 侧栏标签被拖出的顺序（标签 id）
   artifactTabs: [],     // { id, artifactId, mode }：每份打开的文件独立保留查看方式
   history: {},
   deferredHistory: null,
   partialTurnIds: {},
   transcripts: {},      // agentId -> Entry[]
-  open: [],             // 当前打开的主会话。任务会话由工作流标签中的节点选择决定
+  open: [],             // 当前打开的会话
   settings: null,      // 设置对话框开着时，其中的当前分类
   artifactId: null,     // 右栏正在看的文件
   listing: false,       // 右栏在显示文件列表
@@ -115,7 +114,7 @@ function renderWelcome(candidate, error) {
     h("div", { class: "welcome-grid" },
       h("section", { class: "welcome-start" }, h("h2", {}, t("welcome.start")),
         action(ICON.folder, t("welcome.pick"), "Ctrl+O", pick),
-        action(ICON.plus, t("welcome.newWindow"), "Ctrl+Shift+N", () => xsb.newWindow())),
+        action(ICON.plus, t("welcome.newWindow"), "Ctrl+N", () => xsb.newWindow())),
       h("section", { class: "welcome-recent" }, h("h2", {}, t("welcome.recent")),
         state.recent.length
           ? h("div", { class: "welcome-recent-list" }, ...state.recent.map((w) => h("button", { class: "welcome-recent-item", title: w.path, onclick: () => open(w.path) },
@@ -141,7 +140,7 @@ function applyProviderTheme() {
  * 停下前这一行显示“正在删除”，别处不必等它。
  */
 const deleting = new Set();
-const visibleRoot = (agent) => !agent.workflowOwner && !agent.archivedAt;
+const visibleRoot = (agent) => !agent.archivedAt;
 /** 侧栏里的对话：按用户最后一次发送的时间排，新的在上；还没发过的按创建时间。 */
 const railRoots = (keep) => state.agents.filter((a) => a.id === keep || visibleRoot(a))
   .sort((x, y) => (y.promptedAt ?? y.createdAt ?? "").localeCompare(x.promptedAt ?? x.createdAt ?? ""));
@@ -259,27 +258,26 @@ function conversationTitle(agentId) {
   return h("div", { class: "lane-title" }, button, name, failure);
 }
 
-/** 主会话在中央打开，任务会话在所属工作流的侧栏打开。 */
+/** 在中央打开会话；给了记录条目就定位到它。 */
 export function focusLane(agentId, entry) {
   const agent = agentOf(agentId);
   if (!agent || agent.archivedAt) return;
-  if (agent.workflowOwner) {
-    const root = state.agents.find(a => a.mainSessionId === agent.workflowOwner);
-    if (!root || root.archivedAt) return;
-    focusLane(root.id);
-    revealArtifacts(); selectTab("workflow"); showTask(agentId, entry);
-    return;
-  }
   closeSettings();
   if (!state.open.includes(agentId)) activateConversation(agentId);
   const lane = laneOf(agentId);
   lane.scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (entry) {
-    focusRequest(lane, entry);
-    return;
-  }
-  const target = state.tab === "workflow" && laneOf(state.referenceAgent);
-  if (target || state.referenceAgent === agentId) (target || lane).editor.el.focus();
+  if (entry) focusRequest(lane, entry);
+  else lane.editor.el.focus();
+}
+
+/** 定位到被点击的请求。开放的提问在输入区，审批和已经结束的请求在记录里。 */
+function focusRequest(lane, entry) {
+  const form = entry.kind === "question" && lane.querySelector(`.ask-panel[data-question="${CSS.escape(entry.questionId)}"]`);
+  const target = form || lane.querySelector(`.entry[data-id="${CSS.escape(entry.id)}"]`);
+  if (!target || target.hidden) return;
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 function activateConversation(agentId) {
@@ -299,14 +297,8 @@ function leaveConversation(agentId) {
 }
 
 const pendingEditors = new Map();
-/** 任务节点的对话，开在工作流标签下方。readonly：只能查看时的说明文字（节点已被新版本删掉，或在看历史版本）。 */
-export const openTaskLane = (id, panel, readonly) => openLane(id, panel, readonly);
-function openLane(agentId, panel, readonly) {
+function openLane(agentId) {
   const send = async () => {
-    if (readonly) return;
-    const node = panel && currentFlow()?.nodes.find(n => n.agentId === agentId);
-    // 默认作用于当前：节点的消息作用于它当前的工作；主会话有正在运行的工作流时，作用于这个工作流（及其中的智能体）。
-    const target = panel ? node?.target : currentFlow()?.version ? "workflow" : undefined;
     try { await editor.ready(); } catch { return; }
     const content = editor.read();
     if (!content.length) return;
@@ -315,7 +307,7 @@ function openLane(agentId, panel, readonly) {
     // /clear 是 xsb 自己的命令，不交给后端：由中枢换一个新的后端会话，对哪种后端都一样。
     if (content.length === 1 && content[0].type === "text" && content[0].text.trim() === "/clear") return xsb.clear(agentId);
     try {
-      await xsb.send(agentId, content, target);
+      await xsb.send(agentId, content);
     }
     catch (e) {
       const current = laneOf(agentId)?.editor ?? editor;
@@ -332,7 +324,7 @@ function openLane(agentId, panel, readonly) {
     });
   };
   // 一个按钮管两件事：输入框里有内容就是发送；没有内容而智能体在工作，就是停止。
-  const press = () => (readonly ? undefined : lane.dataset.action === "stop" ? xsb.cancel(agentId) : send());
+  const press = () => (lane.dataset.action === "stop" ? xsb.cancel(agentId) : send());
   let key = draftKey(state.workspace.id ?? state.workspace.path, agentOf(agentId));
   let editor = pendingEditors.get(key);
   if (!editor) {
@@ -344,33 +336,32 @@ function openLane(agentId, panel, readonly) {
     }, dropPageAnnotations);
     editor.restore(loadDraft(key));
   }
-  editor.el.onfocus = () => {
-    setReferenceTarget(agentId);
-  };
   const capabilities = composerCapabilities(editor);
-  const background = backgroundBar(agentId, !!readonly);
+  const background = backgroundBar(agentId);
+  const plan = planBar((href, container) => followContentLink(href, container, agentId));
+  plan.update(state.plans[agentId]);
   const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
-    !panel && !readonly && !agentOf(agentId).conversed);
-  // 主会话可以换后端（任务节点的后端由工作流决定）。
-  const picker = panel ? null : backendPicker(agentId, () => controls.discover(true));
+    !agentOf(agentId).conversed);
+  const picker = backendPicker(agentId, () => controls.discover(true));
 
   const lane = h("section", { class: "lane", "data-agent": agentId, "data-session": agentOf(agentId).mainSessionId },
     h("header", { class: "bar lane-head" },
-      panel ? h("span", { class: "lane-avatar" })
-        : h("button", { class: "lane-avatar", type: "button", title: t("lane.icon"), "aria-label": t("lane.icon"), "aria-haspopup": "dialog", onclick: (e) => pickIcon(agentId, e.currentTarget) }),
-      panel ? h("strong", {}) : conversationTitle(agentId), h("span", { class: "lane-backend" }),
+      h("button", { class: "lane-avatar", type: "button", title: t("lane.icon"), "aria-label": t("lane.icon"), "aria-haspopup": "dialog", onclick: (e) => pickIcon(agentId, e.currentTarget) }),
+      conversationTitle(agentId), h("span", { class: "lane-backend" }),
       h("span", { class: "lane-state" }, h("i", { class: "state" }), h("span", {})),
-      h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, hidden:!!panel, onclick: () => {closeLane(agentId); renderSide();} })),
+      h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, onclick: () => {closeLane(agentId); renderSide();} })),
     transcriptBody(agentId),
+    plan.el,
     background.el,
     h("div", { class: "composer" },
       editor.tray, editor.el, editor.error,
       h("div", { class: "composer-row" },
-        picker?.el, controls.el, controls.usage, h("button", { class: "send", onclick: press }))));
+        picker.el, controls.el, controls.usage, h("button", { class: "send", onclick: press }))));
   lane.picker = picker;
   lane.editor = editor;
   lane.controls = controls;
   lane.background = background;
+  lane.plan = plan;
   lane.capabilities = capabilities;
   lane.send = send;
   lane.saveDraft = () => saveDraft(key, editor.snapshot());
@@ -382,17 +373,10 @@ function openLane(agentId, panel, readonly) {
     key = next;
     editor.restore(loadDraft(key));
   };
-
-  // 只能查看：不给输入框和停止按钮，换成一行说明。
-  if (readonly) {
-    lane.dataset.readonly = readonly;
-    lane.querySelector(".composer").after(h("p", { class: "lane-readonly", role: "note" }, h("span", { html: ICON.info }), readonly));
-  }
-  (panel ?? $("#lanes")).append(lane);
-  if (!panel) state.open.push(agentId);
+  $("#lanes").append(lane);
+  state.open.push(agentId);
   mountTranscript(lane, agentId);
   syncAsk(agentId);
-  if (!panel) syncWorkflowRequests();
   syncLane(agentId);
   renderRail();
   const scroller = lane.querySelector(".transcript");
@@ -495,14 +479,11 @@ function showHistory(agentId, page) {
     scroller.scrollTop = followLatest ? scroller.scrollHeight : top + scroller.scrollHeight - height;
     if (page.deferred) void loadHistory(agentId);
   }
-  if (agent.workflowOwner === rootSession()) syncWorkflowRequests();
 }
 
 function closeLane(agentId, switching = false) {
   if (state.open.includes(agentId)) {
     rememberSide();
-    $("#task-conversation .lane")?.saveDraft();
-    $("#task-conversation").replaceChildren();
   }
   laneOf(agentId)?.saveDraft();
   laneOf(agentId)?.remove();
@@ -520,7 +501,7 @@ function syncLane(agentId) {
   const { state: s, name, backend } = agentOf(agentId);
   lane.dataset.state = s;
   lane.capabilities?.refresh(t(s === "idle" ? "lane.placeholder" : "lane.placeholder.busy"));
-  lane.picker?.update();
+  lane.picker.update();
   fill(lane.querySelector(".lane-avatar"), avatarImage(agentOf(agentId)));
   lane.querySelector(".lane-head strong").textContent = name;
   const titleButton = lane.querySelector(".lane-title-button");
@@ -538,7 +519,7 @@ function syncLane(agentId) {
   syncActivity(lane);
 }
 
-/** 当前 turn 的状态跟随对话光标，主对话和节点对话分别计时。 */
+/** 当前 turn 的状态跟随对话光标，每个对话分别计时。 */
 function syncActivity(lane) {
   const hint = lane?.turnMarkers?.activity;
   if (!hint) return;
@@ -583,20 +564,7 @@ function upsertEntry(agentId, entry) {
 /** 输入框上方的表单分别绑定各自的 ACP 请求。 */
 function syncAsk(agentId) {
   const lane = laneOf(agentId);
-  if (lane && !lane.dataset.readonly) syncAskPanel(lane, state.transcripts[agentId] ?? [], (answer) => xsb.answerQuestion(agentId, answer));
-}
-
-function syncWorkflowRequests() {
-  const root = state.open[0];
-  const lane = root && laneOf(root);
-  if (!lane) return;
-  const requests = pendingWorkflowRequests();
-  const scroller = lane.querySelector(".transcript");
-  const pinned = pinnedToBottom(scroller);
-  const height = scroller.clientHeight;
-  syncWorkflowAttentionCards(lane, requests, ({ agentId, entry }) => focusLane(agentId, entry));
-  if (pinned && scroller.clientHeight !== height) scroller.scrollTop = scroller.scrollHeight;
-  if (state.tab === "workflow") syncWorkflowAttention(requests);
+  if (lane) syncAskPanel(lane, state.transcripts[agentId] ?? [], (answer) => xsb.answerQuestion(agentId, answer));
 }
 
 /** 工具卡的状态文字：回合结束后仍在跑的是“后台运行”；没报结果就离开后台列表的不算成功也不算失败。 */
@@ -739,7 +707,7 @@ export function rememberPosition() {
   if (tab) tab.scroll = scroll;
 }
 const artifactBrowser = createArtifactBrowser(showArtifact, nameOf, referenceArtifact, referenceTitle);
-// The list includes successful file edits and the local files linked in workflow deliveries.
+// The list includes successful file edits.
 let fileList = null;
 async function loadFileList(owner) {
   const previousFiles = fileList?.owner === owner ? fileList.files : null;
@@ -832,17 +800,7 @@ export async function renderArtifact(force = false) {
   if (state.tab === "catalog" && owner && (fileList?.owner !== owner || (fileList.dirty && !fileList.pending))) void loadFileList(owner);
   const items = fileList?.owner === owner ? fileList?.files ?? [] : [];
   artifactBrowser.update(items, state.artifactId);
-  const tasks = (currentFlow()?.nodes ?? []).filter(n => n.sessionId && agentOf(n.agentId));
-  const destination = $("#reference-destination");
-  destination.hidden = !!artifact?.missing || (!items.length && !artifact) || !tasks.length;
-  $("#artifact-references").hidden = $("#file-reference").hidden && destination.hidden;
-  if (!destination.hidden) {
-    const select = destination.querySelector("select");
-    fill(select, h("option", { value: state.open[0] }, t("artifact.mainComposer")),
-      ...tasks.map(n => h("option", { value: n.agentId }, n.name)));
-    select.value = referenceTarget();
-    select.onchange = () => setReferenceTarget(select.value);
-  }
+  $("#artifact-references").hidden = $("#file-reference").hidden;
   if (!(artifact?.kind === "html" && state.mode === "preview")) closeEmbedded();
 
   if (!artifact) {
@@ -981,67 +939,38 @@ $("#new-agent").onclick = () => newSession().catch((e) => fill($("#blank"), h("p
 export const rootSession = () => agentOf(state.open[0])?.mainSessionId;
 function belongsHere(artifact) {
   const root = rootSession(), agent = agentOf(artifact.agentId);
-  return !!root && (artifact.sessionIds?.includes(root) || (agent?.workflowOwner ?? agent?.mainSessionId) === root);
+  return !!root && (artifact.sessionIds?.includes(root) || agent?.mainSessionId === root);
 }
-function referenceTarget() {
-  return currentFlow()?.nodes.some(n => n.sessionId && n.agentId === state.referenceAgent && agentOf(n.agentId)) ? state.referenceAgent : state.open[0];
-}
-function setReferenceTarget(id) {
-  state.referenceAgent = id;
-  $("#reference-destination select").value = referenceTarget();
-  const title = referenceTitle();
-  $("#file-reference").title = title;
-  document.querySelectorAll(".reference-action").forEach(b => { b.title = title; b.setAttribute("aria-label", [b.textContent, b.dataset.name, title].join(" · ")); });
-}
-function referenceTitle() { return t("artifact.referenceTo", { name: nameOf(referenceTarget()) ?? "" }); }
+function referenceTitle() { return t("artifact.referenceTo", { name: nameOf(state.open[0]) ?? "" }); }
 function referenceArtifact(artifact) {
   if (!artifact || !belongsHere(artifact)) return;
-  const id = referenceTarget();
-  if (id !== state.open[0]) { selectTab("workflow"); showTask(id); }
-  else { document.body.classList.remove("artifact-focused", "artifact-expanded"); }
-  laneOf(id)?.editor.insert([{ type: "resource_link", name: artifact.name, uri: artifact.fileUri }]);
+  document.body.classList.remove("artifact-focused", "artifact-expanded");
+  laneOf(state.open[0])?.editor.insert([{ type: "resource_link", name: artifact.name, uri: artifact.fileUri }]);
 }
 $("#file-reference").onclick = () => referenceArtifact(artifactOf(state.artifactId));
 
 function sideKey(sessionId = rootSession()) { return "xsb.side:" + JSON.stringify([state.workspace?.id ?? state.workspace?.path, sessionId]); }
-function showNewWorkflow(flow, version) {
-  const panel = { viewing: version, collapsed: false };
-  if (flow.sessionId === rootSession()) {
-    restoreWorkflowPanel(flow, { ...workflowPanelState(flow), ...panel });
-    revealArtifacts();
-    selectTab("workflow");
-  } else {
-    // Show the new graph when its conversation is opened.
-    const key = sideKey(flow.sessionId), saved = recall(key) ?? {};
-    remember(key, { ...saved, tab: "workflow", workflowTab: true, flow: { ...saved.flow, ...panel }, revealWorkflow: true });
-  }
-}
 function rememberSide() {
   if (!rootSession()) return;
   rememberPosition();
   remember(sideKey(), {
-    tab: state.tab, tabs: state.artifactTabs, workflowTab: state.workflowTab, catalogTab: state.catalogTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
-    scroll: catalogScroll, target: state.referenceAgent, flow: workflowPanelState(currentFlow()),
+    tab: state.tab, tabs: state.artifactTabs, catalogTab: state.catalogTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
+    scroll: catalogScroll,
   });
 }
 function restoreSide() {
   closeEmbedded(); artifactRender++; artifactView = null;
   const saved = recall(sideKey()) ?? {};
   state.artifactTabs = (saved.tabs ?? []).filter(tab => { const a = artifactOf(tab.artifactId); return a && belongsHere(a); });
-  state.referenceAgent = agentOf(saved.target) ? saved.target : state.open[0];
-  restoreWorkflowPanel(currentFlow(), saved.flow);
   state.artifactId = null; state.listing = true;
   catalogScroll = saved.scroll ?? 0;
   artifactBrowser.restore(saved.filters);
-  const hasFlow = !!(currentFlow()?.version || currentFlow()?.candidate);
-  state.workflowTab = saved.workflowTab ?? (saved.tab === undefined && hasFlow);
   state.catalogTab = !!saved.catalogTab;
   state.tabOrder = saved.tabOrder ?? [];
-  state.tab = saved.tab === undefined && hasFlow ? "workflow" : saved.tab ?? null;
-  const open = state.tab === "workflow" ? state.workflowTab : state.tab === "catalog" ? state.catalogTab
+  state.tab = saved.tab ?? null;
+  const open = state.tab === "catalog" ? state.catalogTab
     : state.artifactTabs.some(t => t.id === state.tab) || sessionPages().some(p => p.id === state.tab);
   if (!open) state.tab = null;
-  if (state.tab === "workflow" && (saved.revealWorkflow || saved.tab === undefined)) revealArtifacts();
   renderSide();
   refreshPreview();
   if (state.tab === "catalog") $("#artifact-body").scrollTop = catalogScroll;
@@ -1070,7 +999,6 @@ $("#artifact-modes").onclick = (e) => {
 };
 
 bindArtifactResize($("#divider"));
-bindWorkflowResize($("#flow-divider"), $("#flow-map"));
 
 // ⌘1…⌘9：打开并聚焦第 n 个 Agent 的输入框
 window.onkeydown = (e) => {
@@ -1105,13 +1033,7 @@ export function onAgent(agent) {
   }
   renderRail();
   if (agent.archivedAt !== previous?.archivedAt || agent.archivedAt && agent.name !== previous?.name) refreshArchiveSettings();
-  if (agent.workflowOwner && (!previous || agent.name !== previous.name || agent.mainSessionId !== previous.mainSessionId)) refreshArchiveSettings(agent.workflowOwner);
   syncLane(agent.id);
-  if (agent.workflowOwner && agent.workflowOwner === rootSession() &&
-      (previous?.mainSessionId !== agent.mainSessionId || previous?.retired !== agent.retired)) {
-    if (state.tab === "workflow") renderWorkflow(currentFlow());
-    syncWorkflowRequests();
-  }
 }
 /**
  * 网页批注和输入框联动：确认的批注（一份完整快照）进这个网页所属会话输入框的附件栏，下次发送时跟着发出；
@@ -1135,23 +1057,7 @@ function onAnnotationsRemoved({ sessionId, ids }) {
 }
 xsb.on((event) => {
   if (event.controls) laneOf(event.agentId)?.controls.update(event.controls);
-  else if (event.workflow) {
-    const flow = event.workflow, prior = state.workflows[flow.sessionId];
-    if (fileList?.owner === flow.sessionId) fileList.dirty = true;
-    state.workflows[flow.sessionId] = flow;
-    // Adopting a candidate already shown and reporting node progress keep the user's selected tab.
-    const candidate = flow.candidate?.version, previousCandidate = prior?.candidate?.version;
-    let newVersion;
-    if (candidate && candidate !== previousCandidate) newVersion = candidate;
-    else if (flow.version !== prior?.version && flow.version !== previousCandidate) newVersion = flow.version;
-    if (newVersion) showNewWorkflow(flow, newVersion);
-    if (currentFlow() === flow) {
-      if (!newVersion) renderSide();
-      if (state.open[0]) syncLane(state.open[0]);
-      for (const n of flow.nodes) if (n.agentId) syncLane(n.agentId);
-      syncWorkflowRequests();
-    }
-  } else if (event.agent) onAgent(event.agent);
+  else if (event.agent) onAgent(event.agent);
   else if (typeof event.autoArchive === "boolean") {
     state.autoArchive = event.autoArchive;
     refreshArchiveSettings();
@@ -1162,11 +1068,7 @@ xsb.on((event) => {
     leaveConversation(event.removedAgent);
     state.agents = state.agents.filter((a) => a.id !== event.removedAgent);
     renderRail();
-    if (removed?.archivedAt || removed?.workflowOwner) refreshArchiveSettings(removed.workflowOwner);
-    if (removed?.workflowOwner && removed.workflowOwner === rootSession()) {
-      if (state.tab === "workflow") renderWorkflow(currentFlow());
-      syncWorkflowRequests();
-    }
+    if (removed?.archivedAt) refreshArchiveSettings();
   }
   else if (event.task) { upsert(state.tasks, event.task); renderRail(); }
   else if (event.filesChanged) {
@@ -1189,7 +1091,7 @@ xsb.on((event) => {
   else if (event.showAgent) {
     const agent = agentOf(event.showAgent);
     if (!agent) return;
-    if (!agent.workflowOwner && document.body.matches(".artifact-focused, .artifact-expanded")) {
+    if (document.body.matches(".artifact-focused, .artifact-expanded")) {
       document.body.classList.remove("artifact-focused", "artifact-expanded");
       renderSide();
     }
@@ -1200,6 +1102,10 @@ xsb.on((event) => {
   else if (event.openSettings) showSettings();
   else if (event.closeTabOrWindow) closeTabOrWindow(event.pageId);
   else if (event.workspaceChanged) { closeSettings(); start(); }
+  else if (event.plans) {
+    if (event.plans.length) state.plans[event.agentId] = event.plans; else delete state.plans[event.agentId];
+    laneOf(event.agentId)?.plan.update(event.plans);
+  }
   else if ("activity" in event) {
     if (event.activity) state.activities[event.agentId] = event.activity; else delete state.activities[event.agentId];
     syncActivity(laneOf(event.agentId));
@@ -1215,19 +1121,17 @@ xsb.on((event) => {
     lane?.querySelector(`.entry[data-id="${CSS.escape(event.removedEntry)}"]`)?.remove();
     lane?.turnMarkers.sync();
     syncAsk(event.agentId);
-    if (agentOf(event.agentId)?.workflowOwner === rootSession()) syncWorkflowRequests();
   }
   else if (event.entry) {
     upsert(state.transcripts[event.agentId] ??= [], event.entry);
     upsertEntry(event.agentId, event.entry);
-    if (["permission", "question"].includes(event.entry.kind) && agentOf(event.agentId)?.workflowOwner === rootSession()) syncWorkflowRequests();
   }
 });
 
 /** 读一次快照并画出整个窗口。打开工作区之后再调用一次。 */
 export async function start() {
   rememberSide();
-  Object.assign(state, { activities: {}, workflows:{}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, workflowTab: false, catalogTab: false, tabOrder: [], artifactTabs: [] });
+  Object.assign(state, { activities: {}, plans: {}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, catalogTab: false, tabOrder: [], artifactTabs: [] });
   catalogScroll = 0;
   $("#artifact-body").scrollTop = 0;
   fileList = null;
@@ -1244,7 +1148,6 @@ export async function start() {
   const activeId = recall("xsb.active:" + (state.workspace.id ?? state.workspace.path));
   const roots = railRoots();
   const first = roots.find(a => a.id === activeId) ?? roots[0];
-  $("#task-conversation").replaceChildren();
   if (first) openLane(first.id);
   // 首次使用：直接给一个可以说话的会话，不用先新建。
   else if (!state.agents.some(a => a.archivedAt)) void newSession().catch(() => {});

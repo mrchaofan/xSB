@@ -6,7 +6,6 @@ import test from "node:test";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
 import { ops } from "../src/state.ts";
-import { empty } from "../src/workflow-state.ts";
 
 const day = 86_400_000;
 function setup(t: test.TestContext) {
@@ -53,30 +52,24 @@ test("over seven full days archives old conversations; disabling, restoring and 
   assert.equal(restarted.agent(id).archivedAt, new Date(start + 15 * day + 1).toISOString());
 });
 
-test("old records use message timestamps, including workflow nodes, and ignore title or settings updates", t => {
+test("old records use message timestamps and ignore title or settings updates", t => {
   const { hub } = setup(t);
   const earlier = new Date("2025-01-01T00:00:00Z").getTime();
   t.mock.timers.enable({ apis: ["Date"], now: earlier });
-  const root = hub.createConversation(), quiet = hub.createConversation();
-  const child = hub.createConversation("claude", "Task", {
-    owner: root.id, node: "Task", bind: () => ops.workflow(empty(root.id)),
-  });
+  const talked = hub.createConversation(), quiet = hub.createConversation();
   t.mock.timers.setTime(earlier + 10 * day);
-  child.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task finished." } });
+  talked.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task finished." } });
   quiet.save({ title: "Recently renamed", selectedConfig: { model: "new" } });
   quiet.emit({ sessionUpdate: "session_info_update", title: "Recently renamed" });
   const scanned = t.mock.method(hub.state.store, "readBackwardEntries");
   hub.archive.sweep();
-  assert.equal(hub.agent(root.agentId).archivedAt, undefined);
+  assert.equal(hub.agent(talked.agentId).archivedAt, undefined);
   assert.ok(hub.agent(quiet.agentId).archivedAt);
   const calls = scanned.mock.callCount();
   hub.archive.sweep();
   assert.equal(scanned.mock.callCount(), calls, "unchanged logs are not reparsed");
   hub.archive.sweep(earlier + 17 * day + 1);
-  assert.ok(hub.agent(root.agentId).archivedAt);
-  assert.equal(hub.archive.root(hub.agent(child.agentId))?.id, root.agentId);
-  assert.throws(() => hub.archive.update(child.agentId, true), /main conversation/);
-  assert.equal(hub.agent(child.agentId).archivedAt, undefined, "the root owns membership");
+  assert.ok(hub.agent(talked.agentId).archivedAt);
 });
 
 test("a workspace left open archives conversations when they cross the seven-day boundary", t => {
@@ -93,24 +86,23 @@ test("a workspace left open archives conversations when they cross the seven-day
   } finally { hub.archive.close(); }
 });
 
-test("a working child or a live background job keeps the root visible without interrupting it", t => {
+test("a working turn or a live background job keeps the conversation visible without interrupting it", t => {
   const { hub } = setup(t);
   const root = hub.createConversation();
-  const child = hub.createConversation("claude", "Task", { owner: root.id, node: "Task", bind: () => ops.workflow(empty(root.id)) });
   let working = true;
-  Object.defineProperty(child, "busy", { get: () => working });
+  Object.defineProperty(root, "busy", { get: () => working });
   const dayEight = Date.now() + 8 * day;
   assert.throws(() => hub.archive.update(root.agentId, true), (e: any) => e.data?.reason === "archive_busy");
   hub.archive.sweep(dayEight);
   assert.equal(hub.agent(root.agentId).archivedAt, undefined);
   assert.ok(working);
   working = false;
-  const address = { agentId: child.agentId, sessionId: child.id };
-  const job = { id: "j", title: "async work", topic: "", instructions: "", initiator: { kind: "agent", agentId: child.agentId } as const,
+  const address = { agentId: root.agentId, sessionId: root.id };
+  const job = { id: "j", title: "async work", topic: "", instructions: "", initiator: { kind: "agent", agentId: root.agentId } as const,
     from: address, to: address, after: [], status: "running" as const, tool: { server: "s", name: "f", arguments: {} },
-    createdAt: child.rec.createdAt, updatedAt: child.rec.createdAt };
+    createdAt: root.rec.createdAt, updatedAt: root.rec.createdAt };
   hub.state.commit([ops.putTask(job)]);
-  assert.equal(hub.agentInfo(hub.agent(root.agentId), hub.archive.blockedRoots()).archiveBlocked, true);
+  assert.equal(hub.agentInfo(hub.agent(root.agentId), hub.archive.blockedAgents()).archiveBlocked, true);
   hub.archive.sweep(dayEight);
   assert.equal(hub.agent(root.agentId).archivedAt, undefined);
   hub.state.commit([ops.putTask({ ...job, status: "completed" })]);

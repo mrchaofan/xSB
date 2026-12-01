@@ -6,6 +6,7 @@ import "./i18n.js";      // 换上 page.html 里的静态文字
 import { showWeb } from "./page-slot.js";
 import { annotateButton, showAnnotateBar } from "./annotate.js";
 import { syncWindowColors } from "./preferences.js";
+import "./window-drag.js";
 
 let id;
 function sync(page) {

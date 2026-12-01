@@ -1,9 +1,10 @@
 // 网页在窗口里的位置。网页是主进程持有的原生视图（../src/pages.ts），盖在这个页面的上面，
 // 这里只给它留出地方：按 DOM 布局量出那块区域，告诉主进程把网页放过去（../src/page-host.ts），
-// 并把这块区域在页面里设成透明（mask-image 挖空），网页没跟上布局的那一帧也不会透出底下的界面。
+// 并把这块区域在页面里设成透明（mask 挖空），网页没跟上布局的那一帧也不会透出底下的界面。
 // 显示网页的地方有三处：右栏（pages.js）、HTML 制品的预览（app.js）、网页自己的窗口（page-window.js），同一时刻只有一处。
 //
-// 原生视图总在页面之上：模态对话框打开时，或页面里的浮层压到了这块区域，网页先让开（菜单在主进程的覆盖层里，见 menu.js）。
+// 网页平时在页面之上，可以操作；模态对话框打开时，或页面里的浮层压到了这块区域，网页沉到页面下面（under），
+// 透过挖空的地方显示，被对话框的遮罩一起压暗，不接收输入（../src/page-host.ts；菜单在主进程的覆盖层里，见 menu.js）。
 import { fill, h } from "./dom.js";
 import { t } from "./i18n.js";
 
@@ -39,7 +40,7 @@ function slot(id, element, focus) {
       lastRatio = devicePixelRatio;
       // 只在变了时改：这些改动本身也会被下面的观察者看到。
       document.body.classList.toggle("page-hole", !!bounds);
-      if (bounds) for (const [name, value] of Object.entries(bounds)) document.body.style.setProperty(`--page-${name}`, `${value}px`);
+      if (bounds) for (const name of ["x", "y", "width", "height"]) document.body.style.setProperty(`--page-${name}`, `${bounds[name]}px`);
       // 网页可能已经关了或移走了：那就没什么可摆的。
       void xsb.page(id, "bounds", bounds).catch(() => {});
     }
@@ -60,8 +61,8 @@ function slot(id, element, focus) {
     const rect = element.getBoundingClientRect();
     const x = Math.max(0, rect.left), y = Math.max(0, rect.top);
     const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
-    if (right <= x || bottom <= y || !element.getClientRects().length || covered(rect)) return tell(null);
-    tell({ x, y, width: right - x, height: bottom - y });
+    if (right <= x || bottom <= y || !element.getClientRects().length) return tell(null);
+    tell({ x, y, width: right - x, height: bottom - y, ...(covered(rect) && { under: true }) });
   };
   // 下一帧量；隐藏的窗口没有帧，再加一个定时器。
   const schedule = () => {

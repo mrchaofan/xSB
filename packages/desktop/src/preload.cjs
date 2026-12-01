@@ -7,7 +7,7 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 const METHODS = [
   "load", "pickFolder", "open", "newWindow", "closeWindow", "windowColors",
   "history", "showHistory", "send", "answerQuestion", "resend", "cancelMessage", "sendMessageNow", "cancel", "cancelBackground", "clear", "permit",
-  "composerState", "setComposerOption", "newSession", "renameConversation", "setAvatar", "setBackend", "migrate", "deleteConversation", "cleanUp", "conversationFiles", "stopWorkflow", "backends", "locateProgram", "cliConfig", "revealCliConfig", "installCli", "checkCli",
+  "composerState", "setComposerOption", "newSession", "renameConversation", "setAvatar", "setBackend", "migrate", "deleteConversation", "cleanUp", "conversationFiles", "backends", "locateProgram", "cliConfig", "revealCliConfig", "installCli", "checkCli",
   "arkStatus", "arkModels", "arkLogin", "arkCancelLogin", "arkBind",
   "openPage", "page", "pageWindow", "overlay", "overlayDone",
   "limitSettings", "setLimit", "projectLanguage", "setProjectLanguage",
@@ -30,5 +30,7 @@ contextBridge.exposeInMainWorld("xsb", {
   ...Object.fromEntries(METHODS.map((method) => [method, call(method)])),
   // Where a pasted or dropped file is on disk. Only the preload can ask; a page cannot read a File's path.
   pathOf: (file) => webUtils.getPathForFile(file),
+  // Moving the window by a part of its document that CSS marks draggable (renderer/window-drag.js, app-window.ts).
+  dragWindow: (phase, x, y) => ipcRenderer.send("xsb:drag", phase, x, y),
   on: (listener) => void ipcRenderer.on("xsb:event", (_event, event) => listener(event)),
 });

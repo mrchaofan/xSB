@@ -6,8 +6,7 @@
  * the WAL when there are several) and then applies the same records. What is
  * in memory is therefore always what a restart would rebuild.
  */
-import type { Flow } from "./workflow-state.ts";
-import type { Addr, AgentSpec, ContentBlock, McpServer, DeliveryPref, LedgerEntry, Origin, Question, Task } from "@xsb/protocol";
+import type { Addr, AgentSpec, ContentBlock, McpServer, DeliveryPref, LedgerEntry, Origin, Plan, Question, Task } from "@xsb/protocol";
 import type { Op, Record_, Store } from "@xsb/store";
 import { Paths } from "./paths.ts";
 import { addEdges } from "./task-graph.ts";
@@ -17,8 +16,6 @@ import path from "node:path";
 export type SessionRec = {
   id: string;
   agentId: string;
-  /** Exact standing prefix of a task conversation, pinned before its first backend bind. */
-  workflowPrompt?: string;
   /** The user renamed this conversation; backend-generated titles no longer replace it. */
   titleEdited?: boolean;
   /** The backend's own session id, once one exists. */
@@ -64,13 +61,14 @@ export type SessionRec = {
   completedCompactions?: { epoch: number; ids: string[] };
   /** Historical MCP question ID, cleared on startup after upgrade. */
   question?: string;
+  /** The plans the backend session shows now (`plan_update`), by planId, in the order they first came. */
+  plans?: Record<string, Plan>;
   /** Native ACP forms whose RPCs must be closed in history after a crash. Absent on pre-index sessions. */
   openForms?: Question[];
   /** Written before replacing a refused backend. Unacknowledged mail supplies the durable input. */
   contextRecovery?: { messageId: string; attempts: number };
   /** Successful user-selected ACP options survive a context renewal on the same backend. */
   clientMcp?: McpServer[];
-  workflowModel?: {configId:string; baseline?:string};
   selectedConfig?: Record<string, string>;
   /** Immutable handoff checkpoint. New checkpoints reference prior epochs instead of reloading all history. */
   contextCheckpoint?: string;
@@ -124,14 +122,6 @@ export type Gate = {
 };
 
 export type MailItem = {
-  /** Internal sender that owns the validity of this delivery, independent of its printable ID. */
-  provider?: string;
-  /** The service holding this mail until it explicitly releases it. */
-  heldBy?: string;
-  /** Pre-provider mailbox records. Normalized on read. */
-  workflowNotice?: boolean;
-  workflowHeld?: boolean;
-  invitation?: string;
   id: string;
   to: Addr;
   from: Origin;
@@ -164,7 +154,6 @@ export type TopicPeer = { count: number; lastAt: string };
 export const topicKey = (topic: string): string => topic.trim().toLowerCase();
 
 export const F = {
-  workflows: "conversations/workflows.jsonl",
   agents: "conversations/agents.jsonl",
   sessions: "conversations/sessions.jsonl",
   tasks: "conversations/tasks.jsonl",
@@ -175,7 +164,6 @@ export const F = {
 } as const;
 
 export const ops = {
-  workflow: (flow: Flow): Op => ({ file: F.workflows, rec: { flow } }),
   putAgent: (agent: AgentSpec): Op => ({ file: F.agents, rec: { op: "put", agent } }),
   removeAgent: (id: string): Op => ({ file: F.agents, rec: { op: "remove", id } }),
   putSession: (session: SessionRec): Op => ({ file: F.sessions, rec: { op: "put", session } }),
@@ -191,7 +179,6 @@ export const ops = {
 
 export class State {
   readonly store: Store;
-  workflows = new Map<string, Flow>();
   agents = new Map<string, AgentSpec>();
   sessions = new Map<string, SessionRec>();
   tasks = new Map<string, Task>();
@@ -218,7 +205,7 @@ export class State {
 
   private tables() {
     return { agents: this.agents, sessions: this.sessions, tasks: this.tasks, gates: this.gates, mail: this.mail,
-      ledger: this.ledger, workflows: this.workflows,
+      ledger: this.ledger,
       notes: this.notes, topics: this.topics, graph: this.graph, mainIds: this.mainIds };
   }
 
@@ -268,10 +255,9 @@ export class State {
       [F.gates]: [...this.gates.values()].map(gate => ({ op: "open", gate })),
       [F.mailbox]: [...this.mail.values()].map(item => ({ op: "enqueue", item, topicCounted: true })),
       [F.ledger]: [...this.ledger.values()].map(entry => ({ op: "mark", entry })),
-      [F.workflows]: [...this.workflows.values()].map(flow => ({ flow })),
       [F.topics]: [{ topics: [...this.topics].map(([id, topics]) => [id, [...topics].map(([key, entry]) => [key, { ...entry, peers: [...entry.peers] }])]) }],
     };
-    for (const [file, recs] of Object.entries(logs)) logs[file] = recs.map(rec => this.persisted({ file, rec }, true).rec);
+    for (const [file, recs] of Object.entries(logs)) logs[file] = recs.map(rec => this.persisted({ file, rec }).rec);
     this.store.compact(logs);
     this.writtenBytes = 0;
   }
@@ -298,9 +284,10 @@ export class State {
     try {
       this.store.recover();
       for (const rec of this.store.read(F.topics)) this.apply(F.topics, rec);
-      for (const file of [F.agents, F.sessions, F.tasks, F.gates, F.mailbox, F.ledger, F.workflows]) {
+      for (const file of [F.agents, F.sessions, F.tasks, F.gates, F.mailbox, F.ledger]) {
         for (const rec of this.store.read(file)) this.apply(file, rec);
       }
+      this.dropWorkflowRecords();
       for (const id of this.agents.keys()) {
         const file = Paths.memory(id);
         const recs = this.store.read(file);
@@ -316,8 +303,24 @@ export class State {
   }
 
   /**
-   * Forget agents for good (a deleted conversation, cleaned up): their agents, sessions, the workflows those sessions
-   * own, and their notes. Compact the remaining records. Tasks, mail and ledger entries stay.
+   * Projects from before the workflow feature was removed keep its task agents and the mail its service held. They
+   * are left out of the state: their records go with the next compaction, their files with the project.
+   */
+  private dropWorkflowRecords(): void {
+    const legacy = (value: object, ...keys: string[]) => keys.some(key => Object.hasOwn(value, key));
+    const agents = new Set([...this.agents.values()].filter(a => legacy(a, "workflowOwner")).map(a => a.id));
+    for (const id of agents) this.agents.delete(id);
+    for (const [id, session] of this.sessions) if (agents.has(session.agentId)) {
+      this.sessions.delete(id);
+      this.mainIds.delete(session.agentId);
+    }
+    for (const [id, item] of this.mail)
+      if (agents.has(item.to.agentId) || legacy(item, "provider", "heldBy", "workflowNotice", "workflowHeld")) this.mail.delete(id);
+  }
+
+  /**
+   * Forget agents for good (a deleted conversation, cleaned up): their agents, sessions and notes. Compact the
+   * remaining records. Tasks, mail and ledger entries stay.
    */
   forget(agentIds: Set<string>): void {
     const original = this.tables();
@@ -330,16 +333,12 @@ export class State {
         this.notes.delete(id);
         this.topics.delete(id);
       }
-      for (const id of sessions) {
-        this.sessions.delete(id);
-        this.workflows.delete(id);
-      }
+      for (const id of sessions) this.sessions.delete(id);
       this.compact();
     } catch (error) { Object.assign(this, original); throw error; }
   }
 
   commit(list: Op[]): void {
-    if (!this.transaction && list.filter(op => op.file === F.workflows).length > 1) return this.atomic(() => this.commit(list));
     const stored: Op[] = [];
     if (this.transaction) {
       for (const op of list) {
@@ -348,7 +347,6 @@ export class State {
         this.apply(op.file, op.rec);
       }
     } else {
-      // Most commits contain at most one workflow snapshot; encode against its committed predecessor.
       stored.push(...list.map(op => this.persisted(op)));
       this.store.tx(stored);
       for (const op of list) this.apply(op.file, op.rec);
@@ -356,26 +354,7 @@ export class State {
     if (!this.transaction) this.account(stored);
   }
 
-  private persisted(op: Op, snapshot = false): Op {
-    if (!snapshot && op.file === F.workflows && op.rec.flow) {
-      const flow: Flow = op.rec.flow, previous = this.workflows.get(flow.owner);
-      if (previous) {
-        const set: Record<string, unknown> = {}, remove: string[] = [], maps: Record<string, { set: Record<string, unknown>; remove: string[] }> = {};
-        for (const key of new Set([...Object.keys(previous), ...Object.keys(flow)])) {
-          const before = (previous as any)[key], after = (flow as any)[key];
-          if (["versions", "receipts", "instances"].includes(key)) {
-            const changed: Record<string, unknown> = {}, deleted: string[] = [];
-            for (const name of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
-              if (!Object.hasOwn(after ?? {}, name)) deleted.push(name);
-              else if (JSON.stringify(before?.[name]) !== JSON.stringify(after[name])) changed[name] = after[name];
-            }
-            if (deleted.length || Object.keys(changed).length) maps[key] = { set: changed, remove: deleted };
-          } else if (!Object.hasOwn(flow, key)) remove.push(key);
-          else if (JSON.stringify(before) !== JSON.stringify(after)) set[key] = after;
-        }
-        return { file: op.file, rec: { op: "patch", owner: flow.owner, set, remove, maps } };
-      }
-    }
+  private persisted(op: Op): Op {
     if (!this.paths) return op;
     if (op.file === F.agents && op.rec.agent) return { ...op, rec: { ...op.rec, agent: { ...op.rec.agent, workspace: this.paths.reference(op.rec.agent.workspace) } } };
     return op;
@@ -385,19 +364,6 @@ export class State {
     switch (file) {
       case F.topics:
         this.topics = new Map(rec.topics.map(([id, topics]: any) => [id, new Map(topics.map(([key, entry]: any) => [key, { ...entry, peers: new Map(entry.peers) }]))]));
-        return;
-      case F.workflows:
-        if (rec.op === "patch") {
-          const flow = structuredClone(this.workflows.get(rec.owner));
-          if (!flow) throw new Error(`Missing workflow snapshot for ${rec.owner}`);
-          Object.assign(flow, rec.set);
-          for (const key of rec.remove) delete (flow as any)[key];
-          for (const [key, change] of Object.entries(rec.maps) as [string, { set: Record<string, unknown>; remove: string[] }][]) {
-            const map = (flow as any)[key] = { ...(flow as any)[key], ...change.set };
-            for (const name of change.remove) delete map[name];
-          }
-          this.workflows.set(rec.owner, flow);
-        } else this.workflows.set(rec.flow.owner, rec.flow);
         return;
       case F.agents:
         if (rec.op === "put") this.agents.set(rec.agent.id, this.paths && (this.loading || typeof rec.agent.workspace !== "string") ? { ...rec.agent, workspace: this.paths.resolveStored(rec.agent.workspace) } : rec.agent);
@@ -419,13 +385,8 @@ export class State {
         return;
       case F.mailbox:
         if (rec.op === "enqueue") {
-          let item: MailItem = rec.item;
-          if ("workflowNotice" in item || "workflowHeld" in item) {
-            const { workflowNotice, workflowHeld, ...rest } = item;
-            item = { ...rest, ...(workflowNotice && { provider: "workflow" }), ...(workflowHeld && { heldBy: "workflow" }) };
-          }
-          this.mail.set(item.id, item);
-          if (!rec.topicCounted) this.recordTopic(item);
+          this.mail.set(rec.item.id, rec.item);
+          if (!rec.topicCounted) this.recordTopic(rec.item);
         } else this.mail.delete(rec.id);
         return;
       case F.ledger:

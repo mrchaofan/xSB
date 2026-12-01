@@ -16,6 +16,7 @@
  * window whose side panel it belongs to.
  */
 import { BrowserWindow, WebContentsView, session, shell } from "electron";
+import { AppWindow } from "./app-window.ts";
 import type { BrowserWindowConstructorOptions, LoadURLOptions, Rectangle, WebContents } from "electron";
 import { address } from "./address.ts";
 import type { PageView } from "./bridge.ts";
@@ -185,7 +186,7 @@ export class Pages {
   }
 
   /** Only the page's current host may place its view or request keyboard focus after layout. */
-  present(id: string, sender: WebContents, ...[op, value]: ["bounds", bounds?: Rectangle | null] | ["focus", focusContents?: boolean]): void {
+  present(id: string, sender: WebContents, ...[op, value]: ["bounds", bounds?: (Rectangle & { under?: boolean }) | null] | ["focus", focusContents?: boolean]): void {
     const page = this.pages.get(id);
     if (!page) return;
     const host = this.hostOf(page);
@@ -199,7 +200,7 @@ export class Pages {
     const lent = !!capturing && (!host.win.isVisible() || host.win.isMinimized());
     if (capturing && !lent) drawing.contentView.removeChildView(page.view);
     for (const other of this.hosts()) if (other !== host) other.remove(id);
-    host.place(this.shown(page), bounds, lent);
+    host.place(this.shown(page), bounds, lent, bounds.under === true);
   }
 
   /** The address bar and browser tools use the same validation and navigation. */
@@ -357,7 +358,7 @@ export class Pages {
   /** Move the page out of the side panel into a window. The page itself is not touched: it does not load again. */
   private detach(page: Page, background = false): void {
     if (page.window) return background ? page.window.win.showInactive() : page.window.win.show();
-    const window = new BrowserWindow({
+    const window = new AppWindow({
       show: false,
       width: 1000,
       height: 760,

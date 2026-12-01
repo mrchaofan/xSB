@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { app, BrowserWindow, ipcMain, nativeImage } from "electron";
+import { app, BaseWindow, BrowserWindow, ipcMain, nativeImage } from "electron";
 import type { WebContents, WebContentsView } from "electron";
 import { PageHost } from "../src/page-host.ts";
+import { AppWindow } from "../src/app-window.ts";
 import { Pages } from "../src/pages.ts";
 import { BrowserSession } from "../src/browser.ts";
 
@@ -85,7 +86,7 @@ const server = http.createServer((req, res) => {
     res.end(body);
   }
 });
-let host: BrowserWindow | undefined;
+let host: AppWindow | undefined;
 let pages: Pages | undefined;
 let browser: BrowserSession | undefined;
 async function main() {
@@ -107,9 +108,9 @@ contextBridge.exposeInMainWorld('xsb', {
   const hostUrl = new URL(`file://${html}`).href;
   const tabHtml = path.join(cwd, 'tabs.html');
   fs.writeFileSync(tabHtml, `<html><link rel="stylesheet" href="styles.css"><body style="margin:0;height:100vh;display:flex;flex-direction:column"><div id="hostEditor" contenteditable="true">Chat</div>
-<div id="tabs"></div><section class="side" id="side-workflow"><div id="taskEditor" contenteditable="true">Task</div></section><div id="side-launcher"></div><section class="side" id="side-artifacts"><input id="fileSearch"></section>
+<div id="tabs"></div><div id="side-launcher"></div><section class="side" id="side-artifacts"><input id="fileSearch"></section>
 <section class="side" id="side-web" style="position:relative;display:flex;flex:1;flex-direction:column"><header><button id="web-back"></button><button id="web-forward"></button><button id="web-reload"></button><button id="web-external"></button><button id="web-detach"></button><button id="web-annotate"></button><input id="web-url"></header><div id="web-annotate-bar" class="annotate-bar" hidden></div><main id="web-body" class="web-body"></main></section>
-<script>window.auditState = { pages: [], agents: [], artifacts: [], artifactTabs: [], tab: null, workflowTab: false, catalogTab: false };</script>
+<script>window.auditState = { pages: [], agents: [], artifacts: [], artifactTabs: [], tab: null, catalogTab: false };</script>
 <script type="module">
 import {onPage, onPageRemoved, selectTab} from './pages-audit.js';
 window.selectPage = selectTab;
@@ -136,7 +137,7 @@ xsb.on(event => {
   }
 });
 </script></body></html>`);
-  host = new BrowserWindow({ show: false, webPreferences: { preload } });
+  host = new AppWindow({ show: false, webPreferences: { preload } });
   const file = (name: string) => new URL(`file://${path.join(cwd, name)}`).href;
   const shell = { preload, overlayUrl: file('overlay.html'), editorUrl: file('annotation.html'), controlText: "智能体正在控制网页" };
   pages = new Pages(new PageHost(host, shell), { ...shell, pageWindowUrl: file('page.html'), toneOf: (sessionId) => sessionId === 'sa' ? 'claude' : 'default' });
@@ -154,10 +155,10 @@ xsb.on(event => {
   });
   await host.loadURL(hostUrl);
   // What a window shows, bottom to top: its views.
-  const views = (window: BrowserWindow) => window.contentView.children as WebContentsView[];
-  const pageViewIn = (window: BrowserWindow, id: string) => views(window).find((view) => view.webContents === pages!.contents(id));
-  const shown = (id: string) => BrowserWindow.getAllWindows().some((window) => !!pageViewIn(window, id));
-  const appView = (window: BrowserWindow, name: string) => views(window).find((view) => view.webContents.getURL().endsWith(name));
+  const views = (window: BaseWindow) => (window.contentView.children as WebContentsView[]).filter((view) => !(window instanceof AppWindow) || view !== window.document);
+  const pageViewIn = (window: BaseWindow, id: string) => views(window).find((view) => view.webContents === pages!.contents(id));
+  const shown = (id: string) => BaseWindow.getAllWindows().some((window) => !!pageViewIn(window, id));
+  const appView = (window: BaseWindow, name: string) => views(window).find((view) => view.webContents.getURL().endsWith(name));
   let context = { agentId: 'a', sessionId: 'sa', turnId: 'native-turn', active: true, turns: [{ id: 'native-turn', startedAt: Date.now() - 1 }] };
   const listeners = new Set<(state: any) => void>();
   const runtime = { snapshot: async () => context, watch: (fn: (state: any) => void) => { listeners.add(fn); fn(context); return () => listeners.delete(fn); }, close: () => listeners.clear() };
@@ -170,7 +171,7 @@ xsb.on(event => {
   async function checkTabPresentation() {
   // Check the production tab renderer independently of the shield/input fixture above.
   host.setContentSize(1120, 700);
-  await host.loadFile(tabHtml);
+  await host.webContents.loadFile(tabHtml);
   await until(async () => await host!.webContents.executeJavaScript('typeof window.selectPage === "function"'));
   await host.webContents.executeJavaScript(`window.auditState.pages = ${JSON.stringify(pages.list())}; window.selectPage(null); document.querySelector('#hostEditor').focus(); true`);
   browser = new BrowserSession(cwd, () => ({ pages: pages!, project: cwd }), runtime);
@@ -235,10 +236,11 @@ xsb.on(event => {
   assert.equal(selected.isFocused(), true, 'opening an agent tab preserves the focused page');
   assert.equal(shown(background.id), false);
 
-  // Pick a different tab through the modal. Its page receives focus after the modal closes.
+  // Pick a different tab through the modal. The page goes under the document while the modal is open; the page
+  // picked receives focus after the modal closes.
   host.webContents.focus();
   await host.webContents.executeJavaScript("document.querySelector('#tabs .tab-list + button').click()");
-  await until(() => !shown(agentPage.id));
+  await until(() => { const all = host!.contentView.children; return all.indexOf(pageViewIn(host!, agentPage.id)!) < all.indexOf(host!.document); });
   const index = pages.list().filter(p => p.sessionId === 'sa').findIndex(p => p.id === userPage.id);
   await host.webContents.executeJavaScript(`document.querySelectorAll('dialog .opened-tabs button')[${index}].click()`);
   await until(() => pages!.contents(userPage.id)!.isFocused(), 'user page selected from the modal gets the keyboard');
@@ -292,15 +294,11 @@ xsb.on(event => {
     assert.deepEqual(await pages!.contents(driven.id)!.executeJavaScript("[window.clicks, document.querySelector('#field').value, window.keys > 0]"), [1, 'agent text', true]);
   });
   console.log("PASS same-window agent click, type and Enter preserve the host window, WebContents and chat editor focus throughout");
-  await host.webContents.executeJavaScript("window.selectPage('workflow')");
-  await whileEditing(host.webContents, '#taskEditor', async () => {
-    await invoke('browser_open', { url });
-    assert.equal(await host!.webContents.executeJavaScript('window.auditState.tab'), 'workflow', 'agent tabs preserve the active task conversation');
-  });
   // The user edits the side panel while the agent clicks a link in a separate, drawn page.
+  await invoke('browser_open', { url });
   const popupOpener = pages.list().at(-1)!;
   await invoke('browser_select', { pageId: popupOpener.id, presentation: 'window' });
-  await until(() => BrowserWindow.getAllWindows().some(w => w !== host && !!pageViewIn(w, popupOpener.id)));
+  await until(() => BaseWindow.getAllWindows().some(w => w !== host && !!pageViewIn(w, popupOpener.id)));
   await host.webContents.executeJavaScript("window.selectPage('catalog')");
   await whileEditing(host.webContents, '#fileSearch', async () => {
     const snapshot = (await invoke('browser_snapshot')).content[0].text;
@@ -362,7 +360,7 @@ xsb.on(event => {
   if (event.webAnnotationsRemoved) editor.removeAnnotations(event.webAnnotationsRemoved.ids);
 });
 </script></body>`);
-    await host!.loadFile(composer);
+    await host!.webContents.loadFile(composer);
     const js = (expression: string) => host!.webContents.executeJavaScript(expression);
     await until(async () => await js("typeof window.draftNotes === 'function'"));
     const first = pages!.open(url, { sessionId: "sa" }), second = pages!.open(url, { sessionId: "sa" });
@@ -461,7 +459,7 @@ xsb.on(event => {
     return;
   }
   // The shield is a view of the window over the page's view, the same size.
-  const shieldIn = async (window: BrowserWindow) => {
+  const shieldIn = async (window: BaseWindow) => {
     const all = views(window), shield = all.find((view) => view.webContents.getURL().startsWith('data:text/html'));
     const page = all.find((view) => pages!.list().some((p) => pages!.contents(p.id) === view.webContents));
     if (!shield || !page || shield.webContents.isLoadingMainFrame()) return null;
@@ -472,6 +470,7 @@ xsb.on(event => {
   };
   const SHIELD = { label: '智能体正在控制网页', animation: 'control-breathe', covers: true, top: true, focused: false };
   const userTypes = async (key: string) => {
+    original.focus();
     await original.executeJavaScript("document.querySelector('#field').focus(); true");
     original.sendInputEvent({ type: 'keyDown', keyCode: key });
     original.sendInputEvent({ type: 'char', keyCode: key });
@@ -486,11 +485,20 @@ xsb.on(event => {
   await invoke("browser_navigate", { url });
   const original = pages.contents("p1")!;
   await until(() => shown('p1'));
+  // A dialog of the document goes over the page: the page goes under the document, where it stays placed and shows
+  // through the hole the document leaves (page-slot.js), then comes back on top when the dialog closes.
+  const order = () => { const all = host!.contentView.children; return all.indexOf(pageViewIn(host!, 'p1')!) - all.indexOf(host!.document); };
+  assert.ok(order() > 0, 'the page is over the document');
+  await host.webContents.executeJavaScript("window.cover = document.body.appendChild(document.createElement('dialog')); cover.showModal(); true");
+  await until(() => order() < 0);
+  assert.equal(await host.webContents.executeJavaScript("document.body.classList.contains('page-hole')"), true, 'the document leaves the page its hole');
+  await host.webContents.executeJavaScript("cover.close(); cover.remove(); true");
+  await until(() => order() > 0);
   // Control lasts the tool call only: the page is the user's again afterwards.
   assert.equal(pages.list()[0].controlling, false);
   await userTypes('A');
-  await pause(100);
-  assert.equal(await original.executeJavaScript("document.querySelector('#field').value"), 'A');
+  // A page in a hidden window handles input when its renderer gets to it.
+  await until(async () => (await original.executeJavaScript("document.querySelector('#field').value")) === 'A', "the user's typing reaches the page");
   await original.executeJavaScript("document.querySelector('#field').value = ''; true");
   // During a call (a slow load), a visible shield says so and user input is blocked.
   const slowCall = invoke("browser_navigate", { url: `${url}/later` });
@@ -689,7 +697,7 @@ xsb.on(event => {
   // Opening provenance controls focus: agent pages are background, user popups are foreground.
   assert.equal(pages.list().find((p) => p.id === "p1")!.background, true);
   assert.equal(pages.list().find((p) => p.id === "p2")!.background, false);
-  assert.equal(BrowserWindow.getAllWindows().length, 1, 'window.open must not create a BrowserWindow');
+  assert.equal(BaseWindow.getAllWindows().length, 1, 'window.open must not create a BrowserWindow');
   const snapshot = await invoke("browser_snapshot");
   assert.match(snapshot.content[0].text, /Popup page/);
   // The host is hidden: the page it shows is drawn in the screenshot window for the while, then goes back.
@@ -702,7 +710,7 @@ xsb.on(event => {
   const slot = pageViewIn(host, 'p2')!.getBounds();
   const resizedSlot = { x: 10, y: 20, width: 320, height: 240 };
   await pages.drawn('p2', async () => {
-    const capture = BrowserWindow.getAllWindows().find((win) => win !== host)!;
+    const capture = BaseWindow.getAllWindows().find((win) => win !== host)!;
     pages!.present('p2', host!.webContents, 'bounds', resizedSlot);
     assert.ok(pageViewIn(capture, 'p2'), 'a hidden window reporting new bounds leaves the screenshot in progress');
     assert.equal(pageViewIn(host!, 'p2'), undefined);
@@ -742,9 +750,9 @@ xsb.on(event => {
   await host.webContents.executeJavaScript("document.querySelector('#hostEditor').focus(); true");
   const drawn = pages.drawn.bind(pages);
   let screenshotScale = 1;
-  const checkDrawing = (focused: BrowserWindow) => {
+  const checkDrawing = (focused: BaseWindow) => {
     pages!.drawn = (id, draw) => drawn(id, async () => {
-      const drawing = BrowserWindow.getAllWindows().find((w) => w !== host && w !== focused)!;
+      const drawing = BaseWindow.getAllWindows().find((w) => w !== host && w !== focused)!;
       assert.ok(drawing && drawing.isVisible(), 'an unattached page is drawn in a separate visible window');
       assert.equal(drawing.isFocusable(), false);
       assert.equal(drawing.isFocused(), false);
@@ -763,7 +771,7 @@ xsb.on(event => {
   assert.equal(host.isFocused(), true, 'closing the screenshot window keeps the active window');
   assert.equal(await host.webContents.executeJavaScript("document.activeElement.id"), 'hostEditor');
   assert.ok(pageViewIn(host, 'p2'), 'the page shown stays shown');
-  assert.equal(BrowserWindow.getAllWindows().length, 1, 'the temporary screenshot window is cleaned up');
+  assert.equal(BaseWindow.getAllWindows().length, 1, 'the temporary screenshot window is cleaned up');
   assert.equal(shown('p1'), false);
   // The screenshot must also leave a different foreground window and its editor alone.
   const other = new BrowserWindow({ show: false });
@@ -783,7 +791,7 @@ xsb.on(event => {
   assert.equal(other.isFocused(), true, 'a failed screenshot also keeps the active window');
   assert.equal(shown('p1'), false, 'the page leaves the window after a failed screenshot');
   assert.equal(original.isDestroyed(), false);
-  assert.equal(BrowserWindow.getAllWindows().length, 2, 'a failed capture leaves no screenshot window');
+  assert.equal(BaseWindow.getAllWindows().length, 2, 'a failed capture leaves no screenshot window');
   other.destroy();
   host.show();
   host.focus();
@@ -853,7 +861,7 @@ xsb.on(event => {
   await invoke("browser_select", { pageId: "p2", presentation: "window" });
   assert.equal(pages.contents("p2"), child);
   await invoke("browser_screenshot");
-  const own = BrowserWindow.getAllWindows().find((w) => w !== host)!;
+  const own = BaseWindow.getAllWindows().find((w) => w !== host)!;
   assert.match(own.webContents.getURL(), /page\.html$/);
   pages.setAgentControl('p2', true);
   await until(async () => !!(await shieldIn(own)));
@@ -865,7 +873,7 @@ xsb.on(event => {
   await until(async () => !(await shieldIn(own)));
   await invoke("browser_select", { pageId: "p2", presentation: "panel" });
   await invoke("browser_screenshot");
-  assert.equal(BrowserWindow.getAllWindows().length, 1);
+  assert.equal(BaseWindow.getAllWindows().length, 1);
   await until(() => !!pageViewIn(host!, 'p2'));
   assert.equal(child.isDestroyed(), false, 'the page came back without loading again');
   assert.equal(child.getTitle(), 'Popup');
@@ -897,7 +905,7 @@ xsb.on(event => {
   assert.equal(direct[2].filename, "same (2).csv");
   await invoke("browser_open", { url, presentation: "window" });
   assert.equal(pages.list().find((p) => p.id === "p4")!.window, true);
-  assert.equal(BrowserWindow.getAllWindows().find((w) => w !== host)!.isFocused(), false, "the agent's window does not take the focus");
+  assert.equal(BaseWindow.getAllWindows().find((w) => w !== host)!.isFocused(), false, "the agent's window does not take the focus");
   await invoke("browser_screenshot");
   await invoke("browser_select", { pageId: "p4", presentation: "panel" });
   assert.equal(pages.list().find((p) => p.id === "p4")!.window, false);
@@ -945,7 +953,7 @@ xsb.on(event => {
   assert.equal(pages.list().find((p) => p.id === 'p6')!.agent, false);
   assert.equal(pages.list().find((p) => p.id === 'p6')!.background, false);
   assert.equal(pages.list().find((p) => p.id === 'p6')!.window, false);
-  assert.equal(BrowserWindow.getAllWindows().length, 1, 'user popups must also stay in tabs');
+  assert.equal(BaseWindow.getAllWindows().length, 1, 'user popups must also stay in tabs');
   // An empty popup that its opener writes into is a tab too.
   await original.executeJavaScript("window.written = window.open('about:blank'); window.written.document.write('<title>Written</title>'); true", true);
   await until(() => pages!.list().some((p) => p.id === 'p7'));
@@ -955,7 +963,7 @@ xsb.on(event => {
   await until(() => !pages!.contents('p7'));
   console.log("PASS page views, shield and editor layers, overlay menus, popups with their opener, downloads, screenshots and page windows");
   await checkTabPresentation();
-  // Production tears down the panel from the BrowserWindow's closed event. Include an
+  // Production tears down the panel from the window's closed event. Include an
   // outstanding menu and attached page so their cleanup runs after the native window closes.
   const children = pages.list().map((p) => pages!.contents(p.id)!);
   const closingMenu = pages.host.overlay.show({ kind: 'menu', x: 10, y: 10, items: [{ label: 'Close' }] }, host.webContents);

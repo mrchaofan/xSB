@@ -64,7 +64,7 @@ test("invalid consultation values and damaged settings cannot overwrite user con
   assert.equal(fs.readFileSync(paths.config, "utf8"), broken);
 });
 
-test("main and task agents get localized effective consultation guidance without interrupting active work", t => {
+test("conversations get localized effective consultation guidance without interrupting active work", t => {
   machine(t);
   const hub = new Hub(path.join(process.env.XSB_HOME!, "workspace"));
   const session = hub.createConversation("claude");
@@ -83,7 +83,6 @@ test("main and task agents get localized effective consultation guidance without
   hub.applyTools();
   assert.deepEqual(stopped, [session.agentId], "idle backend refreshes before further work");
   assert.match(hub.systemPromptFor(agent), /Current preference: enabled/);
-  assert.match(hub.systemPromptFor({ ...agent, workflowOwner: session.id, workflowNode: "Review" }), /Current preference: enabled/);
   setConsultation("project", false, hub.paths);
   saveProjectConfig(hub.paths, { ...loadProjectConfig(hub.paths), language: "zh-CN" });
   assert.match(hub.systemPromptFor(agent), /当前偏好：关闭/);

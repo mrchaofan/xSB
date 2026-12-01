@@ -24,51 +24,7 @@
     mainSessionId: "session-" + id,
   });
   const main = agent("main", L(label("短片制作", "Short film")));
-  main.archiveBlocked = true;
   const archived = { ...agent("locations", L(label("取景地备选", "Location shortlist"))), archivedAt: now(), conversed: true };
-  const worker = {
-    ...agent("art", L(label("定妆图", "Costume"))),
-    workflowOwner: main.mainSessionId,
-    workflowNode: "A",
-    state: "running",
-    currentTurnId: "art-preview",
-  };
-  // 上一版里的 draft 节点被新版删掉了：它的对话只能查看。
-  const dropped = { ...agent("draft", label("初稿", "Draft")), workflowOwner: main.mainSessionId, workflowNode: "draft", retired: true };
-  const flow = {
-    sessionId: main.mainSessionId,
-    history: [{
-      version: "film-0", retiredAt: new Date(Date.now() - 3600_000).toISOString(),
-      nodes: [
-        { name: "draft", kind: "task", status: "completed", paused: false, agentId: dropped.id, sessionId: dropped.mainSessionId, summary: "v1" },
-        { name: "A", kind: "task", status: "running", paused: false, agentId: "art", sessionId: "session-art" },
-        { name: "final", kind: "end", status: "waiting", paused: false },
-      ],
-      edges: [{ from: "draft", to: "A" }, { from: "A", to: "final" }],
-    }],
-    version: "film-1",
-    paused: false,
-    state: "running",
-    controls: { stop: true },
-    nodes: [
-      {
-        name: "A",
-        kind: "task",
-        status: "running",
-        paused: false,
-        controls: { stop: true },
-        agentId: worker.id,
-        sessionId: worker.mainSessionId,
-        target: "work-a",
-      },
-      { name: "review", kind: "task", status: "waiting", paused: false, controls: { stop: true } },
-      { name: "final", kind: "end", status: "waiting", paused: false },
-    ],
-    edges: [
-      { from: "A", to: "review" },
-      { from: "review", to: "final" },
-    ],
-  };
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const ark = { state: params.get("ark") ?? "ready", bindings: {} };
   const ARK_PLANS = [
@@ -108,7 +64,7 @@
     fileUri: new URL(name, `file://${workspace.path}/`).href, url: "data:text/plain,preview", updatedAt: now() });
   const data = {
     workspace,
-    agents: [main, worker, dropped, archived],
+    agents: [main, archived],
     autoArchive: true,
     artifacts: [art, file("poster", "poster.png", "image"), file("shots", "shots.json", "text"), file("cut", "cut.mp4", "video"), file("notes", "notes.xyz", "text")],
     backends: BACKENDS,
@@ -116,11 +72,8 @@
     history: {},
     activities: {},
     pages: [],
-    workflows: { [main.mainSessionId]: flow },
     transcripts: {
       main: [entry("output", label("定妆图完成后开始审片。", "Review starts after the costume design."))],
-      art: [{ ...entry("output", label("正在画红外套的定妆图。", "Drawing the red coat.")), run: { id: "preview-run", turnId: worker.currentTurnId } }],
-      draft: [entry("output", label("初稿已交付。", "The first draft is delivered."))],
       locations: [entry("output", label("外景可选车站或河岸。", "Possible locations include the station and the riverbank."))],
     },
   };
@@ -140,6 +93,14 @@
       { id: "session-main:bg-old", kind: "tool", turnId: null, title: label("压缩素材", "Compress footage"), status: "unknown", backgroundEnded: true },
       { id: "session-main:permission:bg", kind: "permission", turnId: null, background: true, detail: label("上传预告片到素材库", "Upload the trailer to the library") });
   }
+  // ?plan：主对话的后端显示一张待办清单（ACP v2 plan_update）。
+  data.plans = params.has("plan") ? { main: [{ type: "items", planId: "plan", entries: [
+    { content: label("读取剧本与分镜", "Read the script and storyboard"), status: "completed", priority: "medium" },
+    { content: label("生成定妆图", "Generate the costume design"), status: "completed", priority: "medium" },
+    { content: label("正在整理审片意见", "Collecting review notes"), status: "in_progress", priority: "medium" },
+    { content: label("导出预告片", "Export the trailer"), status: "pending", priority: "medium" },
+    { content: label("改用实景拍摄", "Switch to on-location shooting"), status: "cancelled", priority: "medium" },
+  ] }] } : {};
   let opened = !params.has("welcome");
   const put = (id, e) => {
     data.transcripts[id].push(e);
@@ -210,6 +171,7 @@
   window.xsb = {
     language,
     on: (fn) => listeners.add(fn),
+    dragWindow: () => {},
     load: async () =>
       structuredClone(opened ? data : { workspace: null, recent: [workspace], backends: BACKENDS }),
     open: async () => {
@@ -348,43 +310,16 @@
       if (!data.transcripts[id].some(e => e.pending && e.origin.turnId === turnId)) {
         delete a.currentTurnId;
         a.state = "idle";
-        a.archiveBlocked = data.workflows[a.mainSessionId]?.state === "running";
+        a.archiveBlocked = false;
         emit({ agent: a });
       }
     },
     async cancel(id) {
       const a = get(id);
-      const f = data.workflows[a.workflowOwner ?? a.mainSessionId];
-      if (f) await this.stopWorkflow(f.sessionId, f.version, a.workflowNode);
       delete a.currentTurnId;
       a.state = "idle";
       a.archiveBlocked = false;
       emit({ agent: a });
-    },
-    async stopWorkflow(id, version, node) {
-      const f = data.workflows[id];
-      if (!f || f.version !== version) throw Error("The active workflow has changed.");
-      if (node === undefined) {
-        f.paused = true;
-        f.state = "paused";
-        f.controls.stop = false;
-        const owner = data.agents.find(a => a.mainSessionId === id);
-        if (owner) { owner.archiveBlocked = owner.state !== "idle"; emit({ agent: owner }); }
-      }
-      for (const n of f.nodes) {
-        if (n.kind !== "task" || (node !== undefined && node !== n.name)) continue;
-        n.controls.stop = false;
-        if (node !== undefined) n.paused = true;
-        n.status = n.agentId ? "suspended" : "paused";
-        if (n.agentId) {
-          const a = get(n.agentId);
-          delete a.currentTurnId;
-          a.state = "idle";
-          emit({ agent: a });
-        }
-      }
-      emit({ workflow: f });
-      return structuredClone(f);
     },
     clear: async (id) =>
       put(id, { id: "m" + ++sequence, kind: "boundary", boundary: { kind: "cleared", handoff: false } }),

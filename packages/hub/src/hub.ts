@@ -3,10 +3,8 @@ import { Lifecycle } from "./lifecycle.ts";
 /**
  * The hub: the one long-running process of a project.
  *
- *   outside (editor, CLI) --ACP--> Client (acp-server.ts) ---------------------+
- *                                                                              +--> LiveSession --ACP--> Backend
- *   agent's tool call --MCP--> mcp.ts -> tools.ts -> Kernel --hooks--> Delivery +
- *                                                          \-hooks--> Jobs, Audit, the clients
+ *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> LiveSession --ACP--> Backend
+ *   Kernel --hooks--> Delivery (into sessions), Jobs, Audit, the clients
  *
  * This class is the composition root. It owns the registries (agents,
  * sessions, connected clients) and the two sockets, and wires the rest:
@@ -20,10 +18,7 @@ import { Lifecycle } from "./lifecycle.ts";
 import fs from "node:fs";
 import net from "node:net";
 import { Agents, Connection, Ledger, PluginPublication, RpcError, Tasks, failure, errorMessage } from "@xsb/protocol";
-import type { AgentInfo, AgentSpec, ContentBlock, Language, McpServer, OriginMeta } from "@xsb/protocol";
-import type { Op } from "@xsb/store";
-import { Workflows } from "./workflows.ts";
-import { nodeAgent } from "./workflow-agent.ts";
+import type { AgentInfo, AgentSpec, McpServer } from "@xsb/protocol";
 import { Store, atomicWrite, syncDirectory } from "@xsb/store";
 import { Client } from "./acp-server.ts";
 import { auditHook, auditReports } from "./audit.ts";
@@ -37,10 +32,10 @@ import { Hooks } from "./hooks.ts";
 import { Jobs } from "./jobs.ts";
 import { Kernel } from "./kernel.ts";
 import type { KernelHooks } from "./kernel.ts";
-import { serveMcp, WORKFLOW_SERVER } from "./mcp.ts";
 import { activePlugins, toolsKey } from "./plugins.ts";
-import { contextServer } from "./tool-context.ts";
+import { contextServer, serveToolContext } from "./tool-context.ts";
 import type { ContextOwner } from "./tool-context.ts";
+import { servePublications } from "./publications.ts";
 import type { Publisher } from "./publications.ts";
 import { randomBytes } from "node:crypto";
 import { Paths } from "./paths.ts";
@@ -54,35 +49,12 @@ import type { SessionUpdate } from "@xsb/protocol";
 import path from "node:path";
 import type { ToolOrigin } from "./prompts.ts";
 import { LiveSession } from "./session.ts";
-import type { Input, Turn, TurnEnd } from "./session.ts";
 import type { MailItem, SessionRec } from "./state.ts";
 import { State, conversed, ops, topicKey } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 /** How long deleting a conversation waits for its stopped turns to end: past a session's own 10 s stop timeout. */
 const DELETE_STOP_WAIT_MS = 15_000;
-
-/** Trusted Hub services that own session inputs. Input IDs are opaque to the queue. */
-export interface SessionProvider {
-  /** Identify host-supplied inputs intended for the model in this conversation. */
-  supplementalInput?(session: LiveSession, origin: OriginMeta, block?: ContentBlock, provider?: string): boolean;
-  /** The registration name is also the reserved MCP server name. */
-  toolServer?(session: LiveSession): McpServer;
-  /** Synchronously read committed state when an input owned by this provider is about to run. */
-  acceptsInput?(session: LiveSession, messageId: string): boolean;
-  inserted?(session: LiveSession, messageId: string): void;
-  /** Release any scope the provider attached to a user message that never reached the model. */
-  userInputDiscarded?(session: LiveSession, messageId: string): void;
-  /** Settle the provider's work in the same transaction as the turn's consumed mail and tasks. */
-  ended?(session: LiveSession, turn: Turn, end: TurnEnd): void;
-  available?(session: LiveSession): boolean;
-  instructions?(agent: AgentSpec, language: Language): string;
-  context?(session: LiveSession, turn: Turn): string | undefined;
-  userScope?(session: LiveSession, turn: Turn, input: Input): string | undefined;
-  /** Commit the context and scope this provider supplied, together with the input's real receipt. */
-  auditInsertion?(session: LiveSession, input: Input): void;
-  inheritSeen?(previous: Turn, next: Turn): void;
-}
 
 type PublicationGrant = { publisher: Publisher; origin: LiveSession; toolKey: string; bound: () => boolean };
 
@@ -91,7 +63,6 @@ export class Hub {
   readonly state: State;
   readonly live = new Map<string, LiveSession>();
   readonly clients = new Set<Client>();
-  readonly sessionProviders = new Map<string, SessionProvider>();
   readonly backends: BackendPool;
   readonly kernel: Kernel;
   readonly delivery: Delivery;
@@ -101,13 +72,10 @@ export class Hub {
   readonly elicitations: Elicitations;
   readonly lifecycle: Lifecycle;
   readonly urlElicitations: UrlElicitations;
-  readonly workflows: Workflows;
   /** Set by `shutdown`: turns that die with it stay unacknowledged and run again on the next start. */
   stopping = false;
 
   private servers: net.Server[] = [];
-  /** Bridge token -> session: how a tool call is known to come from that session. */
-  private bridgeTokens = new Map<string, LiveSession>();
   private contextTokens = new Map<string, ContextOwner>();
   private publicationTokens = new Map<string, PublicationGrant>();
   private mcpClients = new Set<Connection>();
@@ -146,9 +114,7 @@ export class Hub {
     });
     this.permissions = new Permissions(this);
     this.elicitations = new Elicitations(this);
-    this.workflows = new Workflows(this);
-    this.sessionProviders.set(WORKFLOW_SERVER, this.workflows);
-    hooks.on("acp.turn_changed", ({ sessionId }) => { this.workflows.runtimeChanged(sessionId); this.archive.refreshSoon(); });
+    hooks.on("acp.turn_changed", () => this.archive.refreshSoon());
     hooks.on("session.background_changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
     for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, this.titled(rec)));
@@ -183,7 +149,6 @@ export class Hub {
       });
     }
     this.elicitations.restart();
-    this.workflows.restart();
     await this.listen(this.paths.socket("acp"), (socket) => {
       const client = new Client(this, new Connection(socket, socket, "client"));
       this.clients.add(client);
@@ -193,13 +158,8 @@ export class Hub {
       const conn = new Connection(socket, socket, "mcp");
       this.mcpClients.add(conn);
       void conn.closed.then(() => this.mcpClients.delete(conn));
-      serveMcp(
-        this,
-        conn,
-        (token) => this.sessionProviders.get(WORKFLOW_SERVER) === this.workflows ? this.bridgeTokens.get(token) : undefined,
-        (token) => this.contextTokens.get(token),
-        (token) => this.publisher(token),
-      );
+      serveToolContext(this, conn, (token) => this.contextTokens.get(token));
+      servePublications(this, conn, (token) => this.publisher(token));
     });
     // Whoever stopped the last hub may have said that its unfinished work is not to be taken up again.
     if (fs.existsSync(this.paths.abandonMark)) {
@@ -250,7 +210,6 @@ export class Hub {
   storageFailed(error: unknown): Promise<void> {
     if (this.failedStorage) return this.failedStorage;
     this.stopping = true;
-    this.bridgeTokens.clear();
     this.contextTokens.clear();
     this.publicationTokens.clear();
     for (const conn of this.mcpClients) conn.close();
@@ -279,17 +238,16 @@ export class Hub {
     const turn = session?.current;
     return {
       ...agent,
-      ...(!agent.workflowOwner && !agent.archivedAt && (blocked?.has(agent.id) ?? this.archive.blockedHint(agent.id)) && { archiveBlocked: true }),
-      ...(rec?.title && !agent.workflowOwner && { name: rec.title }),
+      ...(!agent.archivedAt && (blocked?.has(agent.id) ?? this.archive.blockedHint(agent.id)) && { archiveBlocked: true }),
+      ...(rec?.title && { name: rec.title }),
       state,
       mainSessionId: rec?.id,
       ...(rec && conversed(rec) ? { conversed: true } : {}),
-      ...(rec?.promptedAt && !agent.workflowOwner ? { promptedAt: rec.promptedAt } : {}),
+      ...(rec?.promptedAt ? { promptedAt: rec.promptedAt } : {}),
       ...(asking ? { asking: true } : {}),
       ...(background ? { background } : {}),
       ...(backgroundAsking ? { backgroundAsking: true } : {}),
       ...(turn ? { currentTurnId: turn.id, turnProtected: turn.protected } : {}),
-      ...(agent.workflowOwner && this.workflows.retired(agent.id) ? { retired: true } : {}),
     };
   }
 
@@ -311,7 +269,7 @@ export class Hub {
       ...activePlugins(this.paths).map((t) => ({ ...t, from: "plugin" as const })),
       ...clientMcp.map((server) => ({ server, from: "client" as const })),
     ];
-    const seen = new Set([...this.sessionProviders].filter(([, provider]) => provider.toolServer).map(([name]) => name));
+    const seen = new Set<string>();
     return all.filter((t) => !seen.has(t.server.name) && seen.add(t.server.name));
   }
 
@@ -362,28 +320,18 @@ export class Hub {
   }
 
   systemPromptFor(agent: AgentSpec, clientMcp: McpServer[] = []): string {
-    const frozen = agent.workflowOwner ? this.state.mainSession(agent.id)?.workflowPrompt : undefined;
-    if (frozen !== undefined) return frozen;
-    // Task tool catalogs are supplied by MCP, not volatile names in the standing prefix.
-    const tools = agent.workflowOwner ? "" : this.toolServers(agent, clientMcp).map((t) => t.server.name).join("\n");
-    const language = projectLanguage(this.paths);
-    const instructions = [
-      !agent.workflowOwner && `Working directory: ${agent.workspace}.`,
-      this.instructions(agent.id),
-      tools,
-      ...Array.from(this.sessionProviders.values(), provider => provider.instructions?.(agent, language)),
-    ].filter(Boolean).join("\n\n");
-    return conversationPrompt(agent.name, language, instructions, consultationSettings(this.paths).effective);
+    const tools = this.toolServers(agent, clientMcp).map((t) => t.server.name).join("\n");
+    const instructions = [`Working directory: ${agent.workspace}.`, this.instructions(agent.id), tools].filter(Boolean).join("\n\n");
+    return conversationPrompt(agent.name, projectLanguage(this.paths), instructions, consultationSettings(this.paths).effective);
   }
 
   createConversation(
     backend = DEFAULT_BACKEND,
     title?: string,
-    task?: { owner: string; node: string; agent?: AgentSpec["workflowAgent"]; bind(agentId: string, sessionId: string): Op },
     clientMcp?: McpServer[],
     initial?: { agentId: string; migratedFrom: SessionRec["migratedFrom"]; update: SessionUpdate },
   ): LiveSession {
-    const id = initial?.agentId ?? newId(task ? "node" : "chat"),
+    const id = initial?.agentId ?? newId("chat"),
       sessionId = newId("ses");
     const spec: AgentSpec = {
       id,
@@ -393,7 +341,6 @@ export class Hub {
       backend,
       workspace: this.paths.project,
       createdAt: now(),
-      ...(task && { workflowOwner: task.owner, workflowNode: task.node, ...(task.agent && { workflowAgent: nodeAgent(task.agent) }) }),
     };
     this.backends.spec(spec);
     const rec: SessionRec = {
@@ -401,16 +348,15 @@ export class Hub {
       agentId: id,
       main: true,
       openForms: [],
-      clientMcp: task ? this.session(task.owner).clientMcp : clientMcp,
+      clientMcp,
       title: title?.trim() || undefined,
       ...(initial && { migratedFrom: initial.migratedFrom }),
-      ...(title?.trim() && !task ? { titleEdited: true } : {}),
+      ...(title?.trim() ? { titleEdited: true } : {}),
       conversed: false,
       createdAt: now(),
       updatedAt: now(),
     };
-    if (task) rec.workflowPrompt = this.systemPromptFor(spec, rec.clientMcp);
-    this.state.commit([ops.putAgent(spec), ops.putSession(rec), ...(task ? [task.bind(id, sessionId)] : []),
+    this.state.commit([ops.putAgent(spec), ops.putSession(rec),
       ...(initial ? [{ file: Paths.transcript(id, sessionId), rec: { ts: now(), update: initial.update } }] : [])]);
     const session = this.track(new LiveSession(this, rec));
     this.agentChanged(id);
@@ -419,11 +365,6 @@ export class Hub {
 
   agentChanged(agentId: string, blocked?: Set<string>): void {
     const agent = this.state.agents.get(agentId);
-    if (
-      agent?.workflowOwner &&
-      this.workflows.read(agent.workflowOwner).instances[agent.workflowNode!]?.agentId !== agent.id
-    )
-      return;
     if (agent) this.broadcast(Agents.update, { agent: this.agentInfo(agent, blocked) });
     if (!blocked) this.archive.refreshSoon();
   }
@@ -449,7 +390,7 @@ export class Hub {
   /**
    * Move a main conversation onto another backend (`Agents.migrate`): a new conversation on it, whose model reads the
    * frozen workspace snapshot of the old one. Its first message names that file. Only the
-   * main conversation moves: its workflows stay with it. The old conversation stays, as it was.
+   * main conversation moves. The old conversation stays, as it was.
    */
   migrate(agentId: string, backend: string): LiveSession {
     const agent = this.agent(agentId);
@@ -462,7 +403,7 @@ export class Hub {
     const record = conversationRecord(title, agent.backend, turnsSinceCleared(this.state.store, agentId, old.id), earlier);
     const nextId = newId("chat");
     const { ref } = contextRef(this.paths, nextId, record);
-    const created = this.createConversation(backend, title, undefined, undefined, {
+    const created = this.createConversation(backend, title, undefined, {
       agentId: nextId, migratedFrom: { agentId, sessionId: old.id, title, backend: agent.backend, ref, pending: true },
       update: { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: { kind: "migrated", backend, from: title, handoff: false } } } as SessionUpdate,
     });
@@ -470,54 +411,24 @@ export class Hub {
     return created;
   }
 
-  /** Deleted by the user: the conversation itself, or an agent of a deleted conversation's workflow. */
-  isDeleted(agent: AgentSpec): boolean {
-    if (agent.deleted) return true;
-    const owner = agent.workflowOwner && this.state.sessions.get(agent.workflowOwner)?.agentId;
-    return !!owner && !!this.state.agents.get(owner)?.deleted;
-  }
-
-  /** A main conversation and the agents of its workflow, retired ones too. */
-  private conversationAgents(agentId: string): AgentSpec[] {
-    const main = this.state.mainSession(agentId)?.id;
-    return [...this.state.agents.values()].filter((a) => a.id === agentId || (main && a.workflowOwner === main));
-  }
-
-  /** The live sessions of a main conversation and of its workflow's agents. */
-  private conversationSessions(agentId: string): LiveSession[] {
-    const members = new Set(this.conversationAgents(agentId).map((a) => a.id));
-    return [...this.live.values()].filter((s) => members.has(s.agentId));
-  }
-
   /**
-   * Delete a main conversation (`Agents.delete`). What of it is still working is stopped first, by the user's stop
-   * (its workflow's agents too, `Workflows.userStop`), and the deletion waits for every turn to end; work that will
-   * not end in time refuses the deletion. Its workflow is paused so no node starts again; input still queued for it
-   * goes with it. Its files stay until `purgeDeleted`.
+   * Delete a main conversation (`Agents.delete`). Its work is stopped first, by the user's stop, and the deletion waits
+   * for its turn to end; work that will not end in time refuses the deletion. Input still queued for it goes with it.
+   * Its files stay until `purgeDeleted`.
    */
   async deleteConversation(agentId: string): Promise<void> {
     const agent = this.agent(agentId);
-    if (agent.workflowOwner || agent.deleted) throw RpcError.notFound(`agent ${agentId}`);
-    const main = this.state.mainSession(agentId)?.id;
-    if (main && this.state.workflows.has(main)) {
-      try { this.workflows.control(main, "pause"); } catch { /* no graph running: nothing to pause */ }
-    }
+    if (agent.deleted) throw RpcError.notFound(`agent ${agentId}`);
     const deadline = Date.now() + DELETE_STOP_WAIT_MS;
-    let busy = this.conversationSessions(agentId).filter((s) => s.busy);
-    if (busy.length) {
-      const live = main && this.live.get(main);
-      if (live) this.workflows.userStop(live);
-    }
-    while (busy.length) {
+    const busy = () => [...this.live.values()].filter((s) => s.agentId === agentId && s.busy);
+    for (let working = busy(); working.length; working = busy()) {
       if (Date.now() > deadline) throw failure("conversation_busy", { agent: agent.name });
-      // A session the first stop did not reach (a retired workflow agent), or that took new work since: stop it too.
-      for (const s of busy) this.delivery.userStop(s);
-      await Promise.race([...busy.flatMap((s) => s.current ? [s.current.done.promise] : []), new Promise((r) => setTimeout(r, 100))]);
+      // A session that took new work since the last stop is stopped too.
+      for (const s of working) this.delivery.userStop(s);
+      await Promise.race([...working.flatMap((s) => s.current ? [s.current.done.promise] : []), new Promise((r) => setTimeout(r, 100))]);
       if (this.agent(agentId).deleted) return;
-      busy = this.conversationSessions(agentId).filter((s) => s.busy);
     }
-    const members = this.conversationAgents(agentId);
-    const sessions = new Set([...this.state.sessions.values()].filter((s) => members.some((a) => a.id === s.agentId)).map((s) => s.id));
+    const sessions = new Set([...this.state.sessions.values()].filter((s) => s.agentId === agentId).map((s) => s.id));
     const queued = [...this.state.mail.values()].filter((m) => sessions.has(m.to.sessionId)).map((m) => ops.ack(m.id));
     this.state.commit([...queued, ops.putAgent({ ...this.agent(agentId), deleted: now() })]);
     for (const id of sessions) {
@@ -525,10 +436,8 @@ export class Hub {
       if (session) this.elicitations.cancel(session);
       this.revokePublications(id);
     }
-    for (const a of members) {
-      this.backends.stop(a.id);
-      this.broadcast(Agents.removed, { id: a.id });
-    }
+    this.backends.stop(agentId);
+    this.broadcast(Agents.removed, { id: agentId });
   }
 
   /**
@@ -536,14 +445,13 @@ export class Hub {
    * (transcripts, drafts, notes) and their records. The remaining logs are compacted.
    */
   purgeDeleted(): { conversations: number; bytes: number } {
-    const deleted = [...this.state.agents.values()].filter((a) => a.deleted && !a.workflowOwner);
-    const gone = new Set(deleted.flatMap((a) => this.conversationAgents(a.id).map((m) => m.id)));
+    const deleted = [...this.state.agents.values()].filter((a) => a.deleted);
+    const gone = new Set(deleted.map((a) => a.id));
     if (!gone.size) return { conversations: 0, bytes: 0 };
     for (const session of [...this.live.values()]) {
       if (!gone.has(session.agentId)) continue;
       this.lifecycle.emit("session.closed", session.source(), { reason: "purged" });
       this.live.delete(session.id);
-      this.bridgeTokens.delete(session.bridgeToken);
       this.revokePublications(session.id);
     }
     const bytes = [...gone].reduce((sum, id) => sum + sizeOf(this.paths.agentDir(id)), 0);
@@ -592,7 +500,6 @@ export class Hub {
   private track(session: LiveSession): LiveSession {
     this.live.set(session.id, session);
     this.lifecycle.emit("session.opened", session.source(), { restored: !!session.rec.backendSessionId });
-    this.bridgeTokens.set(session.bridgeToken, session);
     return session;
   }
 
@@ -603,9 +510,7 @@ export class Hub {
     this.revokePublications(session.id);
     for (const [token, owner] of this.contextTokens)
       if (owner.session === session) this.contextTokens.delete(token);
-    this.bridgeTokens.delete(session.bridgeToken);
     session.bridgeToken = newId("tok");
-    this.bridgeTokens.set(session.bridgeToken, session);
   }
 
   /** Every stdio tool receives read-only runtime identity, never messaging rights. */
@@ -623,18 +528,13 @@ export class Hub {
   backendToolServers(origin: LiveSession, bound: () => boolean): McpServer[] {
     this.revokePublications(origin.id);
     const session = this.publicationDestination(origin);
-    const provided: McpServer[] = [];
-    for (const [name, provider] of this.sessionProviders) {
-      if (provider.toolServer) provided.push({ ...provider.toolServer(origin), name });
-    }
-    const others = this.toolServers(this.agent(origin.agentId), origin.clientMcp).map(tool => {
+    return this.toolServers(this.agent(origin.agentId), origin.clientMcp).map(tool => {
       const server = this.withToolContext(tool.server, origin);
       if (server.type !== "stdio" || !tool.pluginId || !session) return server;
       const token = randomBytes(32).toString("hex");
       this.publicationTokens.set(token, { publisher: { session, pluginId: tool.pluginId }, origin, bound, toolKey: toolsKey([tool]) });
       return { ...server, env: [...(server.env ?? []), { name: PluginPublication.tokenEnv, value: token }] };
     });
-    return [...provided, ...others];
   }
 
   revokePublications(originId: string): void {
@@ -642,14 +542,10 @@ export class Hub {
       if (grant.origin.id === originId) this.publicationTokens.delete(token);
   }
 
-  /** Route only from a current session to its live, undeleted main conversation. */
+  /** Publications go only to a current, live, undeleted main conversation. */
   private publicationDestination(origin: LiveSession): LiveSession | undefined {
-    const source = this.state.agents.get(origin.agentId);
-    if (!source || this.live.get(origin.id) !== origin || this.isDeleted(source) || !origin.available) return;
-    const session = this.live.get(this.workflows.owner(origin));
-    if (!session?.rec.main) return;
-    const target = this.state.agents.get(session.agentId);
-    if (target && !this.isDeleted(target) && this.workflows.owner(session) === session.id) return session;
+    const agent = this.state.agents.get(origin.agentId);
+    if (agent && !agent.deleted && origin.rec.main && this.live.get(origin.id) === origin) return origin;
   }
 
   private publisher(token: string): Publisher | undefined {

@@ -5,7 +5,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await until(() => has(lane), "first conversation");
   const agent = await js('xsb.newSession("capabilities")');
   await untilJS('document.querySelectorAll("#agents .row").length>=2', "listed");
-  const index = (await js('xsb.load().then(s=>s.agents.filter(a=>!a.workflowOwner).map(a=>a.id))')).indexOf(agent.id) + 1;
+  const index = (await js('xsb.load().then(s=>s.agents.map(a=>a.id))')).indexOf(agent.id) + 1;
   await click(`#agents .row:nth-child(${index})`);
   await send(lane, "hello");
   const editor = q(lane + " .editor");

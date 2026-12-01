@@ -15,14 +15,14 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { findProject, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
-import type { ComposerState, WorkflowView } from "@xsb/protocol";
-import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Workflow, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
-import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
+import type { ComposerState } from "@xsb/protocol";
+import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
 import { append } from "./content.ts";
 import type { Content } from "./content.ts";
-import { artifactKind, artifactPath, workflowFileLinks } from "./artifact-link.ts";
+import { artifactKind, artifactPath } from "./artifact-link.ts";
 
 export const ARTIFACT_SCHEME = "xsb-artifact";
 
@@ -36,7 +36,7 @@ type Emit = (event: Event) => void;
  * What the user is told of even when they are not looking (main.ts makes it a notification of the system):
  * the work they set going is over, or went wrong, or waits for them. `detail` is in the words it came in.
  */
-export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "workflow" | "confirm" | "permission" | "question" | "background"; detail: string; entryId?: string };
+export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "confirm" | "permission" | "question" | "background"; detail: string; entryId?: string };
 type Notify = (notice: Notice) => void;
 type Tool = Extract<Entry, { kind: "tool" }>;
 
@@ -51,7 +51,7 @@ const TOOL_ACTIVITY: Partial<Record<Tool["status"], Activity["kind"]>> = {
 export class Workspace {
   readonly paths: Paths;
   /** Absolute path -> artifact. Only these files are served to the renderer. */
-  readonly artifacts = new Map<string, Artifact & { linkKey?: string }>();
+  readonly artifacts = new Map<string, Artifact>();
 
   private conn: Connection;
   private say: (e: unknown) => string;
@@ -64,7 +64,6 @@ export class Workspace {
   private left = false;
   /** No window shows this workspace (`setShown`). */
   private hidden = false;
-  private workflows = new Map<string, WorkflowView>();
   private agents = new Map<string, AgentInfo>();
   private archiveSettings = { autoArchive: true };
 
@@ -87,6 +86,10 @@ export class Workspace {
   private pending = new Set<string>();
   /** Agent id -> what it is doing, while it has a turn running, and the tool calls of it that have not ended. */
   private activities = new Map<string, Activity>();
+  /** Agent id -> planId -> the plan its backend shows now, in the order the plans came. */
+  private plans = new Map<string, Map<string, Plan>>();
+  /** Agent id -> live plan updates received. */
+  private planUpdates = new Map<string, number>();
   private tools = new Map<string, Map<string, Activity>>();
   private terminalViews = new TerminalViews();
   private backgroundTools = new Map<string, Set<string>>();
@@ -148,12 +151,6 @@ export class Workspace {
       this.emit(this.archiveSettings);
     });
     conn.onNotification(Agents.removed, (p) => this.onAgentRemoved(p.id));
-    conn.onNotification(Workflow.update, ({ workflow }: { workflow: WorkflowView }) => {
-      const prior = this.workflows.get(workflow.sessionId);
-      this.workflows.set(workflow.sessionId, workflow);
-      this.emit({workflow});
-      if (prior) this.workflowNotices(prior, workflow);
-    });
     conn.onNotification(Tasks.update, (p) => this.onTask(p.task));
     conn.onNotification(Agents.asks, (p) => {
       this.notify({ agentId: p.agentId, kind: "confirm", detail: p.question });
@@ -217,8 +214,7 @@ export class Workspace {
   }
 
   sessionOwner(agentId: string): string | undefined {
-    const agent = this.agents.get(agentId);
-    return agent?.workflowOwner ?? agent?.mainSessionId;
+    return this.agents.get(agentId)?.mainSessionId;
   }
 
   /** Each Hub gives its browser launcher its own tool-context socket. Older launchers provide only their cwd. */
@@ -244,14 +240,10 @@ export class Workspace {
     const taskVersions = new Map(this.taskVersions);
     const unchanged = (versions: Map<string, number>, before: Map<string, number>, id: string): boolean =>
       (versions.get(id) ?? 0) === (before.get(id) ?? 0);
-    const priorFlows = new Map(this.workflows);
     const priorArchiveSettings = this.archiveSettings;
     await Promise.all([
       this.conn.request<{ autoArchive: boolean }>(ConversationArchive.get, {}).then(settings => {
         if (this.archiveSettings === priorArchiveSettings) this.archiveSettings = settings;
-      }),
-      this.conn.request<{ workflows: WorkflowView[] }>(Workflow.list).then(({workflows}) => {
-        for (const flow of workflows) if (priorFlows.get(flow.sessionId) === this.workflows.get(flow.sessionId)) this.workflows.set(flow.sessionId,flow);
       }),
       this.conn.request<{ agents: AgentInfo[] }>(Agents.list, { includeArchived: true }).then(({ agents }) => {
         const ids = new Set(agents.map(agent => agent.id));
@@ -278,9 +270,9 @@ export class Workspace {
       agents: [...this.agents.values()],
       tasks: [...this.tasks.values()],
       artifacts: [...this.artifacts.values()],
-      workflows:Object.fromEntries(this.workflows),
       transcripts: Object.fromEntries(this.transcripts),
       activities: Object.fromEntries(this.activities),
+      plans: Object.fromEntries(Array.from(this.plans, ([id, plans]) => [id, [...plans.values()]])),
       history: Object.fromEntries(this.historyCursors),
       deferredHistory: Object.fromEntries(Array.from(this.deferredHistory, id => [id, true])),
       partialTurnIds: Object.fromEntries([...this.transcripts.keys()].map(id => [id, this.partialTurnIds(id)])),
@@ -328,35 +320,13 @@ export class Workspace {
       this.notify({ agentId, kind: status === "completed" ? "done" : status, detail: task.title });
   }
 
-  /** Workflow assignments publish accepted deliveries in the graph independently of the task ledger. */
-  private workflowNotices(prior: WorkflowView, workflow: WorkflowView): void {
-    const previousByAgent = new Map(prior.nodes.map(node => [node.agentId, node]));
-    for (const node of workflow.nodes) {
-      if (node.kind !== "task" || !node.agentId) continue;
-      const previous = previousByAgent.get(node.agentId);
-      if (!previous) continue;
-      const delivered = node.deliveryId ? node.deliveryId !== previous.deliveryId :
-        node.status === "completed" && (node.target !== previous.target || previous.status === "choosing");
-      if (delivered)
-        this.notify({ agentId: node.agentId, kind: "done", detail: node.name });
-      if (!node.additionalResults?.length) continue;
-      const known = new Set(previous.additionalResults?.map(result => result.id));
-      for (const result of node.additionalResults) if (!known.has(result.id))
-        this.notify({ agentId: node.agentId, kind: "done", detail: result.summary });
-    }
-    if (workflow.state === "completed" && prior.state !== "completed") {
-      const owner = this.sessionAgent.get(workflow.sessionId);
-      if (owner) this.notify({ agentId: owner, kind: "workflow", detail: "" });
-    }
-  }
-
   private onAgentRemoved(id: string): void {
     for (const [entryId, permission] of this.asking) if (permission.agentId === id) this.answer(entryId, "cancelled");
     for (const pending of this.nativeQuestions.values()) if (pending.agentId === id) pending.answer({ action: "cancel" });
     // Invalidate a pending history page too: it must not restore a removed agent.
     this.agentVersions.set(id, (this.agentVersions.get(id) ?? 0) + 1);
     for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) this.sessionAgent.delete(sessionId);
-    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.tools, this.backgroundTools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
+    for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.plans, this.tools, this.backgroundTools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
     this.emit({ removedAgent: id });
   }
 
@@ -370,16 +340,19 @@ export class Workspace {
     this.sessionAgent.set(sessionId, agent.id);
     this.historyUpdates.set(agent.id, []);
     const version = this.agentVersions.get(agent.id);
+    const plansSeen = this.planUpdates.get(agent.id);
     const session = Promise.resolve().then(() => this.conn.request<HistoryPage>(History.page, { sessionId, attachOnly })).then(page => {
       if (this.sessionAgent.get(sessionId) !== agent.id) return sessionId;
       this.historyUpdates.set(agent.id, [...page.updates, ...(this.historyUpdates.get(agent.id) ?? [])]);
       this.historyCursors.set(agent.id, page.cursor);
       if (page.deferred && page.cursor != null) this.deferredHistory.add(agent.id);
       this.rebuildHistory(agent.id);
+      // A live plan update that came first is newer than the page's.
+      if (this.planUpdates.get(agent.id) === plansSeen) this.setPlans(agent.id, page.plans ?? []);
       if (this.agentVersions.get(agent.id) === version) this.onAgent(page.agent);
       // A newly discovered node can already have edits, questions or live permission requests.
       this.emit({ agentId: agent.id, transcript: this.transcriptPage(agent.id) });
-      this.emit({ filesChanged: agent.workflowOwner ?? sessionId });
+      this.emit({ filesChanged: sessionId });
       return sessionId;
     });
     this.mains.set(agent.id, session);
@@ -601,6 +574,12 @@ export class Workspace {
     }
   }
 
+  private setPlans(agentId: string, plans: Plan[]): void {
+    if (plans.length) this.plans.set(agentId, new Map(plans.map(plan => [plan.planId, plan])));
+    else this.plans.delete(agentId);
+    this.emit({ agentId, plans });
+  }
+
   private toolActivity(agentId: string, id: string, kind: Activity["kind"] | undefined, title = "", first = false): void {
     const open = this.tools.get(agentId) ?? new Map<string, Activity>();
     const prior = open.get(id);
@@ -627,6 +606,15 @@ export class Workspace {
     if (!agentId) return;
     let update = userVisibleUpdate(event);
     if (!update) return;
+    if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") {
+      // Not history: a history page says which plans are current (`setPlans`), live updates change them.
+      if (this.replaying) return;
+      this.planUpdates.set(agentId, (this.planUpdates.get(agentId) ?? 0) + 1);
+      const plans = new Map(this.plans.get(agentId));
+      if (update.sessionUpdate === "plan_update" && typeof update.plan?.planId === "string") plans.set(update.plan.planId, update.plan);
+      else if (update.sessionUpdate === "plan_removed") plans.delete(update.planId);
+      return this.setPlans(agentId, [...plans.values()]);
+    }
     this.trackHistoryTurn(agentId, update);
     if (!this.replaying) this.historyUpdates.get(agentId)?.push(update);
     if (update.sessionUpdate === "state_update") {
@@ -828,7 +816,7 @@ export class Workspace {
    * at once; the hub sends it back under the same id when it has become part
    * of a turn, and that entry takes the place of this one.
    */
-  async send(agentId: string, content: Content, target?: string, again?: { messageId?: string; resendOf?: string }): Promise<void> {
+  async send(agentId: string, content: Content, again?: { messageId?: string; resendOf?: string }): Promise<void> {
     const agent = this.agents.get(agentId)!;
     // One id for the message, kept until xsb has it: sent again under it, it is never a second copy (the hub knows it).
     const messageId = again?.messageId ?? `m_${randomUUID()}`;
@@ -848,7 +836,7 @@ export class Workspace {
     this.put(agentId, { id, kind: "input", origin: { kind: "user" }, content, pending: true });
     // Answered once it is in the conversation. Once xsb has it (`Accepted`), the transcript says what becomes of it:
     // in the conversation, or discarded and why (and whether it is owed to the model with the next message).
-    await this.conn.request("session/prompt", { sessionId, prompt: content, _meta: { [OriginExt.key]: { messageId, ...(again?.resendOf ? { resendOf: again.resendOf } : {}) }, [Workflow.target]: target } }).catch((e) => {
+    await this.conn.request("session/prompt", { sessionId, prompt: content, _meta: { [OriginExt.key]: { messageId, ...(again?.resendOf ? { resendOf: again.resendOf } : {}) } } }).catch((e) => {
       if (!this.pending.delete(messageId)) return;
       // xsb did not take it, or its answer was lost: shown as not delivered, to be sent again under the same id.
       const prior = this.inputEntry(agentId, id);
@@ -868,9 +856,9 @@ export class Workspace {
       const replacement = randomUUID();
       this.put(agentId, { ...entry, resentAs: replacement });
       this.unsend(messageId);
-      return this.send(agentId, entry.content, undefined, { messageId: replacement });
+      return this.send(agentId, entry.content, { messageId: replacement });
     }
-    return this.send(agentId, entry.content, undefined, { resendOf: messageId });
+    return this.send(agentId, entry.content, { resendOf: messageId });
   }
 
   async cancelMessage(agentId: string, entryId: string): Promise<void> {
@@ -1037,7 +1025,7 @@ export class Workspace {
   }
 
   async newSession(backend?: string, title?: string): Promise<AgentInfo> {
-    const result = await this.conn.request("session/new",{title,_meta:{[Workflow.backend]:backend}});
+    const result = await this.conn.request("session/new",{title,_meta:{[Agents.backendKey]:backend}});
     return this.agents.get(result._meta[Agents.sessionKey])!;
   }
 
@@ -1107,23 +1095,16 @@ export class Workspace {
     return this.conn.request<ComposerState>(SessionControls.get, { sessionId });
   }
 
-  stopWorkflow(sessionId: string, version: string, node?: string) {
-    return this.conn.request(Workflow.stop, { sessionId, version, node });
-  }
-
   // ---- artifacts --------------------------------------------------------------
 
-  canServeArtifact(file: string, key: string | null): boolean {
-    const known = this.artifacts.get(file);
-    return !!known && (!known.linkKey || known.linkKey === key);
+  canServeArtifact(file: string): boolean {
+    return this.artifacts.has(file);
   }
 
-  private resolveArtifactLink(href: string, agentId?: string, options: { baseFile?: string; localOnly?: boolean } = {}): string {
+  private resolveArtifactLink(href: string, agentId?: string, baseFile?: string): string {
     const agent = agentId ? this.agents.get(agentId) : undefined;
-    const { baseFile, localOnly } = options;
     const directory = baseFile ? path.dirname(baseFile) : agent?.workspace || this.paths.project;
     const file = this.paths.resolveStored(artifactPath(href, directory));
-    if (localOnly && file.startsWith("\\\\")) throw new Error("not a local file");
     // Project-relative links also occur when the agent has its own working directory.
     if (!baseFile && directory !== this.paths.project && !fs.existsSync(file)) return artifactPath(href, this.paths.project);
     return file;
@@ -1132,7 +1113,7 @@ export class Workspace {
   /** A file explicitly clicked in the transcript or another document. */
   openArtifact(href: string, agentId?: string, baseFile?: string): Artifact {
     if (baseFile && !this.artifacts.has(baseFile)) throw new Error("unknown source document");
-    const artifact = this.artifact(this.resolveArtifactLink(href, agentId, { baseFile }), agentId ?? "");
+    const artifact = this.artifact(this.resolveArtifactLink(href, agentId, baseFile), agentId ?? "");
     if (!artifact) throw new Error(`file not found: ${href}`);
     return artifact;
   }
@@ -1141,13 +1122,13 @@ export class Workspace {
   refreshArtifact(id: string): void {
     const known = this.artifacts.get(id);
     if (!known) return;
-    if (this.artifact(id, known.agentId, undefined, known.linkKey) || known.missing) return;
+    if (this.artifact(id, known.agentId) || known.missing) return;
     const missing = { ...known, missing: true };
     this.artifacts.set(id, missing);
     this.emit({ artifact: missing });
   }
 
-  /** Successful edits and local files delivered by Markdown workflow tasks share one catalog entry per path. */
+  /** Successful edits share one catalog entry per path. */
   async conversationFiles(sessionId: string): Promise<Artifact[]> {
     const { files } = await this.conn.request<{ files: { path: string; agentId: string }[] }>(History.files, { sessionId });
     const items = new Map<string, Artifact>();
@@ -1156,32 +1137,22 @@ export class Workspace {
       const preview = this.artifact(absolute, file.agentId, sessionId);
       if (preview) items.set(absolute, preview);
     }
-    for (const { agentId, href } of workflowFileLinks(this.workflows.get(sessionId))) {
-      try {
-        const file = this.resolveArtifactLink(href, agentId, { localOnly: true });
-        if (items.has(file)) continue;
-        // A delivery alone must not let an embedded HTML document read a file by guessing its path.
-        const known = this.artifacts.get(file);
-        const preview = this.artifact(file, agentId, sessionId, known ? known.linkKey : randomUUID());
-        if (preview) items.set(file, preview);
-      } catch { /* A remote, invalid or unreadable link contributes no local file. */ }
-    }
     return [...items.values()];
   }
 
-  private artifact(file: string, agentId: string, owner = this.sessionOwner(agentId), linkKey?: string): Artifact | undefined {
+  private artifact(file: string, agentId: string, owner = this.sessionOwner(agentId)): Artifact | undefined {
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (!stat?.isFile()) return undefined;
     const updatedAt = stat.mtime.toISOString();
     const known = this.artifacts.get(file);
     const sessionIds = new Set(known?.sessionIds);
     if (owner) sessionIds.add(owner);
-    const url = `${ARTIFACT_SCHEME}://file/${encodeURIComponent(file)}?v=${stat.mtimeMs}-${stat.ctimeMs}-${stat.size}${linkKey ? "&key=" + linkKey : ""}`;
+    const url = `${ARTIFACT_SCHEME}://file/${encodeURIComponent(file)}?v=${stat.mtimeMs}-${stat.ctimeMs}-${stat.size}`;
     if (known?.url === url && !known.missing && sessionIds.size === known.sessionIds?.length && known.agentId === agentId) return known;
     const artifact = {
       id: file, name: path.basename(file), sessionIds: [...sessionIds], fileUri: pathToFileURL(file).href,
       kind: artifactKind(file), agentId, path: path.relative(this.paths.project, file),
-      url, updatedAt, ...(linkKey && { linkKey }),
+      url, updatedAt,
     };
     this.artifacts.set(file, artifact);
     this.emit({ artifact });

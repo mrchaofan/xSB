@@ -5,7 +5,7 @@ const { pathToFileURL } = require("node:url");
 const { windowTest } = require("./window-harness.cjs");
 
 windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, untilJS, root, workspace, inWindow }) => {
-  const { BrowserWindow, Menu } = require("electron");
+  const { BaseWindow, Menu } = require("electron");
   const language = await js("xsb.language");
   const { TEXT } = await import(pathToFileURL(path.join(root, "packages/desktop/renderer/text.js")));
   const archiveLabel = TEXT[language]["rail.archive"];
@@ -104,7 +104,7 @@ windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, unti
   record("agents/legacy/sessions/s.jsonl", { ts: old, update: { sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Legacy history" } } });
   await js("xsb.open(" + JSON.stringify(legacy) + ")");
-  const legacyWindow = await until(() => BrowserWindow.getAllWindows().find(w => w !== win), "separate legacy workspace window");
+  const legacyWindow = await until(() => BaseWindow.getAllWindows().find(w => w !== win), "separate legacy workspace window");
   ({ js, click, has, untilJS } = inWindow(legacyWindow));
   await untilJS(q("#ws-name") + "?.textContent === 'legacy'", "legacy workspace loaded");
   await archives();

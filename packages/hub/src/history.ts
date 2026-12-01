@@ -1,6 +1,6 @@
 import path from "node:path";
 import { Discarded, History, OriginExt, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
-import type { ContentBlock, FileChange, HistoryImage, OriginMeta, SessionUpdate, SupplementalInput } from "@xsb/protocol";
+import type { ContentBlock, FileChange, HistoryImage, OriginMeta, SessionUpdate } from "@xsb/protocol";
 import type { Hub } from "./hub.ts";
 import type { LiveSession } from "./session.ts";
 import type { Store } from "@xsb/store";
@@ -15,8 +15,8 @@ function savedOutput(output: unknown): string | undefined {
 }
 
 /** Only transcript content the desktop displays crosses its history connection. */
-export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: number, supplementalOrigin?: SupplementalInput): SessionUpdate | undefined {
-  const update = userVisibleUpdate(raw, supplementalOrigin);
+export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: number): SessionUpdate | undefined {
+  const update = userVisibleUpdate(raw);
   if (!update) return;
   const block = (content: ContentBlock, index: number): ContentBlock => content.type === "image"
     ? { type: "image", mimeType: content.mimeType, data: "", ...(content.annotations && { annotations: content.annotations }), _meta: { [History.imageKey]: { sessionId, offset, index } } }
@@ -48,6 +48,8 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
     }
     return view;
   }
+  // Shown live; history pages leave them out (historyPage).
+  if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") return update;
   if (update.sessionUpdate === "state_update" || update.sessionUpdate === "agent_thought_chunk") {
     return update.sessionUpdate === "agent_thought_chunk" ? { sessionUpdate: update.sessionUpdate, _meta: update._meta } : update;
   }
@@ -107,16 +109,13 @@ function sessionFiles(session: LiveSession, store: Store) {
   return cache.calls.values();
 }
 
-export function historyFiles(hub: Hub, owner: string) {
+export function historyFiles(hub: Hub, session: LiveSession) {
   const completed: { ts: string; order: number; agentId: string; changes?: FileChange[]; savedPath?: string | null }[] = [];
-  for (const session of hub.live.values()) {
-    if (session.id !== owner && hub.agent(session.agentId).workflowOwner !== owner) continue;
-    for (const call of sessionFiles(session, hub.state.store)) {
-      if (!call.completedAt) continue;
-      const savedPath = call.savedPath ?? (call.changes?.length ? undefined : fileEditPath(call.name, call.input));
-      if (call.changes?.length || savedPath)
-        completed.push({ ...call.completedAt, agentId: session.agentId, changes: call.changes, savedPath });
-    }
+  for (const call of sessionFiles(session, hub.state.store)) {
+    if (!call.completedAt) continue;
+    const savedPath = call.savedPath ?? (call.changes?.length ? undefined : fileEditPath(call.name, call.input));
+    if (call.changes?.length || savedPath)
+      completed.push({ ...call.completedAt, agentId: session.agentId, changes: call.changes, savedPath });
   }
   completed.sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
   const files = new Map<string, string>();
@@ -135,14 +134,15 @@ export function historyFiles(hub: Hub, owner: string) {
 }
 
 /** Page by logical turns. An owned run can start and produce output before its input receipt arrives. */
-export function historyPage(store: Store, agentId: string, sessionId: string, before?: number, turns = 10, supplementalOrigin?: SupplementalInput) {
+export function historyPage(store: Store, agentId: string, sessionId: string, before?: number, turns = 10) {
   const reversed: SessionUpdate[] = [];
   const owners = new Set<string>();
   const turnsWithEntries = new Set<string>();
   let first: { offset: number; length: number } | undefined;
   for (const { offset, record } of store.readBackwardEntries(Paths.transcript(agentId, sessionId), before)) {
-    const update = historyUpdate(record.update, sessionId, offset, supplementalOrigin);
-    if (!update) continue;
+    const update = historyUpdate(record.update, sessionId, offset);
+    // Plans that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
+    if (!update || update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") continue;
     const input = update.sessionUpdate === "user_message_chunk";
     const origin = input ? update._meta?.[OriginExt.key] as OriginMeta | undefined : undefined;
     const turn = historyTurn(update);
@@ -165,10 +165,10 @@ export function historyPage(store: Store, agentId: string, sessionId: string, be
   return { updates: reversed.reverse(), cursor: null };
 }
 
-export function historyImage(store: Store, agentId: string, ref: HistoryImage, supplementalOrigin?: SupplementalInput): ContentBlock {
+export function historyImage(store: Store, agentId: string, ref: HistoryImage): ContentBlock {
   if (!Number.isSafeInteger(ref.offset) || ref.offset < 0 || !Number.isSafeInteger(ref.index) || ref.index < -1) throw RpcError.invalidParams("invalid image reference");
   const update = store.readAt(Paths.transcript(agentId, ref.sessionId), ref.offset)?.update;
-  const view = update && userVisibleUpdate(update, supplementalOrigin);
+  const view = update && userVisibleUpdate(update);
   const original = update?._meta?.[Discarded.key] as Discarded | undefined;
   const discarded = view?._meta?.[Discarded.key] as Discarded | undefined;
   const content = ref.index === -1 ? view?.content : original?.content[ref.index];

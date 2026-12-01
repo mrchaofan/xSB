@@ -31,7 +31,7 @@ if (!process.versions.electron) {
   }
   return;
 }
-const { app, BrowserWindow } = require("electron");
+const { app, BaseWindow } = require("electron");
 if (["en", "zh-CN"].includes(process.env.XSB_TEST_LANGUAGE)) app.getPreferredSystemLanguages = () => [process.env.XSB_TEST_LANGUAGE];
 const root = path.resolve(__dirname, "../../.."),
   scratch = process.env.XSB_TEST_PROFILE;
@@ -84,7 +84,7 @@ function inWindow(target) {
 }
 (async () => {
   await import(pathToFileURL(path.join(root, "packages/desktop/dist/app/main.js")).href);
-  win = await until(() => BrowserWindow.getAllWindows()[0], "window");
+  win = await until(() => BaseWindow.getAllWindows()[0], "window");
   const ui = inWindow(win);
   await ui.untilJS('document.querySelector("#ws-name")?.textContent==="project"', "workspace");
   await body({ win, q, until, workspace, root, inWindow, ...ui });

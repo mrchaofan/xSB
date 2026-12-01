@@ -77,43 +77,9 @@ try {
   assert.match(ok("--help"),/session new/);
   assert.equal(ok("sessions").trim().split("\n").length,2);
   assert.match(ok("send",a,"hello"),/echo: hello/);
-  assert.equal(JSON.parse(ok("workflow","show",a)).nodes.length,0);
-  const live = chat(a);
-  await live.until(`talking to ${a}.`);
-  const graph = [ {node:"A",prompt:'!call finish {"summary":"done"}'}, {node:"end",kind:"end"}, {from:"A",to:"end"} ].map(v=>JSON.stringify(v)).join("\n");
-  assert.match(ok("send",a,"!call execute "+JSON.stringify({graphJsonl:graph})),/version/);
-  let result;
-  for (let i=0;i<15;i++) {
-    result=JSON.parse(ok("workflow","show",a));
-    if (result.nodes.at(-1)?.status === "completed") break;
-  }
-  assert.equal(result.nodes.at(-1)?.status,"completed",JSON.stringify(result));
-  const liveReport = await live.until("> done");
-  assert.match(liveReport, /\[Workflow\]\n# Workflow completed\n[\s\S]*## `A`\n\n> done/);
-  await live.close();
-  const taskChat = result.nodes[0].sessionId;
-  assert.match(ok("send",taskChat,"!say Hello from task","--history-only"), /Hello from task/);
-  const taskReplay = chat(taskChat, "--history");
-  const taskHistory = await taskReplay.until(`talking to ${taskChat}.`);
-  assert.match(taskHistory, /Hello from task/);
-  assert.equal(taskHistory.match(/← xsb: (?:Start|开始) A$/gm)?.length, 1);
-  assert.doesNotMatch(taskHistory, /# Workflow task|!call finish|\[xSB task conversation\]/);
-  await taskReplay.close();
-  assert.equal(JSON.parse(ok("workflow","show",b)).nodes.length,0);
-  const markdownOwner = ok("session","new","Markdown","--backend","mock").trim();
-  const flow = [{node:"Draw",requirements:'!call finish {"output":"image.png"}'},
-    {node:"Done",kind:"end"},{from:"Draw",to:"Done"}].map(v => JSON.stringify(v)).join("\n");
-  ok("send", markdownOwner, "!call execute " + JSON.stringify({graphJsonl:flow}));
-  for (let i = 0; i < 15; i++) {
-    if (JSON.parse(ok("workflow","show",markdownOwner)).state === "completed") break;
-  }
-  const rolled = JSON.parse(ok("workflow","rollback",markdownOwner,"Draw"));
-  assert.equal(rolled.history[0].rollback, true);
-  assert.equal(rolled.history[0].nodes.find((n: any) => n.name === "Draw").markdown.output, "image.png");
-  assert.equal(rolled.nodes.find((n: any) => n.name === "Draw").markdown.output, undefined);
   assert.equal(xsb("session","new","--backend","nope").code,13);
   assert.notEqual(xsb("role","add","painter").code,0);
-  console.log("ok independent sessions, direct chat, workflow through the MCP bridge and task chat");
+  console.log("ok independent sessions and direct chat");
   // 5. A second hub for the same project refuses to start and disturbs nothing.
   const second = run(HUB, project);
   assert.equal(second.code, 1);
@@ -138,7 +104,6 @@ try {
   }
   const replay = chat(a, "--history");
   const history = await replay.until(`talking to ${a}.`);
-  assert.match(history, /\[Workflow\]\n# Workflow completed\n[\s\S]*## `A`\n\n> done/);
   assert.match(history, /before report\n\[Inspection\]\n## Lights\n\nPass\nafter report\n\[Second plugin\]\nother output\n/);
   assert.equal(history.split("[Inspection]").length, 2);
   assert.doesNotMatch(history, /[\x07\x1b\r]/);

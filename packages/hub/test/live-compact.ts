@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
-import { Agents, Boundaries, Connection, PROTOCOL_VERSION, Workflow } from "@xsb/protocol";
+import { Agents, Boundaries, Connection, PROTOCOL_VERSION } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { backends, findCommand } from "../src/config.ts";
 import { Paths } from "../src/paths.ts";
@@ -47,7 +47,7 @@ try {
   });
   conn.onRequest("session/request_permission", (p: any) => ({ outcome: { outcome: "selected", optionId: p.options?.find((o: any) => /allow/i.test(o.kind))?.optionId ?? p.options?.[0]?.optionId } }));
   await conn.request("initialize", { protocolVersion: PROTOCOL_VERSION, info: { name: "live-compact", version: "0" }, capabilities: { _meta: { [Agents.capability]: {} } } });
-  const sessionId = (await conn.request<{ sessionId: string }>("session/new", { cwd: project, mcpServers: [], _meta: { [Workflow.backend]: backend } })).sessionId;
+  const sessionId = (await conn.request<{ sessionId: string }>("session/new", { cwd: project, mcpServers: [], _meta: { [Agents.backendKey]: backend } })).sessionId;
   const session = hub.session(sessionId);
   const turn = async (text: string) => {
     said = "";

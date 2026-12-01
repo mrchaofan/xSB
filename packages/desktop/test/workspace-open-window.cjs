@@ -13,7 +13,7 @@ windowTest(__filename, async ({ win, js, click, until, untilJS }) => {
   const requests = [];
   ipcMain.removeHandler("xsb");
   ipcMain.handle("xsb", (_event, method, ...args) => {
-    if (method === "load") return { ...base, agents, tasks: [], workflows: {}, activities: {}, history: {},
+    if (method === "load") return { ...base, agents, tasks: [], activities: {}, history: {},
       deferredHistory: { a: true, b: true, c: true, d: true },
       transcripts: Object.fromEntries(agents.map(a => [a.id, []])) };
     if (method === "showHistory") return new Promise((resolve, reject) => {

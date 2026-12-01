@@ -15,7 +15,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   };
   const lane = "#lanes .lane";
   const card = (state) => lane + ` .entry.question[data-state="${state}"]`;
-  const rowOf = async (agent) => "#agents .row:nth-child(" + ((await js("xsb.load().then(s=>s.agents.filter(a=>!a.workflowOwner).map(a=>a.id))")).indexOf(agent) + 1) + ")";
+  const rowOf = async (agent) => "#agents .row:nth-child(" + ((await js("xsb.load().then(s=>s.agents.map(a=>a.id))")).indexOf(agent) + 1) + ")";
   const ask = (message, properties, required = []) => "!elicit " + JSON.stringify({ message, requestedSchema: { type: "object", properties, required } });
   const echoed = (words) => untilJS(q(lane + " .entries") + ".innerText.includes(" + JSON.stringify(words) + ")", "echo " + words);
   win.show();
@@ -163,50 +163,14 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await untilJS(count + "===0", "async answer returned");
   await assert.rejects(js('xsb.answerQuestion(' + JSON.stringify(agent.id) + ',{questionId:' + JSON.stringify(expired) + ',skipped:true})'), /expired/);
 
-  // Two simultaneous node requests surface in their owning conversation, including while the sidebar is closed.
-  const graph = [
-    { node: "审阅", prompt: ask("审阅范围？", { scope: { type: "string", enum: ["全文", "摘要"] } }) + '\n!call finish {"summary":"已审阅"}' },
-    { node: "写入", prompt: '!perm\n!call finish {"summary":"已写入"}' },
-    { node: "完成", kind: "end" }, { from: "审阅", to: "完成" }, { from: "写入", to: "完成" },
-  ].map(v => JSON.stringify(v)).join("\n");
-  await send(lane, '!call execute ' + JSON.stringify({ graphJsonl: graph }));
-  const request = (kind) => lane + ' .workflow-request[data-kind="' + kind + '"]';
-  const dot = (name) => '.dag-node[data-node="' + name + '"] .dag-attention';
-  const taskChat = "#task-conversation .lane";
-  await until(() => has(request("question")), "node question in the main conversation");
-  await until(() => has(request("permission")), "node permission in the main conversation");
-  assert.match(await js(q(request("question")) + ".textContent"), /审阅/);
-  assert.match(await js(q(request("permission")) + ".textContent"), /写入.*Write a file/);
-  assert.ok(await has(dot("审阅")) && await has(dot("写入")), "both DAG nodes need attention");
-  await shoot("workflow-node-requests");
-  await click('#tabs .tab[data-id="workflow"] .icon-btn');
-  await click("#toggle-artifact");
-  const askAgent = await js(q(request("question")) + ".dataset.agent");
-  await click(request("question"));
-  await untilJS(q(taskChat) + "?.dataset.agent===" + JSON.stringify(askAgent), "the question opens its node");
-  assert.ok(await js(q(taskChat + " .ask-panel") + ".checkVisibility()"), "clicking the card reveals the form");
-  await click(taskChat + " .ask-row");
-  await click(taskChat + " .ask-next");
-  await until(async () => !await has(request("question")) && !await has(dot("审阅")), "answered question cleared");
-  assert.ok(await has(request("permission")) && await has(dot("写入")), "the other node is still awaiting approval");
-  const permissionAgent = await js(q(request("permission")) + ".dataset.agent");
-  await click(request("permission"));
-  await untilJS(q(taskChat) + "?.dataset.agent===" + JSON.stringify(permissionAgent), "the permission opens its node");
-  assert.ok(await js(q(taskChat + " .permission .actions") + ".checkVisibility()"), "the pending decision is visible");
-  await click(taskChat + " .permission .btn.primary");
-  await until(async () => !await has(lane + " .workflow-requests") && !await has(dot("写入")), "handled workflow requests cleared");
-  // Delivered workflows expose no meaningless pause/resume control.
-  // Loading the startup snapshot suspends live events. Observe delivery in the UI before reading it.
-  await untilJS('document.querySelector("#flow-heading")?.textContent.includes(' + JSON.stringify(text["flow.finished"]) + ')', "completed workflow badge");
-  assert.equal(await js('document.querySelectorAll("#flow-heading .btn").length'), 0);
-  assert.equal((await js("xsb.load()")).workflows[agent.mainSessionId].state, "completed");
-
   await send(lane, '!say | 日期 | 推荐安排 |\n!say | --- | --- |\n!say | 1月1日：抵达与休息 | 北京直飞珠海，入住后在附近散步。 |\n!say | 1月2日：东澳岛 | 上午去、下午回，午餐与安静休息。 |');
   await until(() => has(lane + " .md tbody td"), "markdown table");
   const sizes = await js('(()=>{const cell=document.querySelector(' + JSON.stringify(lane + " .md tbody td") + ');const c=getComputedStyle(cell);const b=document.querySelector("#settings");return {left:c.paddingLeft,top:c.paddingTop,button:b.getBoundingClientRect().height,icon:b.querySelector("svg").getBoundingClientRect().width};})()');
   assert.deepEqual(sizes, { left: "12px", top: "8px", button: 36, icon: 16 });
-  await shoot("workflow-completed-table");
+  await shoot("markdown-table");
+  await send(lane, '!update ' + JSON.stringify({ sessionUpdate: "tool_call", toolCallId: "notes", title: "Read notes", kind: "read", status: "completed" }));
   const tool = lane + " .entry.tool";
+  await until(() => has(tool), "tool row");
   assert.equal(await js("getComputedStyle(" + q(tool + " > summary") + ", '::before').content"), "none", "tool rows do not get a second generic disclosure arrow");
   assert.ok(await js('[...document.querySelectorAll(' + JSON.stringify(tool) + ')].every(e=>e.tagName==="DETAILS"&&!e.open)'), "tools are one-line collapsed details");
   assert.equal(await js('getComputedStyle(document.querySelector(' + JSON.stringify(tool + " summary") + ')).height'), "24px");

@@ -8,10 +8,9 @@ import { test } from "node:test";
 import { Connection, PluginPublication, ToolContext, conversationEntry } from "@xsb/protocol";
 import { Hooks } from "../src/hooks.ts";
 import { Hub } from "../src/hub.ts";
-import { serveMcp, BRIDGE_ATTACH } from "../src/mcp.ts";
 import { Paths } from "../src/paths.ts";
 import type { LiveSession } from "../src/session.ts";
-import { contextServer } from "../src/tool-context.ts";
+import { contextServer, serveToolContext } from "../src/tool-context.ts";
 
 test("tool context is scoped, read-only, and streams turn changes without posting mail", async () => {
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
@@ -21,14 +20,13 @@ test("tool context is scoped, read-only, and streams turn changes without postin
   const handlers = new Map<string, (p: any) => any>(), notifications: any[] = [];
   const conn = { isClosed: false, closed: new Promise<void>((r) => { end = r; }), onRequest(name: string, fn: any) { handlers.set(name, fn); }, notify(name: string, state: any) { notifications.push({ name, state }); }, close() { closed = true; this.isClosed = true; end(); } };
   const hub = { state: { agents: new Map([["a", {}]]), mail: new Map() }, kernel: { hooks }, stopping: false };
-  serveMcp(hub as any, conn as any, () => undefined, (token) => valid && token === "readonly" ? owner as any : undefined);
+  serveToolContext(hub as any, conn as any, (token) => valid && token === "readonly" ? owner as any : undefined);
   assert.equal(handlers.get(ToolContext.attach)!({ token: "readonly" }).turnId, null);
   frame = { ...frame, turnId: "turn-1", active: true, turns: [{ id: "turn-1", startedAt: 100 }] };
   hooks.emit("acp.turn_changed", { sessionId: "sa", agentId: "a" }); await hooks.settled();
   assert.equal(notifications.at(-1).state.turnId, "turn-1");
   assert.equal(hub.state.mail.size, 0);
   assert.ok(!handlers.has("_xsb/tool-events/publish"));
-  assert.throws(() => handlers.get(BRIDGE_ATTACH)!({ token: "readonly" }), /unknown bridge token/);
   hooks.emit("acp.turn_changed", { sessionId: "sb", agentId: "b" }); await hooks.settled();
   assert.equal(notifications.length, 1);
   valid = false;
@@ -97,7 +95,6 @@ test("the publication socket accepts Markdown, attributes it to its plugin and d
 
   for (const token of ["unknown", first.read, root.bridgeToken])
     await assert.rejects(publish({ ...input, token }), /credential/);
-  await assert.rejects(client.request(BRIDGE_ATTACH, { token: first.alpha }), /unknown bridge token/);
   await assert.rejects(client.request(ToolContext.attach, { token: first.alpha }), /revoked/);
   for (const field of ["role", "sessionUpdate", "toolCallId", "_meta", "source", "sessionId", "target", "workflow", "content"])
     await assert.rejects(publish({ ...input, [field]: "forged" }), /Expected/);

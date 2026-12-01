@@ -23,7 +23,6 @@ try {
   // Exercise the real tab/focus routing with only unrelated app state and panels stubbed.
   const panelStubs = {
     "./app.js": `export const state = window.auditState; export const rootSession = () => 'sa'; export const rememberPosition = () => {}; export const refreshPreview = () => {}; export const renderArtifact = () => {}; export const revealArtifacts = () => {};`,
-    "./workflow.js": `export const currentFlow = () => null; export const renderWorkflow = () => {};`,
     "./artifacts.js": `export const artifactLabel = () => '';`,
     "./file-icons.js": `export const fileIcon = () => null;`,
     "./menu.js": `export const openContextMenu = () => {};`,

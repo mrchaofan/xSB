@@ -36,7 +36,7 @@ function conversation(hub: Hub, paths: Paths, name: string) {
   return { session, transcript, file };
 }
 
-const listed = (hub: Hub) => [...hub.state.agents.values()].filter((a) => a.conversation && !hub.isDeleted(a)).map((a) => a.name);
+const listed = (hub: Hub) => [...hub.state.agents.values()].filter((a) => a.conversation && !a.deleted).map((a) => a.name);
 
 test("a deleted conversation leaves the list at once; cleaning up removes its files and records for good", async (t) => {
   const { hub, paths, stopped } = setup(t);
@@ -70,7 +70,7 @@ test("deleting a conversation that is working stops it first, then deletes it", 
   let working = true;
   Object.defineProperty(busy.session, "busy", { get: () => working });
   const stops: string[] = [];
-  hub.workflows.userStop = ((s: any) => { stops.push(s.id); setTimeout(() => { working = false; }, 10); }) as any;
+  hub.delivery.userStop = ((s: any) => { stops.push(s.id); setTimeout(() => { working = false; }, 10); }) as any;
   await hub.deleteConversation(busy.session.agentId);
   assert.deepEqual(stops, [busy.session.id], "the user's stop, once");
   assert.deepEqual(listed(hub), []);
@@ -80,7 +80,6 @@ test("a conversation whose work does not end after the stop is not deleted", asy
   const { hub, paths } = setup(t);
   const busy = conversation(hub, paths, "busy");
   Object.defineProperty(busy.session, "busy", { get: () => true });
-  hub.workflows.userStop = (() => {}) as any;
   hub.delivery.userStop = (() => {}) as any;
   let clock = Date.now();
   t.mock.method(Date, "now", () => (clock += 5_000));

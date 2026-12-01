@@ -143,8 +143,8 @@ function limitRows(items, backend, failure) {
 }
 
 let archivePage;
-export function refreshArchiveSettings(owner) {
-  if (dialog.open && state.settings === "archived") archivePage?.refresh(owner);
+export function refreshArchiveSettings() {
+  if (dialog.open && state.settings === "archived") archivePage?.refresh();
 }
 
 function archivedConversations() {
@@ -163,7 +163,7 @@ function archivedConversations() {
   const list = h("div", { class: "archive-list" },
     h("section", { class: "settings-card" }, settingRow(t("archive.auto"), t("archive.autoHint"), control)), search, rows);
   const preview = h("section", { class: "archive-preview", hidden: true });
-  let selected, picker, body;
+  let selected;
 
   function restoreButton(agent) {
     return h("button", { class: "btn sm archive-restore", "aria-label": t("archive.restoreName", { name: agent.name }), onclick: async e => {
@@ -177,7 +177,7 @@ function archivedConversations() {
   }
   function renderList() {
     const query = search.value.trim().toLocaleLowerCase(language);
-    const archived = state.agents.filter(a => !a.workflowOwner && a.archivedAt && a.name.toLocaleLowerCase(language).includes(query))
+    const archived = state.agents.filter(a => a.archivedAt && a.name.toLocaleLowerCase(language).includes(query))
       .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || a.name.localeCompare(b.name, language));
     fill(rows, ...archived.map(a => h("div", { class: "archive-row settings-entity", "data-agent": a.id },
       h("div", { class: "setting-copy" }, h("strong", {}, a.name),
@@ -202,30 +202,18 @@ function archivedConversations() {
     preview.hidden = false;
     preview.dataset.agent = agent.id;
     failure.textContent = status.textContent = "";
-    body = h("div", { class: "archive-history" });
+    const body = h("div", { class: "archive-history" });
     const backButton = h("button", { class: "btn sm archive-back", onclick: back }, h("span", { html: ICON.back }), t("archive.back"));
-    picker = h("select", { "aria-label": t("archive.select"), onchange: e => showArchiveTranscript(body, e.target.value) });
     fill(preview, h("div", { class: "archive-preview-actions" }, backButton, restoreButton(agent)),
-      h("div", { class: "archive-preview-title" }, h("h2", {}, agent.name), h("small", {}, t("archive.readonly")), picker), body);
-    refreshTranscripts(agent);
+      h("div", { class: "archive-preview-title" }, h("h2", {}, agent.name), h("small", {}, t("archive.readonly"))), body);
+    showArchiveTranscript(body, agent.id);
     backButton.focus();
   }
-  function refreshTranscripts(agent) {
-    const related = agent.mainSessionId ? state.agents.filter(a => a.workflowOwner === agent.mainSessionId && a.mainSessionId) : [];
-    const showing = body.firstElementChild?.dataset.agent;
-    const id = related.some(a => a.id === showing) ? showing : agent.id;
-    fill(picker, h("option", { value: agent.id }, t("archive.main")), ...related.map(a => h("option", { value: a.id }, a.name)));
-    picker.hidden = !related.length;
-    picker.value = id;
-    if (id !== showing) showArchiveTranscript(body, id);
-  }
   renderList();
-  return { el: h("div", { class: "archive-page" }, list, preview, failure, status), refresh(owner) {
+  return { el: h("div", { class: "archive-page" }, list, preview, failure, status), refresh() {
     control.checked = state.autoArchive;
-    if (!selected) { if (!owner) renderList(); return; }
-    const agent = agentOf(selected);
-    if (!agent?.archivedAt) back();
-    else if (owner && owner === agent.mainSessionId) refreshTranscripts(agent);
+    if (!selected) renderList();
+    else if (!agentOf(selected)?.archivedAt) back();
   } };
 }
 

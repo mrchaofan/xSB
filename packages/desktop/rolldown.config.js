@@ -3,7 +3,6 @@
 //   dist/app/main.js          Electron's main process (with the hub's client side)
 //   dist/app/preload.cjs      the sandboxed preload
 //   dist/bin/xsb-hub          the hub daemon, started by main as a process of its own
-//   dist/bin/xsb-mcp-bridge   the MCP bridge, started by the hub for each backend session
 //   dist/bin/claude-agent-acp, codex-acp   the ACP wrappers of the agents that do not speak ACP themselves
 //   dist/plugins/<name>/      the plugins shipped with the app (plugins/<name>/.mcp.json, which starts ./server.mjs):
 //                             the same layout as a plugin the user adds (the hub's plugins.ts)
@@ -11,7 +10,7 @@
 //                             and what a window draws over its web pages (overlay.html, annotation.html)
 //
 // The layout repeats the sources': code in one directory finds the pages in
-// ../renderer, the hub's two programs in ../bin (see daemon.ts and mcp.ts in @xsb/hub) and the shipped plugins in
+// ../renderer, the hub's program in ../bin (see daemon.ts in @xsb/hub) and the shipped plugins in
 // ../plugins: the same in development (packages/desktop/dist) and in the packed app (asar is off).
 //
 // What is bundled is the whole code: package.json lists it under devDependencies, as only the build needs it. Its
@@ -83,7 +82,6 @@ export default defineConfig([
   { ...node, input: "src/main.ts", output: { file: "dist/app/main.js", format: "esm", codeSplitting: false } },
   { ...node, input: "src/preload.cjs", output: { file: "dist/app/preload.cjs", format: "cjs" } },
   program("xsb-hub", "../hub/bin/xsb-hub"),
-  program("xsb-mcp-bridge", "../hub/bin/xsb-mcp-bridge"),
   acpWrapper("claude-agent-acp", wrapper("claude-agent-acp")),
   acpWrapper("codex-acp", "src/codex-acp.mjs"),
   plugin("browser", "src/browser-mcp.ts"),

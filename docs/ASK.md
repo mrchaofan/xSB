@@ -22,14 +22,12 @@ Hub 把每个表单绑定到发起问题的 turn 和后端连接。仍在该 tur
 
 主会话正常结束一轮时，Codex 的异步问题可继续作答，直至下一个 Hub turn 开始。空闲时的答复仍返回原 ACP 请求。若 Codex 随后自行启动后端执行，Hub 将其记为回合外活动。该执行不会获得新的业务任务或该会话的 Hub MCP 工具权限。后台工作（后端列出的后台工具、终端或无主 run）发起的提问不属于任何 turn，跨 turn 和用户停止保持可答，换绑、断线或重启时失效；详见 [turn 生命周期契约](TURN-LIFECYCLE.md)。
 
-任务 Agent 的表单只在本次指派的执行轮内有效。需要答案时，任务 Agent 在同一轮收到同步答复后继续并调用 `finish`。节点结束、暂停或停止均会撤销未答问题。涉及整个方案或指派范围的决定由任务 Agent 按工作流规则升级给主会话。[工作流指南](WORKFLOWS.md)
-
 ## 关键决策征询偏好
 
 设置中的「AI 协作 → 关键决策征询」控制 AI 主动邀请用户参与重大决策的频率。全局默认关闭，工作区可继承全局设置或显式开启、关闭。开启时，Agent 会在目标、验收标准或范围、成本、时间、质量存在重要取舍时，先查阅已有材料，再向用户说明推荐方案及理由。关闭时，Agent 优先自主判断，在用户明确要求征询或缺少必要信息时提问。
 
 可选问题被跳过时，Agent 可以采用合理默认并说明。需要明确答复或授权的步骤继续等待。操作审批和身份验证各用自己的流程。
 
-全局值保存在 `~/.xsb2_global/config.json` 的 `consultUser` 字段，工作区覆盖保存在 `.xsb2/config.json` 的同名字段。选择继承会移除工作区覆盖。主会话在空闲时刷新设置。已建立任务节点保留创建时固定的角色和征询偏好。
+全局值保存在 `~/.xsb2_global/config.json` 的 `consultUser` 字段，工作区覆盖保存在 `.xsb2/config.json` 的同名字段。选择继承会移除工作区覆盖。主会话在空闲时刷新设置。
 
 [ACP 客户端能力](ACP-CLIENT-CAPABILITIES.md) · [ACP v2 表单规范](https://github.com/agentclientprotocol/agent-client-protocol/blob/927e31867b31b1e3c961c7edee7e3680b90be718/docs/protocol/v2/draft/elicitation.mdx#foreground-state) · [Codex 异步提问](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.0/docs/async-questions.md)

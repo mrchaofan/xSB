@@ -11,16 +11,22 @@
  *   annotation   the editor of the note on the element the user selected (renderer/annotation.js)
  *   control      the shield over a page an agent drives
  *   page         the page shown
+ *   document     the window's document (app-window.ts)
+ *   under        the page shown, while the document draws a dialog or popover over it
+ *
+ * Under the document the page shows through the hole the document leaves for it and takes no input; its shield
+ * and editor, which would cover the dialog, are not shown meanwhile.
  *
  * A window shows one page at a time. The shield takes the user's mouse and
  * leaves the keyboard focus where it was; the editor takes the focus when the
  * user selects an element and gives it back to the page when it closes.
  */
 import { WebContentsView } from "electron";
-import type { BrowserWindow, Rectangle, WebContents } from "electron";
+import type { Rectangle, WebContents } from "electron";
+import type { AppWindow } from "./app-window.ts";
 import { Overlay } from "./overlay.ts";
 import type { AnnotationTarget, Tone } from "./page-annotations.ts";
-import { ViewStack } from "./view-stack.ts";
+import type { ViewStack } from "./view-stack.ts";
 
 /** A page as a window shows it: what pages.ts tells about it. `annotation`: the user is annotating it. */
 export type ShownPage = { id: string; view: WebContentsView; controlling: boolean; annotation?: { tone: Tone; target: AnnotationTarget | null } };
@@ -55,22 +61,22 @@ const sendWhenLoaded = (contents: WebContents, event: object): void => {
 };
 
 export class PageHost {
-  readonly win: BrowserWindow;
+  readonly win: AppWindow;
   readonly document: WebContents;
   readonly overlay: Overlay;
   private stack: ViewStack;
   private shell: HostShell;
-  private shown?: { page: ShownPage; bounds: Rectangle; lent?: boolean };
+  private shown?: { page: ShownPage; bounds: Rectangle; lent?: boolean; under?: boolean };
   private shield?: WebContentsView;
   private editor?: WebContentsView;
   /** What the editor was last told: a new selection is a new note. */
   private editing?: { pageId: string; seq: number; tone: Tone };
 
-  constructor(win: BrowserWindow, shell: HostShell) {
+  constructor(win: AppWindow, shell: HostShell) {
     this.win = win;
     this.document = win.webContents;
     this.shell = shell;
-    this.stack = new ViewStack(win.contentView);
+    this.stack = win.stack;
     this.overlay = new Overlay(win, this.stack, shell.overlayUrl, shell.preload);
   }
 
@@ -89,8 +95,8 @@ export class PageHost {
     if (slot && !slot.lent && (slot.page.view.webContents.isFocused() || this.editor?.webContents.isFocused() || this.shield?.webContents.isFocused())) return slot.page.id;
   }
 
-  /** Show `page` at `given`, a rectangle of the window's document. An empty one shows nothing. */
-  place(page: ShownPage, given: Rectangle, lent = false): void {
+  /** Show `page` at `given`, a rectangle of the window's document, `under` it or over it. An empty one shows nothing. */
+  place(page: ShownPage, given: Rectangle, lent = false, under = false): void {
     if (![given.x, given.y, given.width, given.height].every(Number.isFinite)) throw new Error("invalid page bounds");
     const size = this.win.getContentBounds();
     // The slot is measured in the document's CSS pixels. Native view bounds are window DIPs.
@@ -101,7 +107,7 @@ export class PageHost {
     const bounds = { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
     if (!bounds.width || !bounds.height) return this.remove(page.id);
     if (this.shown && !this.shown.lent && (this.shown.page.id !== page.id || lent)) this.takePage(this.shown.page.view);
-    this.shown = { page, bounds, lent };
+    this.shown = { page, bounds, lent, under };
     this.drawSlot();
   }
 
@@ -141,8 +147,11 @@ export class PageHost {
   private drawSlot(): void {
     const slot = this.shown!;
     if (!slot.lent) {
+      const contents = slot.page.view.webContents;
+      // Under the document the page takes no input: the dialog over it has the keyboard.
+      if (slot.under && contents.isFocused() && this.win.isFocused()) this.document.focus();
       slot.page.view.setBounds(slot.bounds);
-      this.stack.put(slot.page.view, "page");
+      this.stack.put(slot.page.view, slot.under ? "under" : "page");
     }
     this.decorate();
   }
@@ -172,7 +181,7 @@ export class PageHost {
 
   private decorate(): void {
     if (this.win.isDestroyed()) return;
-    const { page, bounds } = (this.shown?.lent ? undefined : this.shown) ?? {};
+    const { page, bounds } = (this.shown?.lent || this.shown?.under ? undefined : this.shown) ?? {};
     if (page?.controlling && bounds) {
       const shield = (this.shield ??= this.createShield());
       shield.setBounds(bounds);
