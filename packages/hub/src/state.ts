@@ -49,6 +49,11 @@ export type SessionRec = {
    * conversation so far (session.ts, `renewed`). The session stays the same.
    */
   renew?: boolean | "stopped" | "isolated" | "project_moved";
+  /**
+   * The conversation grew past its limit: before its next input the backend compacts it natively in the same backend
+   * session (`/compact`); only if that fails does it go on in a new backend session with a handoff (session.ts, `recover`).
+   */
+  compact?: boolean;
   /** How much of the backend's context window the conversation used at the end of its last turn, in tokens. */
   used?: number;
   /** Backend window and conservative renewal point, scoped to this conversation/backend. */
@@ -88,6 +93,8 @@ export type SessionRec = {
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */
   contextExecution?: { messageId: string };
   title?: string;
+  /** When the user last sent this conversation a message: the sidebar lists a workspace's conversations by it. */
+  promptedAt?: string;
   /** Incremented by a user stop: results of earlier work are retained without waking this session. */
   workGeneration?: number;
   createdAt: string;

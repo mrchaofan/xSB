@@ -12,7 +12,7 @@ const main = [
   { ...tool("guide", "Read the workflow authoring guide, a runnable JSONL example in the project's language and guidance for handling node notices.", {}), annotations: { readOnlyHint: true } },
   tool(
     "plan",
-    "xSB workflow: save a candidate DAG for review with node names in the conversation language. " + graphRows,
+    "xSB workflow: save a candidate DAG for review with node names in the conversation language. Only for complex work whose graph branches, runs tasks in parallel or joins; do linear step-by-step work directly instead. " + graphRows,
     { graphJsonl: string },
     ["graphJsonl"],
   ),

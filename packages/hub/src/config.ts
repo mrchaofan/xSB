@@ -67,14 +67,15 @@ export type GlobalConfig = {
  * default and the range a client may set (whole numbers); this table is the one place they are defined.
  *
  * Per backend, for they depend on its model (`backendLimits.<backend>`):
- *   sessionTokens            past how many tokens of context a conversation goes on in a new backend session
+ *   sessionTokens            a cap the user sets on where a conversation goes on in a new backend session; by default
+ *                            none: it renews at 80% of the window its backend reports (session.ts, `contextLimit`)
  *   promptTokens             the hub's estimated budget for standing instructions, input and handoff together
  *   contextReserveTokens     headroom kept within it for output, backend additions and estimation error
  *   toolOutputTokens         the estimated budget of one tool response or result the hub controls
  *   contextRecoveryAttempts  safe retries of a context refusal with no observed execution, per input; 0 disables
  */
 export const BACKEND_LIMITS = {
-  sessionTokens: { default: 150_000, min: 10_000, max: 2_000_000 },
+  sessionTokens: { default: 2_000_000, min: 10_000, max: 2_000_000 },
   promptTokens: { default: 32_000, min: 4_000, max: 2_000_000 },
   contextReserveTokens: { default: 8_192, min: 1_024, max: 200_000 },
   toolOutputTokens: { default: 4_000, min: 500, max: 200_000 },

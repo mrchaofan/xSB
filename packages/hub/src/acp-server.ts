@@ -14,7 +14,7 @@ import { Paths } from "./paths.ts";
 import { conversed, ops } from "./state.ts";
 import type { LiveSession } from "./session.ts";
 import { historyPage, historyImage, historyFiles } from "./history.ts";
-import { newId, VERSION } from "./util.ts";
+import { newId, now, VERSION } from "./util.ts";
 import { conversationTitle } from "./prompts.ts";
 
 /** One connected ACP client, as the hub sees it. */
@@ -165,10 +165,11 @@ export class Client {
       session.clearSuggestions();
       hub.elicitations.cancel(session, "blocking");
       hub.workflows.input(session,origin.messageId,p.prompt,p._meta?.[Workflow.target]);
-      if (!session.rec.title && !hub.agent(session.agentId).workflowOwner) {
-        const first = p.prompt.find((b: any) => b.type === "text")?.text?.trim();
+      if (!hub.agent(session.agentId).workflowOwner) {
+        const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
         const title = typeof first === "string" ? conversationTitle(first) : "";
-        if (title) { session.save({title}); hub.agentChanged(session.agentId); }
+        session.save({ promptedAt: now(), ...(title && { title }) });
+        hub.agentChanged(session.agentId);
       }
       const messageId = origin.messageId;
       // An interruption is the workflow's only once the model has it: one that never gets there blocks nothing.

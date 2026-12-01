@@ -57,6 +57,9 @@ fs.writeFileSync(
       missing: { command: "xsb-no-such-command" },
       "context-refusal": { command: node, args: [MOCK, "--context-refusal", "--context-refusal-file", path.join(project, "refused-once")] },
       "context-refusal-always": { command: node, args: [MOCK, "--context-refusal-always"] },
+      compacting: { command: node, args: [MOCK, "--compact"] },
+      "compact-fails": { command: node, args: [MOCK, "--compact-fails"] },
+      "compacting-refusal": { command: node, args: [MOCK, "--compact", "--context-refusal", "--context-refusal-file", path.join(project, "refused-before-compacting")] },
       unisolated: { command: node, args: [MOCK, "--no-turn-isolation"] },
       "route-test": { command: node, args: [MOCK, "--no-turn-isolation", "--choose-saved", "Merge"] },
       publisher: { command: node, args: [MOCK, "--plugin", "audit-output"] },
@@ -374,6 +377,25 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.equal(hub.session(explicit.sessionId).rec.title, "Title chosen on creation");
   observer.close();
   console.log("ok conversation rename: persistence, broadcasts, backend titles and running turn");
+}
+// The sidebar orders a workspace's conversations by the user's last message; nothing else moves a conversation up.
+{
+  const older = await create("mock");
+  const newer = await create("mock");
+  const info = (id: string) => hub.agentInfo(hub.agent(id));
+  assert.equal(info(newer.agentId).promptedAt, undefined, "no message yet");
+  await prompt(older.id, "!say FIRST");
+  await prompt(newer.id, "!say SECOND");
+  const first = info(older.agentId).promptedAt!, second = info(newer.agentId).promptedAt!;
+  assert.ok(first && second && first <= second);
+  await prompt(older.id, "!say AGAIN");
+  const again = info(older.agentId).promptedAt!;
+  assert.ok(again >= second, "the latest message moves its conversation first");
+  await conn.request(Agents.set, { agentId: newer.agentId, title: "Renamed later" });
+  assert.equal(info(newer.agentId).promptedAt, second, "renaming is no message");
+  const replay = new State(hub.state.store); replay.load();
+  assert.equal(replay.sessions.get(older.id)?.promptedAt, again);
+  console.log("ok conversations ordered by the user's last message");
 }
 // 5. The user's word never waits. To a generic backend that holds what comes while it works, it goes in when
 // the work it does is done, and the turn goes on with it: one turn, answered when the message is inserted.
@@ -837,6 +859,61 @@ let refusedId: string;
   assert.ok(history.turns.some((turn: { reply: string }) => turn.reply.includes("KEEP-THIS-DECISION")));
   assert.equal(hub.session(resumed).rec.contextHandoffPending, undefined);
   console.log("ok 43 pending handoffs and selected model survive restart");
+}
+// A long conversation is renewed only past 80% of the window its backend reported, and a restart renews nothing:
+// the window is kept with the usage, and one a record lacks is learned from the first response, not guessed.
+for (const window of [true, false]) {
+  const session = await create("mock");
+  await prompt(session.id, "!usage 600000\n!say LONG");
+  await idle(session.agentId);
+  assert.equal(session.rec.renew, undefined, "600K of a 1M window is no renewal");
+  assert.equal(session.rec.contextSize, 1_000_000);
+  const backendId = session.rec.backendSessionId;
+  if (!window) session.save({ contextSize: undefined });
+  await hub.shutdown(); conn.close();
+  hub = new Hub(project); await hub.start(); conn = await connect();
+  await conn.request("session/resume", { sessionId: session.id });
+  await prompt(session.id, "!say AFTER-RESTART");
+  const rec = hub.session(session.id).rec;
+  assert.equal(rec.backendSessionId, backendId, "the first turn after a restart goes on in the same backend session");
+  assert.equal(rec.renew, undefined);
+  const kinds = hub.state.store.read(Paths.transcript(session.agentId, session.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  assert.deepEqual(kinds, [], "no boundary");
+}
+console.log("ok renewal needs a reported window, and a restart renews nothing");
+// Past the limit, the backend compacts the conversation in its own session before the next input; a new backend
+// session with a handoff only when that fails. A refusal as too long is compacted the same way, then given again.
+{
+  const kinds = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const shown = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).map((r: any) => JSON.stringify(r.update)).join("\n");
+  for (const [backend, compacts] of [["compacting", true], ["compact-fails", false]] as const) {
+    const session = await create(backend);
+    await prompt(session.id, "!usage 850000\n!say LONG");
+    await idle(session.agentId);
+    const backendId = session.rec.backendSessionId;
+    assert.equal(session.rec.compact, true, "past 80% of the window the next input is compacted first");
+    assert.equal(session.rec.renew, undefined);
+    assert.equal(backendId !== undefined, true);
+    await prompt(session.id, "!say NEXT-AFTER-LIMIT");
+    assert.match(said.get(session.id)!, /NEXT-AFTER-LIMIT/);
+    const rec = hub.session(session.id).rec;
+    assert.equal(rec.compact, undefined);
+    if (compacts) {
+      assert.equal(rec.backendSessionId, backendId, "compaction keeps the backend session");
+      assert.deepEqual(kinds(session), ["compacted"]);
+      assert.equal(hub.session(session.id).composerState().used !== undefined && hub.session(session.id).composerState().used! < 100000, true);
+    } else {
+      assert.notEqual(rec.backendSessionId, backendId, "a failed compaction goes on in a new backend session");
+      assert.deepEqual(kinds(session), ["renewed"]);
+    }
+    assert.doesNotMatch(shown(session), /\/compact/, "the command itself is not shown");
+  }
+  const refused = await create("compacting-refusal");
+  await prompt(refused.id, "!say AFTER-REFUSAL");
+  assert.match(said.get(refused.id)!, /AFTER-REFUSAL/);
+  assert.deepEqual(kinds(refused), ["compacted"], "a refusal is compacted, then the input is given again");
+  assert.equal(hub.session(refused.id).rec.renew, undefined);
+  console.log("ok compaction first: past the limit and on a refusal, a new backend session only when it fails");
 }
 
 // 43b. A new conversation's backend session is opened for its settings and given nothing: one that cannot be resumed

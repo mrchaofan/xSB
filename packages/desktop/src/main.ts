@@ -790,9 +790,17 @@ const folderOf = (argv: string[], cwd: string): string | undefined => {
   return folder && path.resolve(cwd, folder);
 };
 
-/** Bring the app in front of the user: a window of it, the hidden one included, or a new one when it has none. */
+/** The app's windows, a page's own window included, the one the user used last first. */
+let used: BrowserWindow[] = [];
+app.on("browser-window-focus", (_event, win) => { used = [win, ...used.filter((w) => w !== win && !w.isDestroyed())]; });
+
+/**
+ * Bring the app in front of the user: the window they used last (the hidden last one included), else a window of it,
+ * or a new one when it has none.
+ */
 function reveal(): void {
-  const win = BrowserWindow.getAllWindows().find((w) => panels.has(w.webContents.id));
+  const usable = (w: BrowserWindow): boolean => !w.isDestroyed() && (panels.has(w.webContents.id) ? !leaving.has(w.webContents.id) : w.isVisible());
+  const win = used.find(usable) ?? BrowserWindow.getAllWindows().find((w) => panels.has(w.webContents.id) && usable(w));
   if (!win) return void createWindow();
   bringForward(win);
 }

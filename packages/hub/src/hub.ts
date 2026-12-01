@@ -284,6 +284,7 @@ export class Hub {
       state,
       mainSessionId: rec?.id,
       ...(rec && conversed(rec) ? { conversed: true } : {}),
+      ...(rec?.promptedAt && !agent.workflowOwner ? { promptedAt: rec.promptedAt } : {}),
       ...(asking ? { asking: true } : {}),
       ...(background ? { background } : {}),
       ...(backgroundAsking ? { backgroundAsking: true } : {}),

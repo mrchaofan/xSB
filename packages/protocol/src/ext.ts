@@ -80,6 +80,8 @@ export type AgentInfo = AgentSpec & {
    * session may already be open for its settings.
    */
   conversed?: boolean;
+  /** When the user last sent its conversation a message; absent before the first. Lists are ordered by it, newest first. */
+  promptedAt?: string;
   /** The agent asked the user something (`Question`) and waits for the reply; its state stays what its work is. */
   asking?: boolean;
   /** How many items its main session's ACP `background` list has; the state stays the foreground's. */

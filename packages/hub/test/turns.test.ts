@@ -66,6 +66,7 @@ function setup(t: test.TestContext, reopen?: string) {
     (session as any).ensureBackend = async () => {
       if (!(session as any).backend) {
         (session as any).backend = backend;
+        (session as any).setup = { availableCommands: [] };
         session.save({ backendSessionId: `backend-${to.agentId}-${++generation}`, renew: undefined, contextEpoch: (session.rec.contextEpoch ?? 0) + 1 });
       }
       return backend;
@@ -209,6 +210,20 @@ test("submit rechecks a provider steer after the enclosing transaction commits",
   idle(); await settle();
 });
 
+test("a Codex context refusal, shown as text before its error, recovers like Claude's", async (t) => {
+  const { session, state, A, B, give, settle } = setup(t);
+  const task = give(A, B, "too much context for codex"); await settle();
+  const prior = session.rec.backendSessionId!;
+  const said = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.";
+  session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: said + "\n\n" } });
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error", data: { message: said, codexErrorInfo: "contextWindowExceeded" } } });
+  await settle();
+  assert.equal(session.busy, true, "the input is given again in a new backend session");
+  assert.notEqual(session.rec.backendSessionId, prior);
+  assert.equal(session.rec.contextRecovery?.attempts, 1);
+  assert.equal(state.tasks.get(task.id)!.status, "running");
+});
+
 test("context refusal recovers the same task without publishing a terminal result, and records the attempt", async (t) => {
   const { session, state, hub, A, B, give, settle, effects } = setup(t);
   const task = give(A, B, "too much context"); await settle();
@@ -304,6 +319,26 @@ test("reported context windows reserve headroom below the configured token limit
   assert.equal(session.rec.used, undefined);
 });
 
+test("renewal waits for a reported window and then renews at 80% of it, or at a lower sessionTokens", async (t) => {
+  const { session, hub, A, B, give, settle, idle } = setup(t);
+  const turn = async (used: number, size?: number) => {
+    give(A, B, `uses ${used}`); await settle();
+    session.onBackendUpdate({ sessionUpdate: "usage_update", used, ...(size ? { size } : {}) });
+    idle(); await settle();
+  };
+  const policy = contextPolicy("mock");
+  await turn(500_000);
+  assert.equal(session.rec.renew, undefined, "no window reported: no renewal on a guess");
+  await turn(376_843, 1_000_000);
+  assert.equal(session.rec.renew, undefined, "a 1M window is not renewed at 376K");
+  await turn(820_000, 1_000_000);
+  assert.equal(session.rec.renew, true, "80% of the reported window renews");
+
+  hub.policy = () => ({ ...policy, sessionTokens: 200_000 });
+  await turn(210_000, 1_000_000);
+  assert.equal(session.rec.renew, true, "a sessionTokens the user lowered caps a larger window");
+});
+
 test("unrelated backend failures retain the conversation", async (t) => {
   const { session, A, B, give, settle } = setup(t);
   give(A, B, "rate limited"); await settle();
@@ -389,6 +424,42 @@ test("user cancellation during binding recovery cannot resume the old task", asy
   finish(); await settle();
   assert.equal(state.tasks.get(task.id)!.status, "cancelled");
   assert.equal(session.busy, false);
+});
+
+test("a refusal is compacted in the same backend session first; a user stop during compaction cancels the turn", async (t) => {
+  for (const stopping of [false, true]) {
+    const { session, state, A, B, give, settle, hub, prompts } = setup(t);
+    const task = give(A, B, "compact first"); await settle();
+    const backendId = session.rec.backendSessionId;
+    const asked: string[] = [];
+    const backend = (session as any).backend;
+    backend.conn = { request: async (_method: string, p: any) => { asked.push(p.prompt[0].text); return {}; } };
+    (session as any).setup = { availableCommands: [{ name: "compact" }] };
+    const before = prompts.length;
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long" } });
+    await settle();
+    assert.deepEqual(asked, ["/compact"]);
+    assert.ok(session.current!.compacting, "compacting before the input is given again");
+    if (stopping) {
+      hub.delivery.userStop(session);
+      session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" });
+      await settle();
+      assert.equal(state.tasks.get(task.id)!.status, "cancelled");
+      assert.equal(prompts.length, before, "a stopped turn's input is not given again");
+      continue;
+    }
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+    session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("Compacted.") });
+    session.onBackendUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+    session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+    await settle(); await settle();
+    assert.equal(session.rec.backendSessionId, backendId, "the same backend session");
+    assert.equal(prompts.length, before + 1, "the input is given again after compaction");
+    assert.equal(state.tasks.get(task.id)!.status, "running");
+    const updates = state.store.read(Paths.transcript(B.agentId, B.sessionId)).map((r: any) => r.update);
+    assert.deepEqual(updates.flatMap((u: any) => u._meta?.[Boundaries.key]?.kind ?? []), ["compacted"]);
+    assert.ok(!updates.some((u: any) => u.content?.text === "Compacted."), "the command's own output is not shown");
+  }
 });
 
 test("user input during context recovery protects and joins that turn before backend insertion", async (t) => {
