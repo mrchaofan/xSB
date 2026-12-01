@@ -352,7 +352,7 @@ function openLane(agentId, panel, readonly) {
     setReferenceTarget(agentId);
   };
   const capabilities = composerCapabilities(editor);
-  const background = backgroundBar(agentId, item => viewBackground(agentId, item), !!readonly);
+  const background = backgroundBar(agentId, !!readonly);
   const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
     !panel && !readonly && !agentOf(agentId).conversed);
   // 主会话可以换后端（任务节点的后端由工作流决定）。
@@ -565,20 +565,6 @@ setInterval(() => {
   document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity);
   document.querySelectorAll(".lane:has(.background-bar:not([hidden]))").forEach(lane => lane.background?.tick());
 }, 1000);
-
-/** 后台条的“查看”：展开并滚到这项的工具卡（终端由工作区并到它的工具卡上）。 */
-function viewBackground(agentId, item) {
-  const lane = laneOf(agentId);
-  const entries = state.transcripts[agentId] ?? [];
-  const entry = entries.find(e => e.kind === "tool" && e.background && (e.id.endsWith(`:${item.id}`) || item.title && e.title?.split(/\r?\n/)[0].trim() === item.title))
-    ?? entries.find(e => e.kind === "tool" && e.id.endsWith(`:${item.id}`));
-  const node = entry && lane?.querySelector(`.entry[data-id="${CSS.escape(entry.id)}"]`);
-  const details = node?.matches("details") ? node : node?.querySelector("details");
-  if (!details) return false;
-  details.open = true;
-  details.scrollIntoView({ block: "center", behavior: "smooth" });
-  return true;
-}
 
 function upsertEntry(agentId, entry) {
   const lane = transcriptOf(agentId);

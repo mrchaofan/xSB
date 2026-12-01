@@ -1,5 +1,5 @@
 // 后台条：对话的 ACP 后台列表（后端声明的、回合结束后仍在运行的工作）。
-// 有后台工作时才出现在输入框上方；收起时一行概况，展开后每项可查看、可单独停止。
+// 有后台工作时才出现在输入框上方；收起时一行概况，展开后每项可单独停止。
 // 停止只对后端声明可停止的项开放，没有“全部停止”：某项停不了时不会只停掉一部分。
 import { ICON, h, fill } from "./dom.js";
 import { t } from "./i18n.js";
@@ -16,10 +16,10 @@ export function elapsed(since, now = Date.now()) {
 }
 
 /**
- * agentId 的后台条。view(item)：把对话滚到这项的工具卡，找不到返回 false。
+ * agentId 的后台条。
  * 返回 { el, update(items), tick() }；items 是中枢的 ComposerState.background。
  */
-export function backgroundBar(agentId, view, readonly = false) {
+export function backgroundBar(agentId, readonly = false) {
   let items = [], open = false;
   const stopping = new Set(), errors = new Map();
   const el = h("div", { class: "background-bar", hidden: true, role: "region", "aria-label": t("background.title") });
@@ -44,9 +44,6 @@ export function backgroundBar(agentId, view, readonly = false) {
       h("small", { class: "background-kind" }, KINDS.includes(item.type) ? t(`background.type.${item.type}`) : item.type),
       h("span", { class: "background-title", title: item.title ?? item.id }, item.title ?? t("background.untitled")),
       h("small", { class: "background-elapsed", "data-since": item.since ?? "" }, elapsed(item.since)),
-      item.type !== "subagent" && h("button", { type: "button", class: "btn sm", onclick: (e) => {
-        if (!view(item)) { e.currentTarget.disabled = true; e.currentTarget.title = t("background.view.missing"); }
-      } }, t("background.view")),
       !readonly && h("button", { type: "button", class: "btn sm", disabled: !!blocked, title: blocked || t("background.stop.title"),
         onclick: () => stop(item) }, busy ? t("background.stopping") : t("background.stop")),
       errors.has(key) && h("small", { class: "background-error", role: "alert" }, errors.get(key)));
