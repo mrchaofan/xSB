@@ -52,7 +52,8 @@ export const state = {
 
 export const STATE_TEXT = { idle: t("state.idle"), running: t("state.running"), requires_action: t("state.requires_action"), asking: t("state.asking") };
 /** 提问工具等待用户回答时显示"等你回答"。 */
-export const shownState = (agent) => agent.asking && ["idle", "requires_action"].includes(agent.state) ? "asking" : agent.state;
+/** 后台工作等你批准或回答时也算“等你回答”：侧栏不单独显示后台工作。 */
+export const shownState = (agent) => (agent.asking || agent.backgroundAsking) && ["idle", "requires_action"].includes(agent.state) ? "asking" : agent.state;
 export const TASK_TEXT = {
   blocked: t("task.status.blocked"), queued: t("task.status.queued"), running: t("task.status.running"),
   completed: t("task.status.completed"), failed: t("task.status.failed"), cancelled: t("task.status.cancelled"), interrupted: t("task.status.interrupted"),
@@ -159,13 +160,6 @@ async function deleteConversation(agent) {
   finally { deleting.delete(agent.id); renderRail(); }
 }
 
-/** 侧栏里的后台标记：与“正在工作”的状态点分开；后台工作等你批准或回答时换成提醒色。 */
-function backgroundBadge(a) {
-  if (!a.background && !a.backgroundAsking) return null;
-  const label = a.backgroundAsking ? t("background.badge.asking") : t("background.badge", { count: a.background });
-  return h("span", { class: "background-badge", "data-asking": String(!!a.backgroundAsking), title: label, "aria-label": label }, String(a.background ?? "!"));
-}
-
 function renderRail() {
   applyProviderTheme();
   const roots = state.agents.filter(visibleRoot);
@@ -179,7 +173,6 @@ function renderRail() {
       oncontextmenu: (e) => menu(e, a) },
       h("button", { type: "button", class:"session-row", "aria-pressed":String(state.open.includes(a.id)), disabled: deleting.has(a.id) },
         avatarImage(a), h("span",{class:"row-text"},h("strong",{},a.name)), backendMark(a.backend),
-        backgroundBadge(a),
         h("i",{class:"state","data-state":shownState(a),title:STATE_TEXT[shownState(a)]})),
       h("button", { type: "button", class: "icon-btn session-more", "aria-haspopup": "menu", disabled: deleting.has(a.id),
         title: t("rail.more", { name: a.name }), "aria-label": t("rail.more", { name: a.name }), html: ICON.more, onclick: e => {
