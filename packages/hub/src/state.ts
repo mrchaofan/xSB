@@ -88,6 +88,8 @@ export type SessionRec = {
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */
   contextExecution?: { messageId: string };
   title?: string;
+  /** When the user last sent this conversation a message: the sidebar lists a workspace's conversations by it. */
+  promptedAt?: string;
   /** Incremented by a user stop: results of earlier work are retained without waking this session. */
   workGeneration?: number;
   createdAt: string;

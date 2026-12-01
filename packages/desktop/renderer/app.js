@@ -142,6 +142,9 @@ function applyProviderTheme() {
  */
 const deleting = new Set();
 const visibleRoot = (agent) => !agent.workflowOwner && !agent.archivedAt;
+/** 侧栏里的对话：按用户最后一次发送的时间排，新的在上；还没发过的按创建时间。 */
+const railRoots = (keep) => state.agents.filter((a) => a.id === keep || visibleRoot(a))
+  .sort((x, y) => (y.promptedAt ?? y.createdAt ?? "").localeCompare(x.promptedAt ?? x.createdAt ?? ""));
 
 async function archiveConversation(agent, workspace) {
   if (workspace !== state.workspace) return;
@@ -162,7 +165,7 @@ async function deleteConversation(agent) {
 
 function renderRail() {
   applyProviderTheme();
-  const roots = state.agents.filter(visibleRoot);
+  const roots = railRoots();
   const workspace = state.workspace;
   const menu = (e, a) => openNativeContextMenu(e, [
     { label: t("rail.archive"), disabled: a.archiveBlocked || a.state !== "idle" || a.asking || deleting.has(a.id), hint: t("rail.archive.blocked"), run: () => archiveConversation(a, workspace) },
@@ -288,7 +291,7 @@ function activateConversation(agentId) {
 
 // Keep an open settings dialog and the current draft when a conversation leaves the sidebar.
 function leaveConversation(agentId) {
-  const roots = state.agents.filter(a => a.id === agentId || visibleRoot(a));
+  const roots = railRoots(agentId);
   const index = state.open.includes(agentId) ? roots.findIndex(a => a.id === agentId) : -1;
   const next = index >= 0 && (roots[index + 1] ?? roots[index - 1]);
   closeLane(agentId, !!next);
@@ -1075,7 +1078,7 @@ window.onkeydown = (e) => {
   if (document.querySelector("dialog[open]")) return;
   if (e.key === "Escape" && document.body.classList.contains("artifact-focused")) { document.body.classList.remove("artifact-focused"); renderSide(); return; }
   if (e.key === "Escape" && document.body.classList.contains("artifact-expanded")) { document.body.classList.remove("artifact-expanded"); return; }
-  const agent = (e.metaKey || e.ctrlKey) && state.agents.filter(visibleRoot)[Number(e.key) - 1];
+  const agent = (e.metaKey || e.ctrlKey) && railRoots()[Number(e.key) - 1];
   if (!agent) return;
   e.preventDefault();
   focusLane(agent.id);
@@ -1239,7 +1242,7 @@ export async function start() {
   showHub(true);
   $("#lanes").replaceChildren();
   const activeId = recall("xsb.active:" + (state.workspace.id ?? state.workspace.path));
-  const roots = state.agents.filter(visibleRoot);
+  const roots = railRoots();
   const first = roots.find(a => a.id === activeId) ?? roots[0];
   $("#task-conversation").replaceChildren();
   if (first) openLane(first.id);

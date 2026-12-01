@@ -375,6 +375,25 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   observer.close();
   console.log("ok conversation rename: persistence, broadcasts, backend titles and running turn");
 }
+// The sidebar orders a workspace's conversations by the user's last message; nothing else moves a conversation up.
+{
+  const older = await create("mock");
+  const newer = await create("mock");
+  const info = (id: string) => hub.agentInfo(hub.agent(id));
+  assert.equal(info(newer.agentId).promptedAt, undefined, "no message yet");
+  await prompt(older.id, "!say FIRST");
+  await prompt(newer.id, "!say SECOND");
+  const first = info(older.agentId).promptedAt!, second = info(newer.agentId).promptedAt!;
+  assert.ok(first && second && first <= second);
+  await prompt(older.id, "!say AGAIN");
+  const again = info(older.agentId).promptedAt!;
+  assert.ok(again >= second, "the latest message moves its conversation first");
+  await conn.request(Agents.set, { agentId: newer.agentId, title: "Renamed later" });
+  assert.equal(info(newer.agentId).promptedAt, second, "renaming is no message");
+  const replay = new State(hub.state.store); replay.load();
+  assert.equal(replay.sessions.get(older.id)?.promptedAt, again);
+  console.log("ok conversations ordered by the user's last message");
+}
 // 5. The user's word never waits. To a generic backend that holds what comes while it works, it goes in when
 // the work it does is done, and the turn goes on with it: one turn, answered when the message is inserted.
 {
