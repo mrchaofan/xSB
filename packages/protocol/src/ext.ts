@@ -393,7 +393,7 @@ export type QuestionAnswer = string | string[] | null;
 /** A desktop submission for an open form. The id selects the original live callback. */
 export type Answer = { questionId: string; answers?: QuestionAnswer[]; skipped?: boolean };
 
-/** Desktop history pages use byte cursors and image references, leaving ACP replay unchanged. */
+/** Desktop history pages, with opaque cursors and image references naming an event of the session stream; ACP replay is unchanged. */
 export const History = {
   capability: `${NS}/history`,
   page: `_${NS}/history/page`,
