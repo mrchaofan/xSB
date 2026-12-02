@@ -18,7 +18,7 @@ import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import { BackgroundWork } from "./background.ts";
 import { BackendBinding } from "./binding.ts";
-import { ContextBudget, migrationPreface } from "./budget.ts";
+import { ContextBudget } from "./budget.ts";
 import { contextOverflow } from "./context.ts";
 import { SessionFeed } from "./feed.ts";
 import type { Hub } from "./hub.ts";
@@ -715,8 +715,6 @@ export class LiveSession {
     if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
     if (this.runs.current?.turnId === turn.id) batch.runId = this.runs.current.id;
     if (this.rec.contextHandoffPending) this.note("xsb.context.handoff_given");
-    const moved = this.rec.migratedFrom;
-    if (moved?.pending && batch.prefaces.includes(migrationPreface(moved))) this.note("xsb.context.migration_given");
     for (const input of batch.inputs) {
       input.in = true;
       this.receipt(input, true);

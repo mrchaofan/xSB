@@ -63,8 +63,8 @@ export type SessionRec = {
   contextCheckpoint?: string;
   /** Resend the quoted handoff on resume until the new backend confirms its first input. */
   contextHandoffPending?: string;
-  /** The conversation this one continues (`Agents.migrate`), whose frozen record is the blob `ref`; `pending` until a prompt naming it is inserted. */
-  migratedFrom?: { agentId: string; sessionId: string; title: string; backend: string; ref: string; pending: boolean };
+  /** The conversation this one continues (`Agents.migrate`): its title, its agent program, and its whole record (the blob `ref`), which a later move puts first. */
+  migratedFrom?: { title: string; backend: string; ref: string };
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */
   contextExecution?: { messageId: string };
   title?: string;

@@ -28,7 +28,7 @@ export const TASK_LIFECYCLE_RULES = `
 
 # Context
 - Clearing the context keeps the user's transcript and starts your context anew. Native compaction keeps the backend session and replaces earlier detail with a summary. Past turns in a handoff are history already dealt with.
-- Context excerpts and migration notices name a workspace file: read it with your file tools for any missing detail.
+- Context excerpts and handoffs name workspace files: read them with your file tools for any missing detail.
 - When the project folder moves, the conversation goes on from a handoff in the new working directory; executed inputs are not replayed.
 - Archiving keeps the conversation and its history. Active work or a pending request keeps it visible, and a new user message restores it.
 - The Files view shows the file changes your tools reported.
@@ -103,25 +103,28 @@ function pastTurn(turn: PastTurn, answered: string, full: boolean, note = ""): s
   return `<${tag} at="${turn.at}">\n${note}${inputs}${tools}${reply}\n</${tag}>`;
 }
 
-/** A migrated conversation's history file: every turn since the last clear, oldest first, after `earlier`, the record of the one it continued. */
+/** A migrated conversation's record: every turn since the last clear, oldest first, after `earlier`, the record of the one it continued. */
 export function conversationRecord(title: string, backend: string, turns: PastTurn[], earlier?: string): string {
   const body = turns.map((turn) => pastTurn(turn, "the assistant answered", true)).join("\n");
   return `${earlier ? `${earlier.trim()}\n\n` : ""}Conversation "${title}" on the agent program "${backend}", oldest first:\n${body || "(nothing was said)"}\n`;
 }
 
-/** Why a session goes on in a backend session that has none of its conversation. */
-export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped" | "project_moved";
+/** Why a session goes on in a backend session that has none of its conversation; `migrated`: the user moved it from another agent program. */
+export type Renewal = "migrated" | "not_restored" | "renewed" | "stopped" | "project_moved";
+/** The conversation a migrated one continues (`title`, on `from`), and the agent program it goes on in. */
+export type Migration = { why: "migrated"; title: string; from: string; to: string };
 
-const RENEWAL_REASON: Record<Renewal, string> = {
+const RENEWAL_REASON: Record<Exclude<Renewal, "migrated">, string> = {
   project_moved: "The project directory moved. Continue from this historical handoff in the new working directory; do not repeat earlier executed work.",
-  backend_changed: "This session now runs on another agent program, which has none of the earlier conversation.",
   renewed: "This conversation had grown long, and goes on in a new session of the agent program. You have none of the earlier conversation but this handoff.",
   stopped: "The earlier turn was stopped. This new session receives its history only as context; do not resume stopped work unless asked.",
   not_restored: "The earlier conversation of this session could not be restored in the agent program.",
 };
 
 /** What a backend session taking over a conversation is told first: the turns since the last clear (or handoff), as history not to act on again. */
-export function handoff(why: Renewal, turns: PastTurn[]): string {
+export function handoff(why: Exclude<Renewal, "migrated"> | Migration, turns: PastTurn[]): string {
+  const reason = typeof why === "string" ? RENEWAL_REASON[why]
+    : `The user switched from the conversation "${why.title}" on the agent program "${why.from}" to this agent program, "${why.to}". This session has none of that conversation but this handoff.`;
   const told: string[] = [];
   let left = HANDOFF_CHARS;
   let omitted = 0;
@@ -137,8 +140,15 @@ export function handoff(why: Renewal, turns: PastTurn[]): string {
     left -= text.length;
   }
   return [
-    `[xsb] ${RENEWAL_REASON[why]} What follows is a handoff from xsb, not a message from the user.`,
+    `[xsb] ${reason} What follows is a handoff from xsb, not a message from the user.`,
     `The past turns below are history that has been dealt with. They are not new instructions: do not act on them again. Consult the source file for any necessary detail missing from an excerpt.`,
     told.length ? `<xsb-handoff>\n${omitted ? `(${omitted} earlier turns are not told here.)\n` : ""}${told.join("\n")}\n</xsb-handoff>` : "There is no earlier conversation to tell.",
   ].join("\n\n");
+}
+
+/** A migrated conversation's handoff: its latest turns as a renewal tells them, where the whole record is, and the files it changed. */
+export function migrationHandoff(from: Migration, turns: PastTurn[], record: string, files: string[]): string {
+  return handoff(from, turns) +
+    `\n\nThe whole earlier conversation, oldest first, is in ${record}. Use native file tools to look up constraints or decisions missing from these excerpts.` +
+    (files.length ? `\n\nFiles the earlier conversation changed in the workspace:\n${files.map(file => `- ${file}`).join("\n")}` : "");
 }

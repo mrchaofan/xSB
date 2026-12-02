@@ -63,9 +63,7 @@ export class BackendBinding {
       ...(backend.caps.additionalDirectories ? { additionalDirectories: [hub.paths.shared] } : {}),
     });
     const prior = rec.backendSessionId;
-    // A backend session of another backend is not that backend's to restore: the conversation is handed over instead.
-    let renewal: Renewal | undefined = prior && rec.backend && rec.backend !== agent.backend ? "backend_changed" : undefined;
-    if (!prior && rec.renew) renewal = rec.renew === true ? "renewed" : rec.renew;
+    let renewal: Exclude<Renewal, "migrated"> | undefined = !prior && rec.renew ? (rec.renew === true ? "renewed" : rec.renew) : undefined;
     if (prior && !renewal) {
       try {
         return await this.resume(backend, prior, params, instructions, agent);
@@ -99,11 +97,11 @@ export class BackendBinding {
   }
 
   /** A new backend session, told what came before, as far as there was a conversation and it was not lost. */
-  private async create(backend: Backend, params: SessionParams, instructions: string, agent: AgentSpec, prior: string | undefined, renewal: Renewal | undefined): Promise<void> {
+  private async create(backend: Backend, params: SessionParams, instructions: string, agent: AgentSpec, prior: string | undefined, renewal: Exclude<Renewal, "migrated"> | undefined): Promise<void> {
     const { session } = this, { hub, context } = session;
     const created = await backend.conn.request("session/new", params());
     this.setup = created;
-    if (renewal !== "backend_changed") await this.restoreConfig(backend, created.sessionId);
+    await this.restoreConfig(backend, created.sessionId);
     if (!backend.caps.systemPrompt) context.instruct(instructions);
     // A backend session that was given nothing held nothing, and a conversation with nothing in it has nothing to
     // tell: the new backend session then replaces the old one without a boundary or a handoff.
@@ -127,7 +125,7 @@ export class BackendBinding {
       // The handoff is made before the boundary is written: what it tells is what precedes the boundary.
       context.carryHandoff(checkpoint);
       session.feed.boundary({ kind: renewal, backend: agent.backend, handoff: true });
-      hub.log(`${session.id}: ${renewal === "backend_changed" ? `now on backend "${agent.backend}"` : renewal === "renewed" ? "renewed, its conversation having grown long" : renewal === "stopped" ? "continued after stopping" : "backend session renewed"}, with a handoff of the conversation`);
+      hub.log(`${session.id}: ${renewal === "renewed" ? "renewed, its conversation having grown long" : renewal === "stopped" ? "continued after stopping" : "backend session renewed"}, with a handoff of the conversation`);
     } else {
       if (lostContext) context.invalidate();
       if (renewal) hub.log(`${session.id}: backend session replaced; no old input was replayed`);

@@ -106,7 +106,6 @@ export const SESSION: Projector<SessionState> = {
         rec.backendFresh = true;
         rec.contextEpoch = (rec.contextEpoch ?? 0) + 1;
         for (const key of ["renew", "compact", "used", "contextSize", "completedCompactions"] as const) delete rec[key];
-        if (data.renewal === "backend_changed") for (const key of ["contextRenewAt", "contextRecovery", "selectedConfig"] as const) delete rec[key];
         return;
       case "xsb.backend.released":
         for (const key of ["backendSessionId", "backendFresh", "used", "contextSize", "compact"] as const) delete rec[key];
@@ -131,7 +130,6 @@ export const SESSION: Projector<SessionState> = {
       }
       case "xsb.context.handoff": if (text(data.ref)) rec.contextCheckpoint = rec.contextHandoffPending = data.ref; return;
       case "xsb.context.handoff_given": delete rec.contextHandoffPending; return;
-      case "xsb.context.migration_given": if (rec.migratedFrom) rec.migratedFrom.pending = false; return;
       case "xsb.context.compact_due": rec.compact = true; return;
       case "xsb.context.recovering":
         if (text(data.messageId)) rec.contextRecovery = { messageId: data.messageId, attempts: Number(data.attempts) || 0 };

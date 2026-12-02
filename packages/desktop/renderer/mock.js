@@ -273,7 +273,6 @@
     revealPlugins: async () => true,
     setBackend: async (id, backend) => {
       const a = get(id);
-      if (data.transcripts[id].some((e) => e.kind === "input")) put(id, { id: "m" + ++sequence, kind: "boundary", boundary: { kind: "backend_changed", backend, handoff: true } });
       a.backend = backend;
       emit({ agent: a });
       return structuredClone(a);

@@ -290,18 +290,19 @@ export const Ledger = {
  *
  * A transcript is append-only: a boundary is a record added after what it closes, never a change to it. Whatever
  * decides what a model sees reads a transcript from its end and stops at the first `cleared`. The other kinds
- * mark where the backend session was replaced without the user asking for it (another backend, or one that could
- * not be restored): the model is given a handoff instead, made from what precedes them up to the last `cleared`.
+ * mark where the backend session was replaced (one that could not be restored, a conversation grown too long, one
+ * the user moved to another backend): the model is given a handoff instead, made from what precedes them up to the
+ * last `cleared`.
  * `renewed`: the conversation grew past the project's limit, and goes on in a new backend session, handed what came
  * before.
  */
 /**
- * Why what precedes a boundary is no longer what the model works from: the user cleared it; the backend changed;
- * the backend session could not be restored; it had grown too long (`renewed`); it went on after a stop; work was
+ * Why what precedes a boundary is no longer what the model works from: the user cleared it; the user moved the
+ * conversation to another backend (`migrated`, which opens the new one); the backend session could not be restored; it had grown too long (`renewed`); it went on after a stop; work was
  * isolated after an input it held expired (`isolated`); or the backend compacted it itself (`compacted`, no handoff:
  * the backend's own summary stands in for it).
  */
-export type BoundaryKind = "cleared" | "backend_changed" | "not_restored" | "renewed" | "stopped" | "isolated" | "compacted" | "migrated" | "project_moved";
+export type BoundaryKind = "cleared" | "not_restored" | "renewed" | "stopped" | "isolated" | "compacted" | "migrated" | "project_moved";
 export type Boundary = {
   kind: BoundaryKind;
   /** The backend the session continues on. */

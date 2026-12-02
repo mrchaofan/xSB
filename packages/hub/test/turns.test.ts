@@ -319,11 +319,13 @@ test("handoff content yields budget to the new instructions without losing its r
   assert.ok(prompts[0].includes(task.instructions), "new instructions are intact");
 });
 
-test("a migrated conversation learns its file on resume, confirmed once inserted", async t => {
+test("a migrated conversation's handoff goes with its first prompt, once, and not after its context is lost", async t => {
   const { session, hub, state, idle, prompts, settle } = setup(t);
-  const { ref, relativeFile } = contextRef(state.blobs, "older decision");
-  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true };
-  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: moved });
+  const record = contextRef(state.blobs, "older decision");
+  const handoff = contextRef(state.blobs, `[xsb] The user switched from the conversation "Previous". MIGRATION-HANDOFF in ${record.relativeFile}`);
+  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: { title: "Previous", backend: "old", ref: record.ref } });
+  session.note("xsb.context.boundary", { boundary: { kind: "migrated", backend: "mock", from: "Previous", handoff: true } });
+  session.note("xsb.context.handoff", { ref: handoff.ref });
   const backend = await session.binding.ensure();
   hub.systemPromptFor = () => "agent instructions";
   hub.toolsKeyFor = () => "";
@@ -339,37 +341,38 @@ test("a migrated conversation learns its file on resume, confirmed once inserted
   backend.prompt = async (...args) => { await offer(...args); return receipt.promise; };
   const first = session.enqueue({ origin: { kind: "user" }, prompt: [text("Look up that decision")] });
   await settle();
-  assert.ok(prompts[0].includes(relativeFile));
-  assert.ok(prompts[0].includes(path.posix.dirname(relativeFile) + "/<hash>"), "old bare references resolve inside the project's blobs");
-  assert.ok(!prompts[0].includes("older decision"));
-  assert.equal(session.rec.migratedFrom?.pending, true);
+  assert.ok(prompts[0].includes("MIGRATION-HANDOFF") && prompts[0].includes(record.relativeFile), "the handoff, naming the record");
+  assert.ok(!prompts[0].includes("older decision"), "the record itself stays in its file");
+  assert.equal(session.rec.contextHandoffPending, handoff.ref);
   receipt.resolve("received");
   await first.inserted.promise;
-  assert.equal(session.rec.migratedFrom?.pending, false);
+  assert.equal(session.rec.contextHandoffPending, undefined, "given once inserted");
   idle(); await settle();
 
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue")] }).inserted.promise;
-  assert.ok(!prompts.at(-1)!.includes(relativeFile), "the file notice is not sent on each turn");
+  assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF"), "not with every turn");
   idle(); await settle();
 
   await (session.binding as any).bind(backend);
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue after reconnecting")] }).inserted.promise;
-  assert.ok(prompts.at(-1)!.includes(relativeFile), "a new binding can rediscover the file");
+  assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF"), "a resumed backend session has it already");
   idle(); await settle();
 
   rejectResume = true;
   await (session.binding as any).bind(backend);
   assert.equal(session.rec.migratedFrom, undefined);
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Start fresh")] }).inserted.promise;
-  assert.ok(!prompts.at(-1)!.includes(relativeFile), "failed resume never reintroduces the old history");
+  assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF") && !prompts.at(-1)!.includes(record.relativeFile), "failed resume never reintroduces the old history");
 });
 
-test("a clear retires the migrated snapshot", t => {
+test("a clear retires the migrated record and its handoff", t => {
   const { session, state } = setup(t);
   const { ref } = contextRef(state.blobs, "before the clear");
-  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true } });
+  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: { title: "Previous", backend: "old", ref } });
+  session.note("xsb.context.handoff", { ref });
   session.clear();
   assert.equal(session.rec.migratedFrom, undefined);
+  assert.equal(session.rec.contextHandoffPending, undefined);
 });
 
 test("a late receipt from the refused binding cannot land the replacement's input", async (t) => {

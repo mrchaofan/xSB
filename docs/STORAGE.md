@@ -223,7 +223,7 @@ new Hub(project, { extensions: [{ name: "notes", setup(ext) {
 
 | 类型 | data | 含义 |
 |---|---|---|
-| `xsb.session.started` | `agentId`、`main`；可选 `clientMcp`、`migratedFrom` | 流的第一个事件，`createdAt` 是它的提交时间 |
+| `xsb.session.started` | `agentId`、`main`；可选 `clientMcp`、`migratedFrom`（`title`、`backend`、`ref`：原对话的完整记录） | 流的第一个事件，`createdAt` 是它的提交时间 |
 | `xsb.title.set` | `title` | 第一句话或后端（`session_info_update.title`）给的标题 |
 
 输入（显示为 ACP 更新的，括号里是显示成什么）：
@@ -262,13 +262,12 @@ turn 与 run：
 
 | 类型 | data | 含义 |
 |---|---|---|
-| `xsb.backend.bound` | `backendSessionId`、`backend`、`workspace`、`resumed`；可选 `renewal` | 绑定后端会话。新建的：`backendFresh`、`contextEpoch + 1`，清掉续接、压缩、用量；`renewal: "backend_changed"` 另清掉学到的上限、恢复记录和设置 |
+| `xsb.backend.bound` | `backendSessionId`、`backend`、`workspace`、`resumed`；可选 `renewal` | 绑定后端会话。新建的：`backendFresh`、`contextEpoch + 1`，清掉续接、压缩、用量 |
 | `xsb.backend.released` | `reason`；可选 `renew`（`true`、`stopped`、`project_moved`） | 放开后端会话；`renew` 说下一 turn 怎样续接 |
 | `xsb.usage.reported` | 可选 `used`、`size` | 后端报告的上下文用量与窗口 |
 | `xsb.context.boundary` | `boundary`；可选 `compactionId` | 模型所见从这里重新开始（`dev.xsb/boundary`）。`compacted` 清掉用量并记下压缩 id；`cleared` 清掉续接、恢复、执行证据、检查点和迁移；`not_restored` 清掉检查点和迁移 |
-| `xsb.context.handoff` | `ref`（blob） | 交接检查点，等首个输入插入时送达 |
+| `xsb.context.handoff` | `ref`（blob） | 交接检查点，等首个输入插入时送达：续接时由新后端会话写下，迁移时随新对话的第一次提交写下 |
 | `xsb.context.handoff_given` | — | 交接已随一次插入送达 |
-| `xsb.context.migration_given` | — | 迁移来源的说明已随一次插入送达（`migratedFrom.pending = false`） |
 | `xsb.context.compact_due` | — | 下一次输入前先让后端原生压缩 |
 | `xsb.context.recovering` | `messageId`、`attempts`；可选 `renewAt` | 上下文恢复的尝试，与拒绝后学到的续接上限 |
 | `xsb.config.selected` | `selected`（configId → 值）；可选 `model`（`used`、`size`） | 用户的设置；带 `model` 表示换了模型，窗口和上限重新算 |
@@ -308,7 +307,7 @@ turn 与 run：
 
 | 命令 | 顺序 | 中间崩溃时 |
 |---|---|---|
-| 新建会话（`createConversation`、`mainSession`、迁移到新后端） | 会话流（`xsb.session.started` 等）→ project（`xsb.agent.created`、`xsb.session.created`） | 会话流存在但没登记：投影忽略它，下次启动删除（`State.prune`）；客户端从未得到这个会话 |
+| 新建会话（`createConversation`、`mainSession`、迁移到新后端） | 会话流（`xsb.session.started`，迁移时还有 `xsb.context.boundary`、`xsb.context.handoff`）→ project（`xsb.agent.created`、`xsb.session.created`） | 会话流存在但没登记：投影忽略它，下次启动删除（`State.prune`）；客户端从未得到这个会话 |
 | 删除对话（`deleteConversation`） | 各会话流（`xsb.inbox.removed`）→ project（`xsb.agent.deleted`） | 收件箱空了但对话还在：重启结算本来就不重放，用户可再删一次 |
 | 换后端（`Agents.set` 的 `backend`） | 会话流（`xsb.backend.released`、`xsb.config.selected`）→ project（`xsb.agent.changed`） | 后端会话已放开、仍是旧后端：下一 turn 在旧后端新开会话，没有丢东西 |
 | 清理已删除的对话（`purgeDeleted`） | project（`xsb.session.deleted`、`xsb.agent.purged`）→ 删会话流、快照、`agents/<id>/` | project 已忘掉它，残留的流和目录下次启动删除 |

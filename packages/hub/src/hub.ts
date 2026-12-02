@@ -35,9 +35,10 @@ import { servePublications } from "./publications.ts";
 import type { Publisher } from "./publications.ts";
 import { Paths } from "./paths.ts";
 import { Requests } from "./requests.ts";
-import { conversationPrompt, conversationRecord } from "./prompts.ts";
+import { conversationPrompt, conversationRecord, migrationHandoff } from "./prompts.ts";
 import type { ToolOrigin } from "./prompts.ts";
 import { contextRef } from "./context.ts";
+import { historyFiles } from "./history.ts";
 import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
 import { LiveSession } from "./session.ts";
 import type { SessionDecide } from "./session.ts";
@@ -311,7 +312,7 @@ export class Hub {
     backend = DEFAULT_BACKEND,
     title?: string,
     clientMcp?: McpServer[],
-    initial?: { agentId: string; migratedFrom: SessionRec["migratedFrom"]; boundary: Boundary },
+    initial?: { agentId: string; migratedFrom: SessionRec["migratedFrom"]; boundary: Boundary; handoff: string },
   ): LiveSession {
     const id = initial?.agentId ?? newId("chat"), sessionId = newId("ses"), named = title?.trim();
     backendSpec(backend, id);
@@ -320,7 +321,7 @@ export class Hub {
     this.state.atomic(() => {
       this.state.commit(sessionStream(sessionId), [
         { type: "xsb.session.started", data: { agentId: id, main: true, ...(clientMcp?.length && { clientMcp }), ...(initial && { migratedFrom: initial.migratedFrom }) } },
-        ...(initial ? [{ type: "xsb.context.boundary", data: { boundary: initial.boundary } }] : []),
+        ...(initial ? [{ type: "xsb.context.boundary", data: { boundary: initial.boundary } }, { type: "xsb.context.handoff", data: { ref: initial.handoff } }] : []),
       ]);
       this.state.commit(PROJECT, [
         { type: "xsb.agent.created", data: { agent: { ...agent, workspace: this.paths.reference(agent.workspace) } } },
@@ -376,7 +377,10 @@ export class Hub {
     this.agentChanged(agentId);
   }
 
-  /** `Agents.migrate`: a new conversation on `backend`, whose model reads a frozen record of the old one, which stays as it was. */
+  /**
+   * `Agents.migrate`: a new conversation on `backend`, which the old one, staying as it was, hands over with the first
+   * prompt, once: its latest turns, its whole record (after the record of the one it continued), and the files it changed.
+   */
   migrate(agentId: string, backend: string): LiveSession {
     const agent = this.agent(agentId);
     const old = this.mainSession(agentId);
@@ -385,11 +389,17 @@ export class Hub {
     const title = old.rec.title ?? agent.name;
     const prior = old.rec.migratedFrom;
     const earlier = prior ? this.state.blobs.get(prior.ref)?.toString("utf8") : undefined;
-    const record = conversationRecord(title, agent.backend, turnsSinceCleared(this.state.view(old.stream, TRANSCRIPT).records), earlier);
-    const { ref } = contextRef(this.state.blobs, record);
+    const turns = turnsSinceCleared(this.state.view(old.stream, TRANSCRIPT).records);
+    const record = contextRef(this.state.blobs, conversationRecord(title, agent.backend, turns, earlier));
+    // Paths as the new conversation's model, working in the project, names them.
+    const files = historyFiles(this, old).files.map(({ path: file }) => {
+      const relative = path.relative(this.paths.project, file);
+      return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file;
+    });
+    const handoff = migrationHandoff({ why: "migrated", title, from: agent.backend, to: backend }, turns, record.relativeFile, files);
     const created = this.createConversation(backend, title, undefined, {
-      agentId: newId("chat"), migratedFrom: { agentId, sessionId: old.id, title, backend: agent.backend, ref, pending: true },
-      boundary: { kind: "migrated", backend, from: title, handoff: false } as Boundary,
+      agentId: newId("chat"), migratedFrom: { title, backend: agent.backend, ref: record.ref },
+      boundary: { kind: "migrated", backend, from: title, handoff: true }, handoff: contextRef(this.state.blobs, handoff).ref,
     });
     this.agentChanged(created.agentId);
     return created;

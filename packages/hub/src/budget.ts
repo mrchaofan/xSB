@@ -19,12 +19,6 @@ import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
 /** How much of an input too large to give in full the model is shown before the path of its file. */
 const PASTE_EXCERPT_BYTES = 4000;
 
-/** The source was frozen in the project's blobs when the user moved it. */
-export const migrationPreface = (m: NonNullable<SessionRec["migratedFrom"]>): string =>
-  `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
-  `to switch agent programs. The historical record is in the workspace file ${Paths.blobFile(m.ref)}. ` +
-  `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
-
 /** How the user's input differs as the model gets it: images it cannot see, text saved to files. */
 const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boolean): DeliveredAs | undefined => {
   const imagesHidden = images ? 0 : content.filter((b) => b.type === "image").length;
@@ -87,11 +81,6 @@ export class ContextBudget {
 
   private notices(retainedContext: boolean): void {
     const { hub, rec } = this.session;
-    const moved = rec.migratedFrom;
-    if (moved) {
-      const notice = migrationPreface(moved);
-      if (!this.prefaces.includes(notice)) this.preface(notice);
-    }
     if (retainedContext || rec.contextCheckpoint) {
       if (fs.existsSync(hub.paths.blobs)) {
         const notice = `[xsb] Earlier bare context hashes refer to workspace files ${Paths.blobDir}/<hash>. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
@@ -101,7 +90,7 @@ export class ContextBudget {
   }
 
   /** What a new backend session is told of this session's conversation. */
-  handoff(why: Renewal): string | undefined {
+  handoff(why: Exclude<Renewal, "migrated">): string | undefined {
     const { hub, rec } = this.session;
     const previous = rec.contextCheckpoint;
     const turns = turnsSinceCleared(hub.state.view(sessionStream(this.session.id), TRANSCRIPT).records, !!previous);
@@ -117,7 +106,7 @@ export class ContextBudget {
     this.prefaces.push(this.handoffPreface);
   }
 
-  /** A handoff no prompt has carried yet goes with the next one. */
+  /** A handoff no prompt has carried in yet (`xsb.context.handoff`) goes with the next one. */
   pendingHandoff(): void {
     const { hub, rec } = this.session;
     const pending = rec.contextHandoffPending && hub.state.blobs.get(rec.contextHandoffPending);
@@ -126,9 +115,7 @@ export class ContextBudget {
 
   /** The conversation is lost to the model: it is told nothing of it. */
   dropHandoff(): void {
-    const moved = this.session.rec.migratedFrom;
-    const notice = moved && migrationPreface(moved);
-    this.prefaces = this.prefaces.filter(p => p !== this.handoffPreface && p !== notice);
+    this.prefaces = this.prefaces.filter(p => p !== this.handoffPreface);
     this.handoffPreface = undefined;
   }
 
