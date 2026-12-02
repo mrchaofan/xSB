@@ -172,7 +172,7 @@ class FakePages {
 
 test("new pages preserve the original, and popups/select/close remain connection-scoped", async (t) => {
   const project = temp(t), pages = new FakePages(), context = new Context();
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }), context);
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), context);
   t.after(() => browser.release());
   const invoke = (name: string, args = {}) => browser.call(name, args, signal());
   await invoke("browser_navigate", { url: "one.example" });
@@ -189,7 +189,7 @@ test("new pages preserve the original, and popups/select/close remain connection
 
 test("a new agent tab waits for its blank renderer before attaching or navigating", async t => {
   const pages = new FakePages(), project = temp(t);
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }));
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), new Context());
   t.after(() => browser.release());
   const commands: string[] = [];
   pages.command = (_id, method) => { commands.push(method); };
@@ -217,7 +217,7 @@ test("a new agent tab waits for its blank renderer before attaching or navigatin
 
 test("page input waits for focus emulation and the tool keeps the shield until Chromium confirms release", async t => {
   const pages = new FakePages(), project = temp(t);
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }));
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), new Context());
   t.after(() => browser.release());
   await browser.call("browser_navigate", { url: "one.example" }, signal());
   pages.operations.length = 0;
@@ -244,7 +244,7 @@ test("page input waits for focus emulation and the tool keeps the shield until C
 
 test("cancelled page work cannot reacquire focus and debugger cleanup survives a failed reset", async t => {
   const pages = new FakePages(), project = temp(t);
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }));
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), new Context());
   t.after(() => browser.release());
   await browser.call("browser_navigate", { url: "one.example" }, signal());
   const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), aborted = new AbortController();
@@ -278,7 +278,7 @@ test("cancelled page work cannot reacquire focus and debugger cleanup survives a
 
 test("a refused page or close keeps the user's controls and the tab's debugger", async t => {
   const pages = new FakePages(), project = temp(t);
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }));
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), new Context());
   t.after(() => browser.release());
   await browser.call("browser_navigate", { url: "one.example" }, signal());
   const commands: string[] = [];
@@ -300,7 +300,7 @@ test("a refused page or close keeps the user's controls and the tab's debugger",
 
 test("agent navigation and history use the owned page debugger, including redirects and downloads", async t => {
   const pages = new FakePages(), project = temp(t), context = new Context();
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }), context);
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), context);
   t.after(() => browser.release());
   const userPage = pages.open("about:blank");
   const nav = (url: string) => browser.call("browser_navigate", { url }, signal());
@@ -339,7 +339,7 @@ test("agent navigation and history use the owned page debugger, including redire
 
 test("list/progress APIs are small, nonblocking, and reset on runtime turn changes without another browser action", async (t) => {
   const project = temp(t), pages = new FakePages(), context = new Context();
-  const browser = new BrowserSession(project, () => ({ pages: pages as any, project }), context);
+  const browser = new BrowserSession(() => ({ pages: pages as any, project }), context);
   t.after(() => browser.release());
   const invoke = (name: string, args = {}) => browser.call(name, args, signal());
   const baseline = JSON.parse(read(await invoke("browser_downloads_list")));
@@ -360,13 +360,29 @@ test("list/progress APIs are small, nonblocking, and reset on runtime turn chang
   assert.ok(BROWSER_INSTRUCTIONS.includes("browser_downloads_progress"));
 });
 
+/** A Hub's tool-context socket answering with `runtime`'s state, for the token "readonly". */
+async function contextHub(socketPath: string, runtime = new Context()): Promise<net.Server> {
+  const hub = net.createServer(socket => {
+    const context = new Connection(socket, socket);
+    context.onRequest(ToolContext.attach, ({ token }) => { assert.equal(token, "readonly"); return runtime.state; });
+    context.onRequest(ToolContext.current, () => runtime.state);
+  });
+  hub.listen(socketPath);
+  await once(hub, "listening");
+  return hub;
+}
+
 test("MCP advertises only list/progress downloads APIs and serializes its page actions", async (t) => {
-  const project = temp(t), pages = new FakePages();
+  const project = temp(t), pages = new FakePages(), contextSocket = path.join(project, "hub.sock");
+  const hub = await contextHub(contextSocket);
   const server = serveBrowser(path.join(project, "browser.sock"), () => ({ pages: pages as any, project }));
   await once(server, "listening"); const socket = net.connect(path.join(project, "browser.sock")); await once(socket, "connect");
   const peer = new Connection(socket, socket);
-  t.after(async () => { peer.close(); await new Promise<void>((resolve) => server.close(() => resolve())); });
-  peer.notify(ATTACH, { cwd: project });
+  t.after(async () => {
+    peer.close();
+    await Promise.all([server, hub].map(listener => new Promise<void>(resolve => listener.close(() => resolve()))));
+  });
+  peer.notify(ATTACH, { contextSocket, contextToken: "readonly" });
   const names = (await peer.request("tools/list")).tools.map((tool: any) => tool.name);
   assert.ok(names.includes("browser_downloads_list") && names.includes("browser_downloads_progress"));
   assert.ok(!names.includes("browser_downloads") && !names.includes("click_download"));
@@ -378,18 +394,11 @@ test("MCP advertises only list/progress downloads APIs and serializes its page a
 });
 
 test("the MCP server routes a credentialed launcher by its Hub socket", async t => {
-  const project = temp(t), cwd = path.join(project, "agent");
+  const project = temp(t);
   const contextSocket = path.join(project, "hub.sock"), browserSocket = path.join(project, "browser.sock");
-  const runtime = new Context(), pages = new FakePages();
-  const hub = net.createServer(socket => {
-    const context = new Connection(socket, socket);
-    context.onRequest(ToolContext.attach, ({ token }) => { assert.equal(token, "readonly"); return runtime.state; });
-    context.onRequest(ToolContext.current, () => runtime.state);
-  });
-  hub.listen(contextSocket);
-  await once(hub, "listening");
-  const server = serveBrowser(browserSocket, (dir, socket) => {
-    assert.equal(dir, cwd);
+  const pages = new FakePages();
+  const hub = await contextHub(contextSocket);
+  const server = serveBrowser(browserSocket, socket => {
     assert.equal(socket, contextSocket);
     return { project, pages: pages as any };
   });
@@ -399,7 +408,7 @@ test("the MCP server routes a credentialed launcher by its Hub socket", async t 
     peer.close();
     await Promise.all([server, hub].map(listener => new Promise<void>(resolve => listener.close(() => resolve()))));
   });
-  peer.notify(ATTACH, { cwd, contextSocket, contextToken: "readonly" });
+  peer.notify(ATTACH, { contextSocket, contextToken: "readonly" });
   const result = await peer.request("tools/call", { name: "browser_downloads_list" });
   assert.equal(JSON.parse(read(result)).directory, path.join(project, ".xsb3", "downloads"));
 });
@@ -408,7 +417,7 @@ test("a live Hub can reopen its browser in a fresh window and keep the turn's do
   const project = temp(t), other = temp(t), context = new Context();
   const old = new FakePages(), fresh = new FakePages();
   let target: { project: string; pages: FakePages } | undefined = { project, pages: old };
-  const browser = new BrowserSession(project, () => target as any, context);
+  const browser = new BrowserSession(() => target as any, context);
   t.after(() => browser.release());
   const invoke = (name: string, args = {}) => browser.call(name, args, signal());
   await invoke("browser_open", { url: "one.example" });

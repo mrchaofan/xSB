@@ -162,7 +162,7 @@ xsb.on(event => {
   let context = { agentId: 'a', sessionId: 'sa', turnId: 'native-turn', active: true, turns: [{ id: 'native-turn', startedAt: Date.now() - 1 }] };
   const listeners = new Set<(state: any) => void>();
   const runtime = { snapshot: async () => context, watch: (fn: (state: any) => void) => { listeners.add(fn); fn(context); return () => listeners.delete(fn); }, close: () => listeners.clear() };
-  browser = new BrowserSession(cwd, () => ({ pages: pages!, project: cwd }), runtime);
+  browser = new BrowserSession(() => ({ pages: pages!, project: cwd }), runtime);
   const invoke = async (name: string, args = {}) => {
     const result = await browser!.call(name, args, new AbortController().signal);
     assert.ok(!result.isError, `${name} ${JSON.stringify(args)}: ${JSON.stringify(result)}`);
@@ -174,7 +174,7 @@ xsb.on(event => {
   await host.webContents.loadFile(tabHtml);
   await until(async () => await host!.webContents.executeJavaScript('typeof window.selectPage === "function"'));
   await host.webContents.executeJavaScript(`window.auditState.pages = ${JSON.stringify(pages.list())}; window.selectPage(null); document.querySelector('#hostEditor').focus(); true`);
-  browser = new BrowserSession(cwd, () => ({ pages: pages!, project: cwd }), runtime);
+  browser = new BrowserSession(() => ({ pages: pages!, project: cwd }), runtime);
   await invoke('browser_navigate', { url });
   const agentPage = pages.list().at(-1)!;
   await until(async () => (await host!.webContents.executeJavaScript('window.auditState.tab')) === agentPage.id);

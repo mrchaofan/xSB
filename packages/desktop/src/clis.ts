@@ -44,9 +44,6 @@ import { fileURLToPath } from "node:url";
 import { findCommand, withhold, updateJsonFile } from "@xsb/hub";
 import { SOCKET_ENV } from "./browser.ts";
 
-/** The hub's built-in backends: each is named after the program of the user's machine it is, or is built around. */
-export const AGENTS = new Set(["claude", "codex"]);
-
 /** Programs that do not speak ACP themselves: the wrapper shipped in the app, and how it is told where the program is. */
 const WRAPPERS: Record<string, { command: string; env: string }> = {
   claude: { command: "claude-agent-acp", env: "CLAUDE_CODE_EXECUTABLE" },
@@ -57,7 +54,8 @@ const SHIPPED = fileURLToPath(new URL("../bin/", import.meta.url));
 const windows = process.platform === "win32";
 /** A native program's file name for a command: Windows finds a program on PATH by its extension. */
 const programFile = (command: string): string => `${command}${windows ? ".exe" : ""}`;
-const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
+/** A word of a POSIX shell script: single-quoted. */
+export const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
 const cmdQuote = (s: string): string => `"${s.replaceAll("%", "%%")}"`;
 
 /** The environment of the user's shell; nothing where the shell does not say. */

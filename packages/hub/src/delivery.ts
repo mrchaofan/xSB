@@ -7,12 +7,13 @@
  *   quits  (`restart`)   the next start settles what was left, and says so in the conversations
  */
 import { errorMessage, isTerminal, RpcError } from "@xsb/protocol";
-import type { ContentBlock, DiscardReason, OriginMeta, Task } from "@xsb/protocol";
+import type { ContentBlock, OriginMeta, Task } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
 import type { Veto } from "./hooks.ts";
 import { TAKEN_IN, USER } from "./kernel.ts";
+import { discardReason } from "./session.ts";
 import type { Input, LiveSession } from "./session.ts";
 import { sessionStream } from "./state.ts";
 import { newId } from "./util.ts";
@@ -34,24 +35,25 @@ export class Delivery {
     if (this.known(messageId)) return this.again(session, messageId);
     const to = { agentId: session.agentId, sessionId: session.id };
     let input: Input;
+    let refused: Error | undefined;
     try {
       const accepted = state.atomic(() => {
         session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
         return kernel.accept(to, prompt, messageId);
       });
-      if (isVeto(accepted)) throw new Error(`the message was refused: ${accepted.veto}`);
+      if (isVeto(accepted)) throw refused = new Error(`the message was refused: ${accepted.veto}`);
       this.hub.archive.newInput(session);
       const { item } = accepted;
-      const request = { origin: { ...item.from, messageId, taskId: item.taskId, role: item.kind }, prompt: accepted.prompt, item, from: client };
+      const request = { origin: { ...USER, messageId, taskId: item.taskId, role: item.kind }, prompt: accepted.prompt, item, from: client };
       input = session.steer(request) ?? session.enqueue(request);
     } catch (e) {
       if (state.healthy) state.atomic(() => {
         if (!state.ledger.has(messageId)) {
           session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
-          kernel.mark(messageId, "discarded_unseen", { ...to, from: { kind: "user" } });
+          kernel.mark(messageId, "discarded_unseen", to);
         }
         // Its content is in its `Accepted` record.
-        session.feed.discarded({ messageId, origin: { kind: "user", messageId }, content: [] }, reasonOf(e), errorMessage(e));
+        session.feed.discarded({ messageId, origin: { ...USER, messageId }, content: [] }, e === refused ? "refused" : discardReason(e), errorMessage(e));
       });
       throw e;
     }
@@ -97,7 +99,7 @@ export class Delivery {
   cancelTask(task: Task): Veto | void {
     const session = this.hub.live.get(task.to.sessionId);
     if (session && this.hub.kernel.openTask(session.id)?.id === task.id) return this.userStop(session);
-    return this.hub.kernel.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "Cancelled by the user." });
+    return this.hub.kernel.stop(task, "Cancelled by the user.");
   }
 
   /**
@@ -112,9 +114,8 @@ export class Delivery {
       const { taken } = state.atomic(() => {
         const settled = this.hub.kernel.restart(sessionId, abandoned);
         for (const item of settled.dropped) {
-          const content = item.prompt ?? [{ type: "text" as const, text: state.tasks.get(item.taskId!)?.instructions ?? "" }];
           state.commit(sessionStream(sessionId), [{ type: "xsb.input.discarded", data: {
-            messageId: item.id, origin: { ...item.from, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) }, content,
+            messageId: item.id, origin: { ...USER, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) }, content: item.prompt,
             reason: abandoned ? "abandoned" : "interrupted" } }]);
         }
         return settled;
@@ -122,11 +123,4 @@ export class Delivery {
       if (taken.length) this.hub.live.get(sessionId)?.feed.interrupted(taken.length);
     }
   }
-}
-
-function reasonOf(e: unknown): DiscardReason {
-  if (e instanceof RpcError && (e.data as any)?.errorKind === "execution_uncertain") return "uncertain";
-  if (e instanceof RpcError && e.code === RpcError.CANCELLED) return "stopped";
-  if (/Target turn has ended or changed|no longer exists|not registered|no longer active|expired/.test(errorMessage(e))) return "expired";
-  return "refused";
 }

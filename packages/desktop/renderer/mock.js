@@ -18,7 +18,6 @@
     backend,
     workspace: workspace.path,
     description: "",
-    conversation: true,
     state: "idle",
     createdAt: now(),
     mainSessionId: "session-" + id,
@@ -68,7 +67,6 @@
     autoArchive: true,
     artifacts: [art, file("poster", "poster.png", "image"), file("shots", "shots.json", "text"), file("cut", "cut.mp4", "video"), file("notes", "notes.xyz", "text")],
     backends: BACKENDS,
-    tasks: [],
     history: {},
     activities: {},
     pages: [],
@@ -82,11 +80,12 @@
   let backgroundItems = params.has("background") ? [
     { type: "terminal", id: "bg-dev", title: "npm run dev", since: ago(754), cancellable: true },
     { type: "tool_call", id: "bg-render", title: label("渲染预告片", "Render the trailer"), since: ago(95), cancellable: false },
+    { type: "subagent", id: "bg-review", title: label("审查分镜一致性", "Review storyboard consistency"), since: ago(41), cancellable: true },
   ] : [];
   if (backgroundItems.length) {
     Object.assign(main, { background: backgroundItems.length, backgroundAsking: true });
     data.transcripts.main.push(
-      { id: "session-main:bg-dev", kind: "tool", turnId: null, title: "npm run dev", status: "running", background: true, terminalOutput: "ready on :5173" },
+      { id: "session-main:bg-dev", kind: "tool", turnId: null, title: "npm run dev", status: "running", background: true, terminals: [{ id: "bg-dev", text: "> trailer@0.1.0 dev\n> vite\n\n  VITE v5.4.2  ready in 312 ms\n\n  ➜  Local:   http://localhost:5173/\n" }] },
       { id: "session-main:bg-render", kind: "tool", turnId: null, title: label("渲染预告片", "Render the trailer"), status: "running", background: true },
       { id: "off-turn-reply", kind: "output", run: { id: "bg-run", turnId: null }, runOrigin: { kind: "task-notification" }, stopReason: "end_turn",
         content: [{ type: "text", text: label("素材压缩完成，已放进 footage/compressed。", "The footage is compressed into footage/compressed.") }] },
@@ -116,6 +115,13 @@
   };
   // 打开设置菜单（discover）时中枢为对话连上后端（新对话也建立后端会话），拉取要一会儿。
   const connected = new Set();
+  // ?background：开发服务器隔一会儿多一行输出，在后台任务标签里展开它，看输出跟着滚动。
+  if (backgroundItems.length) setInterval(() => {
+    const card = data.transcripts.main.find(e => e.id === "session-main:bg-dev");
+    if (!card?.background) return;
+    card.terminals[0].text += `${new Date().toLocaleTimeString()} [vite] hmr update /src/Trailer.tsx\n`;
+    emit({ agentId: "main", entry: { ...card } });
+  }, 2000);
   function composerState(id) {
     const selected = get(id).selected ?? {};
     const background = id === "main" ? structuredClone(backgroundItems) : [];
@@ -271,9 +277,19 @@
     setPluginEnabled: async (scope, name, enabled) => { off[scope][enabled ? "delete" : "add"](name); return pluginViews(); },
     approvePlugin: async (name) => { plugins.find((p) => p.name === name).approved = true; return pluginViews(); },
     reloadPlugins: async () => pluginViews(),
-    pluginApprovals: async () => [],
     revokePluginApproval: async () => pluginViews(),
     revealPlugins: async () => true,
+    // 换后端：新对话接过原对话的记录，原对话归档。
+    migrate: async (id, backend) => {
+      const from = get(id);
+      const a = { ...agent("chat" + ++sequence, from.name, backend), conversed: true };
+      data.agents.push(a);
+      data.transcripts[a.id] = structuredClone(data.transcripts[id]);
+      from.archivedAt = now();
+      emit({ agent: from });
+      emit({ agent: a });
+      return structuredClone(a);
+    },
     setBackend: async (id, backend) => {
       const a = get(id);
       a.backend = backend;
@@ -323,13 +339,23 @@
       a.archiveBlocked = false;
       emit({ agent: a });
     },
+    cancelMessage: async (id, entryId) => {
+      const e = data.transcripts[id].find((e) => e.id === entryId);
+      if (!e?.pending) throw Error(label("这条消息已不在排队", "This message is no longer queued"));
+      Object.assign(e, { pending: undefined, discarded: true, reason: "stopped" });
+      emit({ agentId: id, entry: e });
+    },
+    // 预览里没有模型提问，也就没有要回答的。
+    answerQuestion: async () => {},
+    permit: async (entryId, allow) => {
+      for (const [id, entries] of Object.entries(data.transcripts)) {
+        const e = entries.find((e) => e.id === entryId && e.kind === "permission" && !e.outcome);
+        if (e) { e.outcome = allow ? "allowed" : "rejected"; emit({ agentId: id, entry: e }); }
+      }
+    },
     clear: async (id) =>
       put(id, { id: "m" + ++sequence, kind: "boundary", boundary: { kind: "cleared", handoff: false } }),
     backends: async () => structuredClone(BACKENDS),
-    cliConfig: async (name) => ({
-      path: name === "codex" ? "~/.codex/config.toml" : "~/.claude/settings.json",
-      exists: true,
-    }),
     revealCliConfig: async () => true,
     async checkCli(name) {
       await new Promise((resolve) => setTimeout(resolve, 350));

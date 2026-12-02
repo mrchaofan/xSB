@@ -17,7 +17,7 @@ const why = (e: unknown): string => explain(e, language);
 type Args = { _: string[]; [flag: string]: string | boolean | string[] };
 
 /** Flags that take no value: what follows them is the next argument, not theirs. */
-const SWITCHES = new Set(["new", "history", "help", "keep"]);
+const SWITCHES = new Set(["new", "history", "help"]);
 
 function parse(argv: string[]): Args {
   const args: Args = { _: [] };

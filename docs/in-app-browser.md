@@ -4,7 +4,7 @@
 
 - 网站 `window.open` / `target=_blank` 一律进入应用管理的标签，无论有无 AI，不创建独立 Electron 窗口。AI 可以用普通页面工具新开、切换、关闭标签；独立窗口只由明确的 UI/工具请求创建。
 - 当前 Agent turn 内，关联页面持续接管 Chromium 下载，不依赖模型用了哪个点击、按键、提交或导航工具。
-- 文件保存到项目预设路径 `.xsb2/downloads/`，保留安全的默认名字，重名为 `report (1).csv`、`report (2).csv`，不覆盖旧文件或进行中的下载。
+- 文件保存到项目预设路径 `.xsb3/downloads/`，保留安全的默认名字，重名为 `report (1).csv`、`report (2).csv`，不覆盖旧文件或进行中的下载。
 - `browser_downloads_list` 立即列当前 turn 的下载；`browser_downloads_progress(id)` 立即查询单条进度。模型按需 sleep 后再查询，工具本身不等待，也不增加模型轮次。
 - 新 turn 清空可见清单，磁盘文件保留。上一轮进行中的下载之后完成，也不会重新进入新清单；旧 id 无法通过新 turn 的进度接口读取。
 - Agent 控制网页时，显示红色呼吸边框及“Agent 正在操作网页”，阻止用户鼠标、键盘操作。该次工具调用结束后归还控制。Agent 的 CDP 输入和截图继续正常工作。
@@ -57,7 +57,7 @@ flowchart LR
   B --> P[Pages：标签、网页、输入保护]
   P --> D[Chromium will-download / done]
   D --> L[BrowserDownloads：文件、清单与实时进度]
-  L --> F[项目 .xsb2/downloads]
+  L --> F[项目 .xsb3/downloads]
   M[模型] --> Q[list / progress 普通工具调用]
   Q --> L
   L --> Q
@@ -66,7 +66,7 @@ flowchart LR
 
 这里的 turn 是 `LiveSession.current.id` 的运行周期，不是每个工具调用，也不是每次 LLM 请求。一次 Agent turn 可以执行许多工具和 sleep，共用一份下载清单。
 
-每个 stdio 工具服务获得独立的只读运行时凭据，绑定确定的 agent/session/server。`ToolContext.attach/current/changed` 提供实际 turn id、active 状态和近期 turn 起止区间；权限不能调用团队工具、写收件箱或发起模型请求。浏览器订阅的是运行时边界，代码接收通知，模型不用监听事件。所有权不是根据 cwd、前台标签或最近一次点击猜测。
+每个 stdio 工具服务获得独立的只读运行时凭据，绑定确定的 agent/session/server。`ToolContext.attach/current/changed` 提供实际 turn id、active 状态和近期 turn 起止区间；这份凭据不能写收件箱或发起模型请求。浏览器订阅的是运行时边界，代码接收通知，模型不用监听事件。所有权不是根据 cwd、前台标签或最近一次点击猜测。
 
 Hub 的当前 turn 开始、结束和停止会更新浏览器：
 
@@ -86,7 +86,7 @@ MCP 连接内串行执行页面工具，每页独立保存 accessibility 编号�
 ```json
 {
   "turnId": "turn_123",
-  "directory": "/project/.xsb2/downloads",
+  "directory": "/project/.xsb3/downloads",
   "downloads": [
     { "id": "download-id", "filename": "report.csv", "state": "progressing" }
   ],
@@ -133,7 +133,7 @@ MCP 连接内串行执行页面工具，每页独立保存 accessibility 编号�
 
 文件名过滤目录分隔符、控制字符、Windows 保留名和超长字节序列，其余默认名字保留。文件名使用 `open(..., 'wx')` 原子预留，多个页面、会话和进程不会抢到同一名字。预留文件不等于完成文件；`path` 在 done completed 后验证目标为真实文件、有有效内容时才交付。失败释放自身预留路径。
 
-清单元数据放在 `.xsb2/downloads/.records/<连接 UUID>/manifest.json`，start/finish/归属修正时原子替换，进度查询直接读 Chromium，不逐块写 manifest。来源只保留 origin，不记录签名 URL query、fragment 或凭据。下载不自动执行或打开。
+清单元数据放在 `.xsb3/downloads/.records/<连接 UUID>/manifest.json`，start/finish/归属修正时原子替换，进度查询直接读 Chromium，不逐块写 manifest。来源只保留 origin，不记录签名 URL query、fragment 或凭据。下载不自动执行或打开。
 
 直接导航下载地址可能先报 ERR_ABORTED/ERR_FAILED，再触发原生下载事件。这里只针对已失败的文档加载短暂关联同一页面的实际 transfer，避免误报下载导航；普通点击不会为探测下载额外等待。
 
@@ -141,7 +141,7 @@ turn 结束不删除下载文件；已经开始的下载可继续完成。应用
 
 ## 已撤销的机制
 
-下载通过页面工具和下载清单完成。浏览器通过只读 ToolContext 跟踪 turn 身份与生命周期，完成下载不会写入收件箱或唤醒模型。另见[插件向主对话发布 Markdown](../DESIGN.md#插件向主对话发布-markdown)。
+下载通过页面工具和下载清单完成。浏览器通过只读 ToolContext 跟踪 turn 身份与生命周期，完成下载不会写入收件箱或唤醒模型。另见[插件向主对话发布 Markdown](DESIGN.md#插件向主对话发布-markdown)。
 
 ## 验证
 

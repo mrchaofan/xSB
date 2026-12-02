@@ -1,4 +1,3 @@
-import { composerCapabilities } from "./capabilities.js";
 // 窗口本身：打开工作区、左栏、对话栏、文件栏。
 // 只通过 window.xsb 取数据和发指令，不知道背后是 mock 还是 Electron 的 preload。
 // xsb 是全局对象：Electron 里由 preload 注入，浏览器里直接打开时由 mock.js 提供。
@@ -9,20 +8,22 @@ import { backendIcon, backendKind, backendMark } from "./backend-icons.js";
 import { createArtifactBrowser, artifactLabel, artifactNavigation } from "./artifacts.js";
 import { contentView, createEditor, markdownView } from "./content.js";
 import { transcriptMarkers } from "./transcript-turns.js";
+import { toolOutput } from "./turn-copy.js";
 import { dropPageAnnotations } from "./web-annotation.js";
 import { draftKey, loadDraft, moveDraft, saveDraft } from "./drafts.js";
 import { $, ICON, fill, h } from "./dom.js";
+import { composerCapabilities } from "./capabilities.js";
 import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
 import { defaultBackend, newSessionControl } from "./new-session.js";
 import { clock, t } from "./i18n.js";
-import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab, tabIds } from "./pages.js";
+import { backgroundButton, closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab, tabIds } from "./pages.js";
 import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
 import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from "./preferences.js";
 import { confirmDialog, openDialog } from "./form.js";
 import { openNativeContextMenu } from "./menu.js";
 import { questionRecord, syncAskPanel } from "./ask.js";
-import { backgroundBar } from "./background.js";
+import { refreshBackgroundOutput, renderBackground, tickBackground, trackBackground } from "./background.js";
 import { planBar } from "./plan.js";
 import { bindArtifactResize } from "./resize.js";
 
@@ -34,9 +35,10 @@ export const state = {
   agents: [], backends: [], artifacts: [],
   activities: {},        // 智能体的标识 → 它此刻在做什么（有一轮在进行时）
   plans: {},            // 智能体的标识 → 后端此刻显示的计划（待办清单等）
-  pages: [],            // 右栏打开的网页；null 表示这个 Electron 显示不了网页
+  pages: [],            // 右栏打开的网页
   tab: null,            // null = 启动页；"catalog"（文件）、文件标签或网页的 id
   catalogTab: false,    // 文件的标签是否开着
+  backgroundTab: false, // 后台任务的标签是否开着
   tabOrder: [],         // 侧栏标签被拖出的顺序（标签 id）
   artifactTabs: [],     // { id, artifactId, mode }：每份打开的文件独立保留查看方式
   history: {},
@@ -51,8 +53,7 @@ export const state = {
 };
 
 export const STATE_TEXT = { idle: t("state.idle"), running: t("state.running"), requires_action: t("state.requires_action"), asking: t("state.asking") };
-/** 提问工具等待用户回答时显示"等你回答"。 */
-/** 后台工作等你批准或回答时也算“等你回答”：侧栏不单独显示后台工作。 */
+/** 提问工具等用户回答、或后台工作等你批准或回答时，显示“等你回答”：侧栏不单独显示后台工作。 */
 export const shownState = (agent) => (agent.asking || agent.backgroundAsking) && ["idle", "requires_action"].includes(agent.state) ? "asking" : agent.state;
 
 export const agentOf = (id) => state.agents.find((a) => a.id === id);
@@ -75,10 +76,10 @@ function upsert(list, item, key = "id") {
 
 // ---------- 没有工作区 ----------
 
-/** candidate：用户刚选的、还不是工作区的文件夹，等待确认是否创建。error：刚才没打开成的原因。 */
 /**
  * 没有工作区的窗口（新建窗口、或第一次打开）：和主窗口同一块工作面，左边"开始"，右边"最近打开"。
  * 选好工作区之前窗口不能用；也可以从菜单"文件 › 打开文件夹…"打开（main.ts 的 openFolder）。
+ * candidate：用户刚选的、还不是工作区的文件夹，等待确认是否创建。error：刚才没打开成的原因。
  */
 function renderWelcome(candidate, error) {
   const open = async (path) => {
@@ -114,8 +115,6 @@ function renderWelcome(candidate, error) {
 }
 
 // ---------- 左栏 ----------
-
-export function refreshRail() { renderRail(); }
 
 /** 窗口的风格跟着打开的对话的后端走：codex 黑白，claude 橘黄（styles.css 的 data-provider），其余用默认。 */
 function applyProviderTheme() {
@@ -153,7 +152,7 @@ async function deleteConversation(agent) {
   finally { deleting.delete(agent.id); renderRail(); }
 }
 
-function renderRail() {
+export function renderRail() {
   applyProviderTheme();
   const roots = railRoots();
   const workspace = state.workspace;
@@ -183,7 +182,8 @@ function renderRail() {
 
 /** 一条输入在模型那边的状态：标签和说明（原因写进说明）。 */
 function inputState(entry) {
-  const why = entry.reason ? t(`entry.reason.${entry.reason}`) + (entry.detail ? `：${entry.detail}` : "") : "";
+  const reason = entry.reason && t(`entry.reason.${entry.reason}`);
+  const why = reason && entry.detail ? t("entry.reasonDetail", { reason, detail: entry.detail }) : reason;
   if (entry.unsent) return { tag: t("entry.tag.unsent"), title: [t("entry.tag.unsent.title"), entry.detail].filter(Boolean).join("\n") };
   if (entry.discarded && ["uncertain", "interrupted"].includes(entry.reason)) return { tag: t("entry.tag.uncertain"), title: [t("entry.tag.uncertain.title"), entry.detail].filter(Boolean).join("\n") };
   if (entry.discarded) return { tag: t(entry.reason === "stopped" ? "entry.tag.cancelled" : "entry.tag.discarded"), title: [t("entry.tag.discarded.title"), why].filter(Boolean).join("\n") };
@@ -325,10 +325,9 @@ function openLane(agentId) {
     editor.restore(loadDraft(key));
   }
   const capabilities = composerCapabilities(editor);
-  const background = backgroundBar(agentId);
   const plan = planBar();
   plan.update(state.plans[agentId]);
-  const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
+  const controls = composerSettings(agentId, value => { capabilities.update(value); onBackground(agentId, value.background); },
     !agentOf(agentId).conversed);
   const picker = backendPicker(agentId, () => controls.discover(true));
 
@@ -340,7 +339,6 @@ function openLane(agentId) {
       h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, onclick: () => {closeLane(agentId); renderSide();} })),
     transcriptBody(agentId),
     plan.el,
-    background.el,
     h("div", { class: "composer" },
       editor.tray, editor.el, editor.error,
       h("div", { class: "composer-row" },
@@ -348,7 +346,6 @@ function openLane(agentId) {
   lane.picker = picker;
   lane.editor = editor;
   lane.controls = controls;
-  lane.background = background;
   lane.plan = plan;
   lane.capabilities = capabilities;
   lane.send = send;
@@ -421,13 +418,6 @@ function pickIcon(agentId, anchor) {
 
 // The desktop sends the rebuilt page on the same event stream as live entries.
 // Applying a second copy from the IPC response could overwrite a newer update.
-async function requestHistory(agentId, initialOnly) {
-  if (xsb.showHistory) return xsb.showHistory(agentId, initialOnly);
-  const workspace = state.workspace;
-  const page = await xsb.history(agentId);
-  if (state.workspace === workspace) showHistory(agentId, page);
-}
-
 async function loadHistory(agentId) {
   const lane = transcriptOf(agentId);
   if (!lane) return;
@@ -437,7 +427,7 @@ async function loadHistory(agentId) {
   button.disabled = true;
   button.textContent = t("history.loading");
   try {
-    await requestHistory(agentId, !!state.deferredHistory?.[agentId]);
+    await xsb.showHistory(agentId, !!state.deferredHistory?.[agentId]);
   } catch (e) {
     button.textContent = t("history.retry", { error: e.message });
     return;
@@ -452,6 +442,7 @@ function showHistory(agentId, page) {
   if (page.deferred) (state.deferredHistory ??= {})[agentId] = true;
   else if (state.deferredHistory) delete state.deferredHistory[agentId];
   state.transcripts[agentId] = page.entries;
+  if (agentId === state.open[0] && state.tab === "background") renderBackground(agentId, page.entries);
   state.history[agentId] = page.cursor;
   state.partialTurnIds[agentId] = page.partialTurnIds;
   const lane = transcriptOf(agentId);
@@ -528,7 +519,7 @@ function syncActivity(lane) {
 }
 setInterval(() => {
   document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity);
-  document.querySelectorAll(".lane:has(.background-bar:not([hidden]))").forEach(lane => lane.background?.tick());
+  if (state.tab === "background") tickBackground();
 }, 1000);
 
 function upsertEntry(agentId, entry) {
@@ -598,9 +589,7 @@ function entryNode(agentId, entry, view) {
     // 每条输入显示送达状态；未确认终结仍保留原文和删除线，不推断模型是否读取。
     const { tag, title } = inputState(entry);
     return h("div", { ...base, "data-origin": o.kind, "data-discarded": !!entry.discarded, "data-pending": entry.pending || entry.unsent, title },
-      o.kind === "agent" && h("div", { class: "from" }, avatarImage(agentOf(o.agentId)),
-        t({ task: "entry.from.task", task_result: "entry.from.result" }[o.role] ?? "entry.from.message", { name: nameOf(o.agentId), task: o.taskId })),
-      o.kind === "system" && h("div", { class: "from" }, t(o.role === "task_result" ? "entry.from.systemResult" : "entry.from.system")),
+      o.kind === "system" && h("div", { class: "from" }, t("entry.from.system")),
       h("div", { class: "said" }, contentView(entry.content, openLink)),
       entry.deliveredAs && h("div", { class: "delivered-as" }, deliveredNote(entry.deliveredAs)),
       tag && h("span", { class: "tag" }, tag),
@@ -621,7 +610,7 @@ function entryNode(agentId, entry, view) {
     const details = h("details", { ...(changes?.length ? { class: "entry tool" } : base), "data-background": !!entry.background, ontoggle: e => {
       if (e.currentTarget.open && !body.childNodes.length) fill(body,
         entry.title && h("pre", { class: "tool-description" }, entry.title),
-        part("tool.input", entry.input), part("tool.output", entry.terminalOutput ?? entry.output));
+        part("tool.input", entry.input), part("tool.output", toolOutput(entry)));
     } },
       h("summary", { title: t("tool.details") },
         h("span", { class: "tool-chevron", "aria-hidden": "true", html: ICON.forward }),
@@ -896,7 +885,7 @@ async function newSession(backend = defaultBackend()) {
       if (!visibleRoot(agent) || agent.conversed || state.transcripts[agent.id]?.length) continue;
       if (state.deferredHistory?.[agent.id]) {
         // A session can have pending inputs, errors or publications before its first model turn.
-        try { await requestHistory(agent.id, true); } catch { /* Keep an unreadable conversation. */ }
+        try { await xsb.showHistory(agent.id, true); } catch { /* Keep an unreadable conversation. */ }
         if (state.workspace !== workspace) return;
         const current = agentOf(agent.id);
         if (!current || !visibleRoot(current) || current.conversed || state.deferredHistory[agent.id] || state.transcripts[agent.id]?.length) continue;
@@ -938,7 +927,7 @@ function rememberSide() {
   if (!rootSession()) return;
   rememberPosition();
   remember(sideKey(), {
-    tab: state.tab, tabs: state.artifactTabs, catalogTab: state.catalogTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
+    tab: state.tab, tabs: state.artifactTabs, catalogTab: state.catalogTab, backgroundTab: state.backgroundTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
     scroll: catalogScroll,
   });
 }
@@ -954,9 +943,10 @@ function restoreSide() {
   catalogScroll = saved.scroll ?? 0;
   artifactBrowser.restore(saved.filters);
   state.catalogTab = !!saved.catalogTab;
+  state.backgroundTab = !!saved.backgroundTab;
   state.tabOrder = saved.tabOrder ?? [];
   state.tab = saved.tab ?? null;
-  const open = state.tab === "catalog" ? state.catalogTab
+  const open = state.tab === "catalog" ? state.catalogTab : state.tab === "background" ? state.backgroundTab
     : state.artifactTabs.some(t => t.id === state.tab) || sessionPages().some(p => p.id === state.tab);
   // 没在看的时候当前标签被关了：和看着时一样，换成还开着的一个。
   if (!open) state.tab = state.tab && (tabIds().at(-1) ?? null);
@@ -1046,8 +1036,19 @@ function onAnnotationsRemoved({ sessionId, ids }) {
   if (editor) return editor.removeAnnotations(ids);
   saveDraft(key, loadDraft(key).filter((b) => b.type !== "web_annotation" || !ids.includes(b.id)));
 }
+/** 中枢报来 agentId 的后台列表：记下，更新入口的数目；它是右栏的对话、正看着后台任务时重画。 */
+function onBackground(agentId, items) {
+  trackBackground(agentId, items);
+  if (agentId !== state.open[0]) return;
+  $("#tabs .background-button")?.replaceWith(backgroundButton());
+  if (state.tab === "background") renderBackground(agentId, state.transcripts[agentId]);
+}
+
 xsb.on((event) => {
-  if (event.controls) laneOf(event.agentId)?.controls.update(event.controls);
+  if (event.controls) {
+    onBackground(event.agentId, event.controls.background);
+    laneOf(event.agentId)?.controls.update(event.controls);
+  }
   else if (event.agent) onAgent(event.agent);
   else if (typeof event.autoArchive === "boolean") {
     state.autoArchive = event.autoArchive;
@@ -1115,13 +1116,14 @@ xsb.on((event) => {
   else if (event.entry) {
     upsert(state.transcripts[event.agentId] ??= [], event.entry);
     upsertEntry(event.agentId, event.entry);
+    if (event.entry.kind === "tool" && state.tab === "background" && event.agentId === state.open[0]) refreshBackgroundOutput(event.entry);
   }
 });
 
 /** 读一次快照并画出整个窗口。打开工作区之后再调用一次。 */
 export async function start() {
   rememberSide();
-  Object.assign(state, { activities: {}, plans: {}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, catalogTab: false, tabOrder: [], artifactTabs: [] });
+  Object.assign(state, { activities: {}, plans: {}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, catalogTab: false, backgroundTab: false, tabOrder: [], artifactTabs: [] });
   catalogScroll = 0;
   $("#artifact-body").scrollTop = 0;
   fileList = null;
@@ -1151,6 +1153,6 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncWindow
 
 // Other workspace windows share global appearance and update immediately.
 onPreferencesChanged(() => {
-  refreshRail();
+  renderRail();
   if (state.settings && state.settings !== "archived") showSettings(state.settings);
 });

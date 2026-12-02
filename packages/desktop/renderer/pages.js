@@ -4,14 +4,14 @@
 import { rootSession, rememberPosition, rememberTab, refreshPreview, renderArtifact, revealArtifacts, state } from "./app.js";
 import { artifactLabel } from "./artifacts.js";
 import { fileIcon } from "./file-icons.js";
-import { openDialog } from "./form.js";
 import { openContextMenu } from "./menu.js";
 import { $, ICON, fill, h } from "./dom.js";
 import { t } from "./i18n.js";
 import { showWeb } from "./page-slot.js";
+import { renderBackground, runningCount } from "./background.js";
 import { annotateButton, showAnnotateBar } from "./annotate.js";
 
-export const sessionPages = () => (state.pages ?? []).filter(p => p.sessionId === rootSession());
+export const sessionPages = () => state.pages.filter(p => p.sessionId === rootSession());
 const pageOf = id => sessionPages().find(p => p.id === id);
 const titleOf = (page) => (!page.url || page.url === "about:blank" ? t("tabs.new") : page.title || page.url);
 const address = $("#web-url");
@@ -31,11 +31,12 @@ function pageIcon(page) {
     onerror: (event) => event.currentTarget.replaceWith(globe()) });
 }
 
-/** id："catalog"、文件标签或网页的 id；null 显示启动页。打开文件即让它的标签出现。 */
+/** id："catalog"、"background"、文件标签或网页的 id；null 显示启动页。打开文件即让它的标签出现。 */
 export function selectTab(id, focusPage = true) {
   const changed = id !== state.tab;
   if (changed) rememberPosition();
   if (id === "catalog") state.catalogTab = true;
+  if (id === "background") state.backgroundTab = true;
   state.tab = id;
   renderSide(focusPage);
   if (changed) refreshPreview();
@@ -43,7 +44,7 @@ export function selectTab(id, focusPage = true) {
 
 /** 标签栏从左到右的 id。 */
 export function tabIds() {
-  return ordered([state.catalogTab && "catalog",
+  return ordered([state.catalogTab && "catalog", state.backgroundTab && "background",
     ...state.artifactTabs.map((tab) => tab.id), ...sessionPages().map((p) => p.id)].filter(Boolean));
 }
 
@@ -151,6 +152,7 @@ function closeTab(id, keepFocus = false) {
     return;
   }
   if (id === "catalog") state.catalogTab = false;
+  else if (id === "background") state.backgroundTab = false;
   else state.artifactTabs = state.artifactTabs.filter((tab) => tab.id !== id);
   if (state.tab === id) selectTab(next);
   else renderSide();
@@ -188,7 +190,7 @@ function launcher() {
     h("button", { class: "launcher-item", disabled: disabled || !session, onclick }, h("span", { class: "launcher-icon", html: icon }),
       h("span", { class: "row-text" }, h("strong", {}, title), h("small", {}, hint)));
   return h("div", { class: "launcher" },
-    state.pages && item(ICON.globe, t("side.launcher.browser"), t("side.launcher.browserHint"), newTab),
+    item(ICON.globe, t("side.launcher.browser"), t("side.launcher.browserHint"), newTab),
     item(ICON.grid, t("tabs.artifacts"), t("side.launcher.filesHint"), () => selectTab("catalog")));
 }
 
@@ -218,16 +220,20 @@ function syncTabs(list, next) {
 /** 按 state.tab 和 state.pages 画出标签栏和当前的网页。 */
 export function renderSide(focusPage = false) {
   // 标签都属于打开的会话；没有会话时只剩启动页。
-  if (!rootSession()) { state.tab = null; state.catalogTab = false; state.artifactTabs = []; }
+  if (!rootSession()) { state.tab = null; state.catalogTab = state.backgroundTab = false; state.artifactTabs = []; }
   if (state.tab === "catalog") state.catalogTab = true;
+  if (state.tab === "background") state.backgroundTab = true;
   const pages = sessionPages();
   const page = pageOf(state.tab);
   const launching = state.tab === null;
   showAnnotateBar($("#web-annotate-bar"), page && !page.window ? page : null);
   $("#side-launcher").hidden = !launching;
   if (launching) fill($("#side-launcher"), launcher());
-  $("#side-artifacts").hidden = !!page || launching;
+  const background = state.tab === "background";
+  $("#side-artifacts").hidden = !!page || launching || background;
   $("#side-web").hidden = !page;
+  $("#side-background").hidden = !background;
+  if (background) renderBackground(state.open[0], state.transcripts[state.open[0]]);
   $("#tabs").hidden = false;
   // 标签栏本身也留着（见 syncTabs）；它后面的按钮每次重画。
   const tabList = $("#tabs .tab-list") ?? h("div", { class: "tab-list" });
@@ -248,6 +254,7 @@ export function renderSide(focusPage = false) {
   const fixed = (id, icon, label) => tab(id, h("span", { class: "tab-icon", "aria-hidden": "true", html: icon }), label, label, () => closeTab(id));
   const tabs = [
     state.catalogTab && fixed("catalog", ICON.grid, t("tabs.artifacts")),
+    state.backgroundTab && fixed("background", ICON.list, t("background.title")),
     ...state.artifactTabs.map((item) => {
       const artifact = state.artifacts.find((a) => a.id === item.artifactId);
       return tab(item.id, fileIcon(artifact?.name ?? item.artifactId), artifact ? artifactLabel(artifact) : item.artifactId,
@@ -264,10 +271,9 @@ export function renderSide(focusPage = false) {
   if (tabList.parentElement !== $("#tabs")) $("#tabs").prepend(tabList);
   while (tabList.nextSibling) tabList.nextSibling.remove();
   tabList.after(...[
-    (pages.length + state.artifactTabs.length > 0) && h("button", { class: "icon-btn", title: t("tabs.opened"), "aria-label": t("tabs.opened"), html: ICON.list, onclick: openedTabs }),
+    backgroundButton(),
     h("button", { class: "icon-btn", title: t("tabs.new"), "aria-label": t("tabs.new"), "aria-pressed": String(launching), html: ICON.plus, onclick: () => selectTab(null) }),
     h("button", { class: "icon-btn", title: t(document.body.classList.contains("artifact-focused") ? "artifact.restore" : "artifact.focus"), "aria-label": t(document.body.classList.contains("artifact-focused") ? "artifact.restore" : "artifact.focus"), html: document.body.classList.contains("artifact-focused") ? ICON.collapse : ICON.expand, onclick: () => { document.body.classList.toggle("artifact-focused"); renderSide(); } }),
-    h("button", { class: "icon-btn side-close", title: t("side.close"), "aria-label": t("side.close"), html: ICON.close, onclick: () => { document.body.classList.remove("artifact-focused", "artifact-expanded"); renderSide(); } }),
   ].filter(Boolean));
   tabList.querySelector('.tab[aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (launching) {
@@ -298,19 +304,16 @@ export function renderSide(focusPage = false) {
   } else showWeb($("#web-body"), page, focusPage === true);
 }
 
-/** 已打开的标签：完整列出标题和位置，点一个就切过去。 */
-function openedTabs() {
-  const list = h("div", { class: "opened-tabs" });
-  const dialog = openDialog(t("tabs.opened"), [list], [{ label: t("common.close") }]);
-  dialog.classList.add("tabs-dialog");
-  const items = [
-    ...state.artifactTabs.map((tab) => { const a = state.artifacts.find((a) => a.id === tab.artifactId); return { id: tab.id, title: a?.name ?? tab.artifactId, path: a?.path, icon: fileIcon(a?.name ?? tab.artifactId) }; }),
-    ...sessionPages().map((p) => ({ id: p.id, title: titleOf(p), path: p.url, icon: pageIcon({ ...p, loading: false }) })),
-  ];
-  fill(list, ...items.map((item) => h("button", { class: "row", "aria-pressed": String(item.id === state.tab), onclick: () => { dialog.close(); selectTab(item.id); } },
-    item.icon, h("span", { class: "row-text" }, h("strong", {}, item.title), h("small", {}, item.path)))),
-    !items.length && h("p", { class: "empty" }, t("tabs.empty")));
-  list.querySelector('[aria-pressed="true"]')?.focus();
+/** 后台任务入口的计数：侧栏折叠时挂在标题栏的侧栏开关上，展开时挂在任务图标上（styles.css 按状态只显示一个）。 */
+export function backgroundButton() {
+  const count = rootSession() ? runningCount(state.open[0]) : 0;
+  const collapsedCount = $("#toggle-artifact .background-count");
+  collapsedCount.hidden = !count;
+  collapsedCount.textContent = count ? String(count) : "";
+  const label = count ? t("background.button.count", { count }) : t("background.title");
+  return h("button", { class: "icon-btn background-button", title: label, "aria-label": label, "aria-pressed": String(state.tab === "background"),
+    disabled: !rootSession(), html: ICON.list, onclick: () => selectTab("background") },
+    count > 0 && h("span", { class: "background-count", "aria-hidden": "true" }, String(count)));
 }
 
 /** 下一个新标签是 newTab 开的空白标签：键盘给地址栏。它的 page 事件先于 openPage 的答复到达。 */

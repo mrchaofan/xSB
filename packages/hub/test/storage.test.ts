@@ -46,14 +46,14 @@ test("a restart rebuilds every view from the streams, from scratch or from snaps
   const accepted = h.kernel.accept(to, [text("draw a cat")], "m1");
   assert.ok(!("veto" in accepted));
   bind(s, "backend-1", true);
-  h.kernel.given([{ messageId: "m1", about: { ...to, from: { kind: "user" }, taskId: accepted.item.taskId } }], "backend-1", "m1");
+  h.kernel.given([{ messageId: "m1", about: { ...to, taskId: accepted.item.taskId } }], "backend-1", "m1");
   s.note("xsb.turn.started", { turnId: "turn-1", taskId: accepted.item.taskId });
   s.feed.emit({ sessionUpdate: "plan_update", plan: { planId: "p", entries: [] } } as any);
   s.feed.emit({ sessionUpdate: "tool_call_update", toolCallId: "w", status: "completed", content: [{ type: "diff", changes: [{ operation: "add", path: "cat.png" }] }] } as any);
   s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Here is ") });
   s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("the cat.") });
   s.note("xsb.usage.reported", { used: 1200, size: 200000 });
-  h.kernel.receipt("m1", { ...to, from: { kind: "user" }, taskId: accepted.item.taskId }, "inserted");
+  h.kernel.receipt("m1", { ...to, taskId: accepted.item.taskId }, "inserted");
   h.kernel.turnEnded({ taskId: accepted.item.taskId, stopReason: "end_turn", inserted: ["m1"] }, () => "Here is the cat.");
   s.note("xsb.turn.ended", { turnId: "turn-1", stopReason: "end_turn" });
   s.feed.appendConversationEntry("publication_x", { kind: "plugin", id: "p", label: "P" }, "## Done");

@@ -59,13 +59,9 @@ test("a browser connection belongs to the Hub that launched it even with nested 
     t.after(() => ws.close());
     return ws;
   });
-  assert.equal(Workspace.forBrowser(projects, shared, projects[1].paths.socket("mcp")), projects[1]);
-  assert.equal(Workspace.forBrowser(projects, child, projects[0].paths.socket("mcp")), projects[0]);
-  assert.equal(Workspace.forBrowser(projects, child, "unknown.sock"), undefined);
-  assert.equal(Workspace.forBrowser(projects, path.join(child, "src")), projects[1]);
-  assert.equal(Workspace.forBrowser([projects[0]], child), undefined);
-  assert.equal(Workspace.forBrowser([projects[0]], shared), projects[0]);
-  assert.throws(() => Workspace.forBrowser(projects, shared), /several xsb workspaces/i);
+  assert.equal(Workspace.forBrowser(projects, projects[1].paths.socket("mcp")), projects[1]);
+  assert.equal(Workspace.forBrowser(projects, projects[0].paths.socket("mcp")), projects[0]);
+  assert.equal(Workspace.forBrowser(projects, "unknown.sock"), undefined);
 });
 
 test("tool status patches retain input/output and the original tool description", async () => {
@@ -213,7 +209,7 @@ test("opening history recovers the active run's parallel tools and preserves liv
   }
 });
 
-test("the plans the backend shows come with the snapshot and change live, never from history", async () => {
+test("to-dos come from the snapshot and change live; Markdown plans stay in conversation history", async () => {
   const peer = new Peer();
   const a = { ...agent("a"), mainSessionId: "main" };
   const plan = (status: string) => ({ type: "items", planId: "plan", entries: [{ content: "Write", status, priority: "medium" }] });
@@ -227,11 +223,11 @@ test("the plans the backend shows come with the snapshot and change live, never 
   const update = (u: object) => peer.emit("session/update", { sessionId: "main", update: u });
   update({ sessionUpdate: "plan_update", plan: plan("in_progress") });
   update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Plan" } });
+  assert.deepEqual(events.filter(e => "plans" in e).map(e => e.plans), [[plan("in_progress")]]);
   update({ sessionUpdate: "plan_removed", planId: "plan" });
   update({ sessionUpdate: "plan_removed", planId: "approved" });
-  assert.deepEqual(events.filter(e => "plans" in e).map(e => e.plans.map(p => p.planId)), [["plan"], ["plan", "approved"], ["approved"], []]);
-  assert.equal(events.find(e => "plans" in e).plans[0].entries[0].status, "in_progress");
-  assert.ok(!ws["transcripts"].get("a").length, "plans are no transcript entries");
+  assert.deepEqual(events.filter(e => "plans" in e).at(-1).plans, []);
+  assert.deepEqual(ws["transcripts"].get("a").map(entry => [entry.kind, entry.markdown]), [["plan", "# Plan"]]);
 });
 
 test("successful backend file operations and saved images are linked by call ID without treating reads as edits", async () => {
@@ -921,10 +917,10 @@ test("standard tool starts and split UTF-8 terminal bytes update a tool without 
   emit({ sessionUpdate: "terminal_output_chunk", terminalId: "terminal", data: bytes.subarray(0, 2).toString("base64") });
   emit({ sessionUpdate: "terminal_output_chunk", terminalId: "terminal", data: bytes.subarray(2).toString("base64") });
   let tool = ws["transcripts"].get("a").find(e => e.kind === "tool");
-  assert.equal(tool.title, "Run command"); assert.equal(tool.terminalOutput, "输出");
+  assert.equal(tool.title, "Run command"); assert.deepEqual(tool.terminals, [{ id: "terminal", text: "输出" }]);
   emit({ sessionUpdate: "terminal_update", terminalId: "terminal", output: { data: Buffer.from("snapshot").toString("base64") }, exitStatus: { exitCode: 0 } });
   tool = ws["transcripts"].get("a").find(e => e.kind === "tool");
-  assert.equal(tool.terminalOutput, "snapshot", "snapshot replaces rather than duplicates prior chunks");
+  assert.deepEqual(tool.terminals, [{ id: "terminal", text: "snapshot" }], "snapshot replaces rather than duplicates prior chunks");
   ws.close();
 });
 

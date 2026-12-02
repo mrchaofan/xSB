@@ -98,7 +98,7 @@ windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, unti
   };
   record("config.json", { version: 2 });
   record("streams/project.jsonl", { seq: 1, ts: old, events: [
-    { type: "xsb.agent.created", data: { agent: { id: "legacy", name: "Archived on open", conversation: true,
+    { type: "xsb.agent.created", data: { agent: { id: "legacy", name: "Archived on open",
       workspace: { base: "project", path: "." }, backend: "mock", description: "", createdAt: old } } },
     { type: "xsb.session.created", data: { sessionId: "s", agentId: "legacy", main: true } }] });
   record("streams/sessions/s.jsonl", { seq: 1, ts: old, events: [

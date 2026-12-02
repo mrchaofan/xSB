@@ -2,7 +2,7 @@ import { MessageDelivery, ConversationArchive } from "@xsb/protocol";
 /**
  * End to end: a real hub, real sockets, and scripted
  * agents in place of models: test/mock-agent.ts speaks ACP itself, and
- * test/third-party-agent.ts does not and is wrapped with @xsb/adapter.
+ * test/third-party-agent.ts does not and is wrapped by test/serve-adapter.ts.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -41,6 +41,7 @@ fs.writeFileSync(
     version: 1,
     backends: {
       mock: { command: node, args: [MOCK] },
+      legacy: { command: node, args: [MOCK, "--no-native-handoff"] },
       wrapped: { command: node, args: [THIRD_PARTY] },
       steerable: { command: node, args: [MOCK, "--steering", "--legacy-steering-advertisement"] },
       old: { command: node, args: [MOCK, "--protocol", "1"] },
@@ -277,24 +278,31 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.deepEqual(marks(next, moved.id), ["migrated"]);
   const migrated = hub.session(next);
   const record = Paths.blobFile(migrated.rec.migratedFrom!.ref);
+  const { agent: legacy } = await conn.request(Agents.migrate, { agentId: talked.agentId, backend: "legacy" });
+  await conn.request("session/resume", { sessionId: legacy.mainSessionId });
+  await prompt(legacy.mainSessionId, "!echo");
+  const plain = said.get(legacy.mainSessionId)!;
+  assert.match(plain, /对话交接｜[^]*REMEMBER-THE-RED-COAT/);
+  assert.doesNotMatch(plain, /<xsb-|"context_ref"/);
+  assert.equal(hub.session(legacy.mainSessionId).rec.migrationPending, undefined);
   await prompt(next, "!echo");
   const offer = said.get(next)!;
-  assert.match(offer, /\[xsb\] The user switched from the conversation "[^"]+" on the agent program "mock" to this agent program, "steerable"[^]*not a message from the user/,
+  assert.match(offer, /对话交接｜[^]*从 mock 转到 steerable/,
     "handed over with the first message");
-  assert.match(offer, /<xsb-handoff>[^]*OPEN-CONVERSATION[^]*REMEMBER-THE-RED-COAT[^]*<\/xsb-handoff>/, "the latest turns, as they were");
-  assert.ok(offer.includes(`The whole earlier conversation, oldest first, is in ${record}.`), "and where the whole record is");
-  assert.match(offer, /Files the earlier conversation changed in the workspace:\W+- coat\.txt/);
+  assert.match(offer, /OPEN-CONVERSATION[^]*REMEMBER-THE-RED-COAT/, "the latest turns, as they were");
+  assert.ok(offer.includes(`完整对话：${record}`), "and where the whole record is");
+  assert.match(offer, /此前改动的文件：[\s|]*coat\.txt/);
   assert.match(await readOfferedHistory(migrated, offer.slice(offer.indexOf(record))), /REMEMBER-THE-RED-COAT/);
-  assert.equal(migrated.rec.contextHandoffPending, undefined, "given once: its insertion receipt settles it");
+  assert.equal(migrated.rec.migrationPending, undefined, "a normally ended turn settles the migration");
   const before = said.get(next)!.length;
   await prompt(next, "!echo");
-  assert.doesNotMatch(said.get(next)!.slice(before), /switched from the conversation|xsb-handoff/, "not with the second");
+  assert.doesNotMatch(said.get(next)!.slice(before), /对话交接｜/, "not with the second");
 
   // A new backend process resumes the backend session, which has it already.
   hub.backends.stop(moved.id);
   const beforeRebind = said.get(next)!.length;
   await prompt(next, "!echo");
-  assert.doesNotMatch(said.get(next)!.slice(beforeRebind), /switched from the conversation|xsb-handoff/);
+  assert.doesNotMatch(said.get(next)!.slice(beforeRebind), /对话交接｜/);
   migratedId = next;
   assert.equal(hub.agent(talked.agentId).backend, "mock", "the old conversation stays as it was");
 
@@ -306,7 +314,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   const whole = hub.state.blobs.get(again.rec.migratedFrom!.ref)!.toString("utf8");
   assert.ok(whole.indexOf("REMEMBER-THE-RED-COAT") >= 0 && whole.indexOf("REMEMBER-THE-RED-COAT") < whole.indexOf("SECOND-HOME"), "the earliest first");
   await conn.request(Boundaries.clear, { sessionId: again.id });
-  assert.equal(again.rec.contextHandoffPending, undefined);
+  assert.equal(again.rec.migrationPending, undefined);
   await prompt(again.id, "!echo");
   assert.doesNotMatch(said.get(again.id)!, /switched from the conversation|xsb-handoff|SECOND-HOME/, "a cleared context is told nothing");
   console.log("ok backend switch: in place without records, a new conversation with them");
@@ -463,7 +471,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await prompt(session.id,"again");
   assert.equal(said.get(session.id),"echo: again\n");
 }
-// 14. An agent without ACP, wrapped with @xsb/adapter, goes through the same chain as the others.
+// 14. An agent without ACP, wrapped by test/serve-adapter.ts, goes through the same chain as the others.
 {
   const e = (await create("wrapped")).id;
   await prompt(e, "hello");
@@ -732,7 +740,7 @@ let refusedId: string;
   await conn.request("session/resume", { sessionId: migratedId });
   const beforeMigrated = said.get(migratedId)!.length;
   await prompt(migratedId, "!echo");
-  assert.doesNotMatch(said.get(migratedId)!.slice(beforeMigrated), /switched from the conversation|xsb-handoff/, "nor after a restart");
+  assert.doesNotMatch(said.get(migratedId)!.slice(beforeMigrated), /对话交接｜/, "nor after a restart");
 }
 // A long conversation is renewed only past 80% of the window its backend reported, and a restart renews nothing:
 // the window is kept with the usage, and one a record lacks is learned from the first response, not guessed.

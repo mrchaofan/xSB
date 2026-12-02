@@ -10,6 +10,8 @@
 | `xsb sessions` | 列出主会话 |
 | `xsb chat [会话ID] [--history]` | 新建或打开会话，可回放历史 |
 | `xsb send 会话ID 消息` | 向会话发消息并等待回答 |
+| `xsb tasks [--agent 会话]` | 列出任务 |
+| `xsb tasks cancel 任务ID` | 停止一个任务 |
 | `xsb watch` | 订阅工作区活动 |
 | `xsb hub status\|start\|stop\|log` | 管理本工作区的 Hub |
 | `xsb acp` | 从标准输入输出连接 Hub |

@@ -11,7 +11,7 @@ test("copy retains source blocks, tool details and question answers in transcrip
       { type: "text", text: "Start" }, { type: "resource_link", name: "draft [v2]", uri: "file:///work/draft%20(v2)" },
     ] },
     { kind: "output", content: [{ type: "text", text: markdown }] },
-    { kind: "tool", title: "Rename file", status: "done", input: { file: "draft" }, terminalOutput: "finished", output: "unused",
+    { kind: "tool", title: "Rename file", status: "done", input: { file: "draft" }, terminals: [{ id: "shell", text: "finished" }], output: "unused",
       changes: [{ operation: "move", oldPath: "draft", path: "final" }], savedFile: { path: "final" } },
     { kind: "question", questions: [{ question: "Which colors?" }], state: "answered", answers: [["Red", "Green"]] },
     { kind: "input", origin: { kind: "user" }, reply: true, content: [{ type: "text", text: "internal answer envelope" }] },

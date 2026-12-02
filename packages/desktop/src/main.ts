@@ -20,12 +20,12 @@ import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
 import { AppWindow } from "./app-window.ts";
-import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguage, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
+import { Paths, approvePlugin, atomicWrite, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, limitSettings, listPlugins, projectLanguage, setLimit, setPluginEnabled, setProjectLanguage, stopHub, revokePluginApproval } from "@xsb/hub";
 import { explain, languageOf, reasonOf } from "@xsb/protocol";
 import type { Answer, Language } from "@xsb/protocol";
 import { BadAddress } from "./address.ts";
 import { AgentClis, agentCli, configPath } from "./agent-cli.ts";
-import { Ark, ROUTED_MODEL, arkLaunch, readArkBindings } from "./ark.ts";
+import { Ark, ROUTED_MODEL, arkLaunch } from "./ark.ts";
 import type { BackendView, Event } from "./bridge.ts";
 import { serveBrowser } from "./browser.ts";
 import { imagesFromPaths } from "./clipboard-image.ts";
@@ -48,11 +48,11 @@ let ark: Ark;
 
 /** The hub's backends, with which of them lack their program. */
 async function backends(workspace?: Workspace): Promise<BackendView[]> {
-  const list = workspace ? await workspace.backends() : describeBackends(clis.path()).map((b) => ({ name: b.name, command: [b.command, ...b.args].join(" "), installed: b.installed }));
+  const list = workspace ? await workspace.backends() : describeBackends(clis.path());
   return list.map((b) => {
-    const cli = wrapped(b.command.split(" ")[0]);
+    const cli = wrapped(b.command);
     const via = cli ? ark.bindings()[agentCli(cli)] : undefined;
-    return { ...b, installed: cli ? !clis.missing(cli) : b.installed, missing: cli && clis.missing(cli) ? cli : undefined,
+    return { name: b.name, command: [b.command, ...b.args].join(" "), installed: cli ? !clis.missing(cli) : b.installed, missing: cli && clis.missing(cli) ? cli : undefined,
       cli: cli ? agentCli(cli) : undefined, configPath: cli ? configPath(agentCli(cli)) : undefined,
       ark: via && { profile: via.profile, model: via.model } };
   });
@@ -286,7 +286,7 @@ function recent(): Recent[] {
 
 function remember(project: string): void {
   const list = [{ name: path.basename(project), path: project }, ...recent().filter((r) => r.path !== project)].slice(0, 10);
-  fs.writeFileSync(recentFile(), JSON.stringify(list, null, 2));
+  atomicWrite(recentFile(), JSON.stringify(list, null, 2));
   buildMenu();
 }
 
@@ -347,7 +347,7 @@ function buildMenu(): void {
       { label: words.openFolder, accelerator: "CmdOrCtrl+O", click: () => void openFolder() },
       { label: words.openRecent, submenu: recents.length
         ? [...recents.map((r) => ({ label: r.path.replace(os.homedir(), "~"), click: () => void openFolder(r.path) })),
-           { type: "separator" as const }, { label: words.clearRecent, click: () => { fs.writeFileSync(recentFile(), "[]"); buildMenu(); } }]
+           { type: "separator" as const }, { label: words.clearRecent, click: () => { atomicWrite(recentFile(), "[]"); buildMenu(); } }]
         : [{ label: words.noRecent, enabled: false }] },
       { type: "separator" },
       ...(mac ? [] : [settings, { type: "separator" as const }]),
@@ -365,8 +365,6 @@ function buildMenu(): void {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
-
-// ---- windows ----------------------------------------------------------------
 
 // ---- one window per workspace -----------------------------------------------
 
@@ -473,15 +471,12 @@ function connect(paths: Paths): Promise<Workspace> {
         target.webContents.send("xsb:event", { showAgent: n.agentId, entryId: n.entryId } satisfies Event);
       });
     };
-    const shownWindow = () => {
-      return windowShowing(project);
-    };
     // Include earlier opens still waiting for their Hub. Only a folder claiming this UUID can be its copy.
     const projectId = paths.projectId;
     const siblingRoots = [...new Set([...projects.keys(), ...connecting.keys()])].filter(root => root !== project && new Paths(root).projectId === projectId);
     pending = Workspace.open(paths, clis.env(), language(), say, send, notify, {
       url: async (request, signal) => {
-        const win = shownWindow();
+        const win = windowShowing(project);
         if (!win || signal.aborted) return { action: "cancel" };
         const url = new URL(request.url);
         if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) return { action: "decline" };
@@ -667,8 +662,6 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return backends(workspace);
     case "locateProgram":
       return locateProgram(win, args[0]);
-    case "cliConfig":
-      return agentClis.config(agentCli(args[0]));
     case "revealCliConfig":
       return revealCliConfig(win, agentCli(args[0]));
     case "installCli":
@@ -727,8 +720,6 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return toolsChanged("global", workspace);
     case "revealPlugins":
       return shell.openPath(ensurePluginRoot(args[0], workspace?.paths));
-    case "pluginApprovals":
-      return pluginApprovals();
     case "revokePluginApproval":
       revokePluginApproval(args[0]);
       return toolsChanged("global", workspace);
@@ -739,8 +730,8 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
     await workspace.history(args[0], args[1] === true);
     return;
   }
-  // A message's id is the workspace's to choose: the renderer sends content, or names an entry to send again.
-  if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
+  if (method === "answerQuestion") return workspace.answerQuestion(args[0], answerOf(args[1]));
+  // A message's id is the workspace's to choose: the renderer sends only content.
   if (method === "send") return workspace.send(args[0], args[1]);
   if (method === "cancelMessage" && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("cancelMessage takes an agent and an entry");
   if (method === "cancelBackground" && args.slice(0, 3).some(arg => typeof arg !== "string")) throw new Error("cancelBackground takes an agent, a type and an id");
@@ -823,7 +814,7 @@ void app.whenReady().then(() => {
   clis = new Clis(backendsDir, {
     builtins: { arkcli: ark.program },
     launchEnv: (program, windows, locate) =>
-      arkLaunch(readArkBindings(path.join(backendsDir, "ark.json"))[program as "claude" | "codex"], program, windows, ark.program, backendsDir, locate(program)),
+      arkLaunch(ark.bindings()[program as "claude" | "codex"], program, windows, ark.program, backendsDir, locate(program)),
   });
   agentClis = new AgentClis(clis);
   protocol.handle(APP_SCHEME, (request) => {
@@ -844,13 +835,13 @@ void app.whenReady().then(() => {
         } catch { return new Response(null, { status: 404 }); }
       }
       const file = decodeURIComponent(url.pathname.slice(1));
-      const shown = [...projects.values()].some((w) => w.canServeArtifact(file));
+      const shown = [...projects.values()].some((w) => w.artifacts.has(file));
       return shown ? serveFile(file, request) : new Response(null, { status: 404 });
     });
   }
   // Agents reach the browser of the side panel here (browser.ts): each the one of the window its workspace is open in.
-  const browser = serveBrowser(clis.browserSocket, (cwd, contextSocket) => {
-    const workspace = Workspace.forBrowser(projects.values(), cwd, contextSocket);
+  const browser = serveBrowser(clis.browserSocket, (contextSocket) => {
+    const workspace = Workspace.forBrowser(projects.values(), contextSocket);
     if (!workspace) return;
     const win = windowShowing(workspace.paths.project);
     const pages = win && panels.get(win.webContents.id);

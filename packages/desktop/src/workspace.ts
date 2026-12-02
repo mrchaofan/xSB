@@ -1,4 +1,3 @@
-import { TerminalViews } from "./terminal-views.ts";
 /**
  * One project's workspace: an ACP connection to the project's hub, turned into
  * what the renderer shows (bridge.ts).
@@ -10,19 +9,21 @@ import { TerminalViews } from "./terminal-views.ts";
  * requests the user has not yet answered.
  */
 import { randomUUID } from "node:crypto";
+import pkg from "../package.json" with { type: "json" };
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-import { findProject, hubSocket, initProject } from "@xsb/hub";
+import { atomicWrite, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
 import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, isMarkdownPlan, markdownPlanKey, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
-import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
+import type { Activity, Artifact, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
 import { append } from "./content.ts";
 import type { Content } from "./content.ts";
 import { artifactKind, artifactPath } from "./artifact-link.ts";
+import { TerminalViews } from "./terminal-views.ts";
 
 export const ARTIFACT_SCHEME = "xsb-artifact";
 
@@ -91,7 +92,13 @@ export class Workspace {
   /** Agent id -> live plan updates received. */
   private planUpdates = new Map<string, number>();
   private tools = new Map<string, Map<string, Activity>>();
-  private terminalViews = new TerminalViews();
+  private terminalViews = new Map<string, TerminalViews>();
+
+  private terminals(sessionId: string): TerminalViews {
+    let views = this.terminalViews.get(sessionId);
+    if (!views) this.terminalViews.set(sessionId, views = new TerminalViews());
+    return views;
+  }
   private backgroundTools = new Map<string, Set<string>>();
   /** Entry id -> how to answer the permission request it shows. */
   private asking = new Map<string, { agentId: string; entry: Extract<Entry, { kind: "permission" }>; request: PermissionRequest; answer: (r: PermissionResponse) => void }>();
@@ -121,7 +128,7 @@ export class Workspace {
     const workspace = new Workspace(paths, conn, say, emit, notify, interactions);
     await conn.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      info: { name: "xsb-desktop", version: "0.1.0" },
+      info: { name: "xsb-desktop", version: pkg.version },
       // An observer of all agents, and a transcript: sent its own input too, when it gets into the conversation.
       capabilities: { session: { promptSuggestions: {}, commands: { skill: {} } }, elicitation: { form: {}, ...(interactions.url ? { url: {} } : {}) }, _meta: { [Agents.capability]: {}, [History.capability]: {}, [SessionControls.capability]: {}, [OriginExt.capability]: {}, [LanguageExt.key]: language } },
     }).catch(error => { workspace.close(); throw error; });
@@ -214,18 +221,9 @@ export class Workspace {
     return this.agents.get(agentId)?.mainSessionId;
   }
 
-  /** Each Hub gives its browser launcher its own tool-context socket. Older launchers provide only their cwd. */
-  static forBrowser(projects: Iterable<Workspace>, cwd: string, contextSocket?: string): Workspace | undefined {
-    const known = [...projects];
-    if (contextSocket !== undefined) return known.find(w => w.paths.socket("mcp") === contextSocket);
-    const real = (dir: string): string => {
-      try { return fs.realpathSync.native(dir); } catch { return path.resolve(dir); }
-    };
-    const dir = real(cwd);
-    const root = findProject(dir);
-    const matches = known.filter(w => w.paths.project === root || [...w.agents.values()].some(agent => real(agent.workspace) === dir));
-    if (matches.length > 1) throw new Error("Several xsb workspaces use this directory. Restart the agent with the current browser launcher to select its workspace.");
-    return matches[0];
+  /** Each Hub gives its browser launcher its own tool-context socket: the workspace whose Hub that is. */
+  static forBrowser(projects: Iterable<Workspace>, contextSocket: string): Workspace | undefined {
+    return [...projects].find(w => w.paths.socket("mcp") === contextSocket);
   }
 
   /** Everything of the workspace that the window shows at first. What changes afterwards arrives as events. */
@@ -277,9 +275,9 @@ export class Workspace {
   }
 
   /** The backends of this machine, as the hub that starts them sees them now. */
-  async backends(): Promise<BackendView[]> {
+  async backends(): Promise<BackendInfo[]> {
     const { backends } = await this.conn.request<{ backends: BackendInfo[] }>(Backends.list);
-    return backends.map((b) => ({ name: b.name, command: [b.command, ...b.args].join(" "), installed: b.installed }));
+    return backends;
   }
 
   // ---- agents and their transcripts -------------------------------------------
@@ -321,7 +319,10 @@ export class Workspace {
     for (const pending of this.nativeQuestions.values()) if (pending.agentId === id) pending.answer({ action: "cancel" });
     // Invalidate a pending history page too: it must not restore a removed agent.
     this.agentVersions.set(id, (this.agentVersions.get(id) ?? 0) + 1);
-    for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) this.sessionAgent.delete(sessionId);
+    for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) {
+      this.sessionAgent.delete(sessionId);
+      this.terminalViews.delete(sessionId);
+    }
     for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.plans, this.tools, this.backgroundTools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
     this.emit({ removedAgent: id });
   }
@@ -356,7 +357,6 @@ export class Workspace {
     return session;
   }
 
-  /** Show an entry of an agent's transcript, in place of the one with its id if there is one. Nothing, once the agent is gone. */
   private imageReferences(update: SessionUpdate): SessionUpdate {
     const content = (block: any) => {
       const ref = block?._meta?.[History.imageKey] as HistoryImage | undefined;
@@ -385,6 +385,7 @@ export class Workspace {
     else this.historyTurns.delete(agentId);
     const agent = this.agents.get(agentId);
     const updates = this.historyUpdates.get(agentId) ?? [];
+    if (agent?.mainSessionId) this.terminalViews.delete(agent.mainSessionId);
     const run = agent?.currentTurnId && agent.state !== "idle" ? updates.findLast(update => {
       const run = update._meta?.[RunExt.key] as RunUpdate | undefined;
       // Late results of earlier runs retain their idle attribution.
@@ -484,6 +485,7 @@ export class Workspace {
     if (!this.replaying && (prior === false || !complete)) this.emit({ agentId, partialTurnIds: this.partialTurnIds(agentId) });
   }
 
+  /** Show an entry of an agent's transcript, in place of the one with its id if there is one. Nothing, once the agent is gone. */
   private put(agentId: string, entry: Entry): void {
     const entries = this.transcripts.get(agentId);
     if (!entries) return;
@@ -541,7 +543,7 @@ export class Workspace {
 
   private isBackgroundTool(agentId: string, sessionId: string, entryId: string): boolean {
     for (const id of this.backgroundTools.get(agentId) ?? []) {
-      if (entryId === `${sessionId}:${id}` || this.terminalViews.refers(entryId, sessionId, id)) return true;
+      if (entryId === `${sessionId}:${id}` || this.terminalViews.get(sessionId)?.refers(entryId, id)) return true;
     }
     return false;
   }
@@ -758,9 +760,10 @@ export class Workspace {
       this.unsend(update.messageId);
       this.put(agentId, { id, kind: "input", origin: (update._meta?.[OriginExt.key] as OriginMeta | undefined) ?? prior?.origin ?? { kind: "user" }, content: [update.content], ...(deliveredAs ? { deliveredAs } : {}), ...(this.replies.has(update.messageId) ? { reply: true } : {}) });
     } else if (update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk") {
-      for (const id of this.terminalViews.update(sessionId, update)) {
+      const terminals = this.terminals(sessionId);
+      for (const id of terminals.update(update)) {
         const tool = this.transcripts.get(agentId)?.find((e): e is Tool & { id: string } => e.kind === "tool" && e.id === id);
-        if (tool) this.put(agentId, { ...tool, terminalOutput: this.terminalViews.read(id) });
+        if (tool) this.put(agentId, { ...tool, terminals: terminals.read(id) });
       }
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const id = `${sessionId}:${update.toolCallId}`;
@@ -779,11 +782,13 @@ export class Workspace {
       const title = update.title === undefined ? prior?.title ?? name ?? "" : update.title ?? "";
       const status = update.status === undefined ? prior?.status ?? "pending" : TOOL_STATUS.get(update.status ?? "pending") ?? "unknown";
       const toolKind = update.kind ?? prior?.toolKind;
+      const terminals = this.terminals(sessionId).attach(id, update.content);
+      const content = Array.isArray(update.content) ? update.content.filter(block => block?.type !== "terminal") : update.content;
       const background = TOOL_ACTIVITY[status] && this.isBackgroundTool(agentId, sessionId, id);
       this.put(agentId, { id, kind: "tool", turnId: run ? run.turnId : prior?.turnId, title, status, toolKind, changes, savedFile, imagePath, name, input,
         ...(background ? { background: true } : {}),
-        output: update.output ?? update.rawOutput ?? update.content ?? prior?.output,
-        terminalOutput: this.terminalViews.attach(id, sessionId, update.content) ?? prior?.terminalOutput,
+        output: update.output ?? update.rawOutput ?? (Array.isArray(content) && !content.length ? undefined : content) ?? prior?.output,
+        terminals,
       });
       const hasFiles = status === "done" && (!!changes?.length || !!savedFile);
       const hadFiles = prior?.status === "done" && (!!prior.changes?.length || !!prior.savedFile);
@@ -858,10 +863,7 @@ export class Workspace {
   }
 
   private writeOutbox(outbox: Record<string, unknown>): void {
-    fs.mkdirSync(path.dirname(this.outboxFile), { recursive: true });
-    const temporary = `${this.outboxFile}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(outbox));
-    fs.renameSync(temporary, this.outboxFile);
+    atomicWrite(this.outboxFile, JSON.stringify(outbox));
   }
 
   /** Kept on disk until xsb has the message: a restart in between still shows it, as not delivered. */
@@ -1058,17 +1060,13 @@ export class Workspace {
     return this.conn.request(SessionControls.get, { sessionId, discover });
   }
 
-  async setComposerOption(agentId: string, configId: string, value: string) {
+  async setComposerOption(agentId: string, configId: string, value: string): Promise<ComposerState> {
     const sessionId = await this.session(this.agents.get(agentId)!);
     await this.conn.request("session/set_config_option", { sessionId, configId, type: "id", value });
-    return this.conn.request<ComposerState>(SessionControls.get, { sessionId });
+    return this.conn.request(SessionControls.get, { sessionId });
   }
 
   // ---- artifacts --------------------------------------------------------------
-
-  canServeArtifact(file: string): boolean {
-    return this.artifacts.has(file);
-  }
 
   private resolveArtifactLink(href: string, agentId?: string, baseFile?: string): string {
     const agent = agentId ? this.agents.get(agentId) : undefined;

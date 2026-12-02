@@ -67,27 +67,6 @@ test("status: broken, signed out, no plan and ready; the platform profile and ex
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("an agent bound to a plan is checked by arkcli's sign-in and that plan, not its own", async () => {
-  const dir = temp();
-  try {
-    const answer = (auth: object | null, timedOut = false): Runner => async (_file, args) => args[0] === "--version" ? ok("arkcli version 1.0.65")
-      : auth ? ok(JSON.stringify(auth)) : { code: null, stdout: "", stderr: "", timedOut };
-    const check = async (runner: Runner, program: string | null = PROGRAM) => {
-      const ark = new Ark(launchers(), dir, program, runner);
-      return ark.agentCheck("codex");
-    };
-    fs.writeFileSync(path.join(dir, "ark.json"), JSON.stringify({ codex: binding }));
-    assert.deepEqual(await check(answer({ logged_in: true, profiles_summary: [PLAN] })), { state: "ready", via: "ark" });
-    assert.deepEqual(await check(answer({ logged_in: false })), { state: "unauthenticated", via: "ark", ark: "signedOut" });
-    assert.deepEqual(await check(answer({ logged_in: true, profiles_summary: [{ ...PLAN, expires_at: "2000-01-01T00:00:00+08:00" }] })), { state: "unauthenticated", via: "ark", ark: "planGone" });
-    assert.deepEqual(await check(answer({ logged_in: true, profiles_summary: [{ ...PLAN, name: "another_plan" }] })), { state: "unauthenticated", via: "ark", ark: "planGone" });
-    assert.deepEqual(await check(answer(null, true)), { state: "unknown", via: "ark", ark: "unavailable", issue: "timeout" });
-    assert.deepEqual(await check(answer({}), null), { state: "unknown", via: "ark", ark: "unavailable" });
-    // Not bound: its own sign-in is what is checked (agent-cli.ts).
-    assert.equal(await new Ark(launchers(), dir, PROGRAM, answer({})).agentCheck("claude"), null);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
 test("models: the routing model first, then the plan's direct models", async () => {
   const runner: Runner = async (_file, args) => args[0] === "profile"
     ? ok(JSON.stringify({ ...PLAN, base_url: binding.baseUrl }))

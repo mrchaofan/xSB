@@ -18,8 +18,8 @@ import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import { BackgroundWork } from "./background.ts";
 import { BackendBinding } from "./binding.ts";
-import { ContextBudget } from "./budget.ts";
-import { contextOverflow } from "./context.ts";
+import { ContextBudget, type ComposedPrompt } from "./budget.ts";
+import { contentTokens, contextOverflow } from "./context.ts";
 import { SessionFeed } from "./feed.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
@@ -51,6 +51,7 @@ export type PromptBatch = {
   inputs: Input[];
   /** Standing instructions and handoffs it carried: spent once it is in, owed again if not (`ContextBudget.restore`). */
   prefaces: string[];
+  handoffRef?: string;
   backendSessionId: string;
   /** The execution it went into, even if its receipt follows that execution's idle. */
   runId?: string;
@@ -84,6 +85,7 @@ export type TurnEnd = { stopReason: StopReason; failure?: unknown };
 
 export type Turn = {
   id: string;
+  migration?: { ref: string; batch: PromptBatch; normalEnd?: string };
   first: Input;
   inputs: Input[];
   /** Inputs the hub holds: until the backend has the turn's first, and while a prompt awaits its receipt. */
@@ -119,10 +121,11 @@ const agentText = (update: SessionUpdate): string | undefined =>
   update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" ? update.content.text :
   update.sessionUpdate === "agent_message" && Array.isArray(update.content) ? update.content.map((b: ContentBlock) => b.type === "text" ? b.text ?? "" : "").join("") : "";
 
-const discardReason = (why: unknown, stopped: boolean): DiscardReason => {
+/** Why an input the model never saw was discarded, from the error that kept it out; `stopped`: its turn was stopped. */
+export const discardReason = (why: unknown, stopped = false): DiscardReason => {
   const kind = (why as RpcError | undefined)?.data && typeof (why as RpcError).data === "object" ? ((why as RpcError).data as { errorKind?: string }).errorKind : undefined;
   return stopped || !why || (why instanceof RpcError && why.code === RpcError.CANCELLED) ? "stopped"
-    : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : /Target turn has ended or changed/.test(errorMessage(why)) ? "expired" : "failed";
+    : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : "failed";
 };
 
 export class LiveSession {
@@ -363,7 +366,11 @@ export class LiveSession {
           if (turn && this.runs.current?.turnId === turn.id && !turn.stopped && this.feed.state !== update.state) this.feed.showState(update.state);
         } else if (update.state === "idle") {
           const stopReason = update.stopReason ?? "end_turn";
+          const run = this.runs.current;
+          if (turn?.migration && run && run.turnId === turn.id && run.id === turn.migration.batch.runId && update.stopReason === "end_turn" && !update.error)
+            turn.migration.normalEnd = run.id;
           this.finishRun({ stopReason, ...(stopReason === "error" ? { failure: new RpcError(update.error?.code ?? -32603, update.error?.message ?? "the agent failed", update.error?.data) } : {}) }, update._meta?.["_claude/origin"]);
+          if (turn) this.completeMigration(turn);
           if (this.current) this.endIfOver(this.current);
         }
         break;
@@ -446,6 +453,7 @@ export class LiveSession {
     const run = this.runs.open(owned ? turn!.id : null, !submitted);
     if (owned) {
       turn!.runEnd = undefined;
+      if (turn!.migration) turn!.migration.batch.runId ??= run.id;
       // Other submitted prompts may still be held for later executions; running does not acknowledge them.
       if (request && unanswered(request)) request.batch!.runId = run.id;
     }
@@ -538,7 +546,7 @@ export class LiveSession {
   }
 
   private about(input: Input): About {
-    return { agentId: this.agentId, sessionId: this.id, from: { kind: "user" }, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
+    return { agentId: this.agentId, sessionId: this.id, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
   }
 
   private removeInput(input: Input): void {
@@ -631,17 +639,25 @@ export class LiveSession {
       if (!turn.inputs.length && !turn.inserted) this.end({ stopReason: "cancelled" });
       return;
     }
-    if (this.offered) {
-      for (const input of inputs) {
-        if (!turn.held.includes(input)) turn.held.push(input);
-        this.deliveryView(input, "waiting");
-      }
-      return;
-    }
+    const commandOnly = this.rec.migrationPending && /^\s*\//.test(turn.first.content.find(block => block.type === "text")?.text ?? "");
+    inputs = inputs.filter(input => {
+      if (!this.offered && (!commandOnly || input === turn.first)) return true;
+      if (!turn.held.includes(input)) turn.held.push(input);
+      this.deliveryView(input, "waiting");
+      return false;
+    });
+    if (!inputs.length) return;
     const backend = this.binding.backend;
     if (!backend) return this.end({ stopReason: "error", failure: new Error("the agent program is gone") });
     for (const input of inputs) this.deliveryView(input, "sending");
-    const { content, tokens } = this.context.compose(inputs, !!backend.caps.image);
+    const migrationRef = inputs.includes(turn.first) && !turn.migration ? this.rec.migrationPending : undefined;
+    let composed: ComposedPrompt;
+    try {
+      composed = commandOnly ? { content: turn.first.content, tokens: contentTokens(turn.first.content), prefaceCount: 0 } :
+        this.context.compose(inputs, !!backend.caps.image, migrationRef);
+    }
+    catch (failure) { return this.end({ stopReason: "error", failure }); }
+    const { tokens } = composed;
     if (!this.context.fits(tokens)) {
       const error = new RpcError(-32602, "This input exceeds the agent's prompt budget. The original is preserved in the conversation; split the input or reference a file.", { errorKind: "input_too_large" });
       if (turn.inserted) {
@@ -653,12 +669,15 @@ export class LiveSession {
     }
     const due = !turn.inserted && !turn.recovering ? this.context.dueBeforePrompt(tokens) : undefined;
     if (due) return void this.recover(turn, due, false);
-    this.prompt(turn, inputs, content, tokens, backend);
+    this.prompt(turn, inputs, composed, backend);
   }
 
-  private prompt(turn: Turn, inputs: Input[], content: ContentBlock[], tokens: number, backend: Backend): void {
+  private prompt(turn: Turn, inputs: Input[], composed: ComposedPrompt, backend: Backend): void {
+    const { content, migrationRef } = composed;
     const sessionId = this.rec.backendSessionId!;
-    const batch: PromptBatch = { inputs, prefaces: this.context.take(tokens), backendSessionId: sessionId };
+    const batch: PromptBatch = { inputs, prefaces: this.context.take(composed), backendSessionId: sessionId };
+    if (migrationRef) turn.migration = { ref: migrationRef, batch };
+    batch.handoffRef = this.context.carriedHandoff(batch.prefaces);
     for (const input of inputs) {
       input.batch = batch;
       input.origin = { ...input.origin, turnId: turn.id };
@@ -668,7 +687,8 @@ export class LiveSession {
     this.offered = batch;
     this.runs.windows.clear();
     const given = this.current === turn && !turn.stopped && !this.hub.stopping
-      ? backend.prompt(sessionId, content, { ...inputs[0].origin, turnId: turn.id })
+      ? backend.prompt(sessionId, content, { ...inputs[0].origin, turnId: turn.id },
+        migrationRef ? batch.prefaces.length + 1 : 0)
       : Promise.reject(RpcError.cancelled());
     const bound = () => this.binding.backend === backend && this.rec.backendSessionId === sessionId;
     given.then(
@@ -701,7 +721,7 @@ export class LiveSession {
       }
       return;
     }
-    if (window?.runId) batch.runId = window.runId;
+    batch.runId = window ? window.runId : this.runs.current?.id ?? batch.runId;
     if (backendMessageId) batch.backendMessageId = backendMessageId;
     // A later prompt held by the backend belongs to the next execution of this same logical turn. The first
     // prompt's receipt may simply follow the idle of its own execution, in which case its end must be retained.
@@ -713,12 +733,12 @@ export class LiveSession {
     this.runs.inserted(turn.id);
     // Input inserted into an autonomous execution claims it from this point; earlier output keeps its null owner.
     if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
-    if (this.runs.current?.turnId === turn.id) batch.runId = this.runs.current.id;
-    if (this.rec.contextHandoffPending) this.note("xsb.context.handoff_given");
+    if (batch.handoffRef && this.rec.contextHandoffPending === batch.handoffRef) this.note("xsb.context.handoff_given", { ref: batch.handoffRef });
     for (const input of batch.inputs) {
       input.in = true;
       this.receipt(input, true);
     }
+    this.completeMigration(turn);
     if (this.offered === batch) {
       this.offered = undefined;
       this.runs.windows.clear();
@@ -728,6 +748,14 @@ export class LiveSession {
     this.endIfOver(turn);
   }
 
+  private completeMigration(turn: Turn): void {
+    const attempt = turn.migration;
+    if (!attempt?.normalEnd || attempt.batch.runId !== attempt.normalEnd || !attempt.batch.inputs[0].in ||
+        this.current !== turn || turn.stopped || turn.recovering || this.hub.stopping ||
+        attempt.batch.backendSessionId !== this.rec.backendSessionId || attempt.ref !== this.rec.migrationPending) return;
+    this.note("xsb.context.handoff_completed", { ref: attempt.ref, turnId: turn.id, runId: attempt.normalEnd, messageId: attempt.batch.inputs[0].messageId });
+  }
+
   /**
    * Not taken (-32800), the inputs are unsent again: a stop discards them, else the next turn gives them. Refused
    * otherwise, they are discarded with why, and a turn with nothing in the conversation fails.
@@ -735,6 +763,7 @@ export class LiveSession {
   private batchRefused(batch: PromptBatch, e: unknown): void {
     const turn = this.current;
     if (!turn || !batch.inputs.every((i) => turn.inputs.includes(i) && unanswered(i))) return;
+    if (turn.migration?.batch === batch) turn.migration = undefined;
     if (e instanceof RpcError && e.code === RpcError.CANCELLED) {
       this.kernel.declined(batch.inputs.map((i) => i.messageId));
       this.context.restore(batch);
@@ -838,7 +867,7 @@ export class LiveSession {
       // The prompt that started it may have been answered long ago: the failure goes where the user sees it.
       if (failure) this.feed.record({ type: "xsb.turn.failed", data: { turnId: turn.id, message: failure, data: (end.failure as RpcError).data } });
       this.note("xsb.turn.ended", { turnId: turn.id, stopReason: end.stopReason, ...(failure && { failure }) });
-      this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
+      this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure, inserted, continues },
         () => taskRecord(this.hub.state.view(this.stream, TRANSCRIPT).records, taskId!));
       this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
     });
@@ -915,7 +944,7 @@ export class LiveSession {
   /** The turn's input, given again after recovery, in order. Existing receipts stay valid. */
   private giveAgain(turn: Turn): void {
     for (const input of [...turn.inputs]) {
-      const given = input.item && this.kernel.submission(input.item);
+      const given = input.item && this.kernel.submission(input.item, true);
       if (isVeto(given)) { this.removeInput(input); this.discard(input, new Error(given.veto), "refused"); continue; }
       if (given) input.content = given;
       input.in = false;
@@ -923,6 +952,7 @@ export class LiveSession {
     }
     if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
     turn.inserted = false;
+    turn.migration = undefined;
     turn.started = true;
     turn.runEnd = undefined;
     this.runs.last = undefined;

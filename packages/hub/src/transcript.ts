@@ -81,7 +81,7 @@ export function updateOf({ type, data }: Event): SessionUpdate | undefined {
   }
 }
 
-export const boundaryOf = (update: any): Boundary | undefined =>
+const boundaryOf = (update: any): Boundary | undefined =>
   update?.sessionUpdate === "session_info_update" ? (update._meta?.[Boundaries.key] as Boundary | undefined) : undefined;
 
 /** A message of the conversation, as the archive's clock counts them: renaming or changing settings is none. */

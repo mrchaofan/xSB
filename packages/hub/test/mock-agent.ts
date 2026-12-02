@@ -33,7 +33,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { Connection, RpcError } from "@xsb/protocol";
+import { Connection, NativeHandoff, RpcError } from "@xsb/protocol";
 
 type Held = { prompt: any[]; resolve: (r: { messageId: string }) => void; reject: (e: unknown) => void };
 
@@ -67,6 +67,7 @@ type Session = {
 
 const conn = new Connection(process.stdin, process.stdout, "mock");
 const sessions = new Map<string, Session>();
+const handoffs = new WeakMap<any[], string>();
 const flags = process.argv.slice(2);
 const steering = flags.includes("--steering");
 const plugin = flags.includes("--plugin") ? flags[flags.indexOf("--plugin") + 1] : undefined;
@@ -250,7 +251,7 @@ function insert(session: Session, prompt: any[], answer?: (r: { messageId: strin
   const messageId = `user_${++counter}`;
   update(session, { sessionUpdate: "user_message", messageId, content: prompt });
   answer?.({ messageId });
-  const text = textOf(prompt);
+  const text = [handoffs.get(prompt), textOf(prompt)].filter(Boolean).join("\n");
   session.prompt = session.running ? `${session.prompt}\n${text}` : text;
   session.lines.unshift(...program(text));
 }
@@ -284,6 +285,7 @@ conn.onRequest("initialize", (p) => {
   info: { name: "mock", version: "0" },
   authMethods: [{ methodId: "login", name: "Log in with the mock CLI", type: "agent" }],
   capabilities: {
+    _meta: flags.includes('--no-native-handoff') ? {} : { [NativeHandoff]: 1 },
     session: {
       prompt: steering ? { image: {} } : {},
       ...(flags.includes("--no-system-prompt") ? {} : { systemPrompt: {} }),
@@ -322,6 +324,7 @@ conn.onRequest("session/resume", async (p) => {
   return config(sessions.get(p.sessionId)!);
 });
 conn.onRequest("session/prompt", (p) => {
+  if (p._meta?.[NativeHandoff]) handoffs.set(p.prompt, p._meta[NativeHandoff]);
   const session = sessions.get(p.sessionId);
   if (!session) throw new RpcError(-32002, "no such session");
   if (flags.includes("--auth-required")) throw new RpcError(-32000, "Authentication required");

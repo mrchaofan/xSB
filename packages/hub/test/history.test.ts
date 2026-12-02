@@ -271,6 +271,9 @@ test("desktop subscribes without reading histories, pages the visible chat and r
       session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text(`output ${i}`), _meta: run(i, "running") });
     }
     session.feed.emit({ sessionUpdate: "tool_call_update", toolCallId: "background", title: "Late background result", status: "completed", _meta: run(1, "idle") });
+    const terminalId = "build-terminal";
+    session.feed.emit({ sessionUpdate: "tool_call_update", toolCallId: "build", content: [{ type: "terminal", terminalId }] });
+    session.feed.emit({ sessionUpdate: "terminal_output_chunk", terminalId, data: Buffer.from("开始构建\n").toString("base64") });
     session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Late output"), _meta: run(2, "idle") });
     session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id: "async", state: "answered", turnId: "t14", questions: [] } } });
     session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: "failed-to-start", message: "Failed to start" } } });
@@ -289,6 +292,11 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.deepEqual(loaded.transcripts[session.agentId], []);
     other.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "live", content: text("during attachment") });
     const first = await ws.history(session.agentId, true);
+    const terminal = (page: typeof first) => page.entries.find(entry => entry.kind === "tool" && entry.id === `${session.id}:build`);
+    const card = terminal(first);
+    assert.ok(card?.kind === "tool");
+    assert.equal(card.output, undefined);
+    assert.deepEqual(card.terminals, [{ id: terminalId, text: "开始构建\n" }]);
     assert.equal(first.entries.filter(e => e.kind === "input").length, 9, "the failure-only turn fills the tenth slot");
     assert.notEqual(first.cursor, null);
     assert.deepEqual(first.partialTurnIds, ["t1", "t2", "t14"]);
@@ -301,6 +309,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.deepEqual(changes.at(-1), ["t1", "t2", "t14", "t3"]);
     const originalTranscript = fs.readFileSync(transcriptFile);
     const middle = await ws.history(session.agentId);
+    assert.deepEqual(terminal(middle), card, "replaying history does not append terminal chunks twice");
     assert.notEqual(middle.cursor, null);
     assert.deepEqual(middle.partialTurnIds, ["t1", "t2", "t3"]);
     const older = await ws.history(session.agentId);
@@ -312,10 +321,14 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.equal(session.rec.backendSessionId, "existing-backend-session");
     assert.equal("spend" in loaded, false);
     const image = { type: "image", mimeType: "image/png", data: Buffer.from("image bytes").toString("base64") };
+    session.feed.emit({ sessionUpdate: "terminal_update", terminalId, output: { data: Buffer.from("构建完成\n").toString("base64") }, exitStatus: { exitCode: 0 } });
     session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "image", content: image });
     // A request/response on the same connection follows the live notification.
     await ws.backends();
     const page = await ws.history(session.agentId);
+    const completed = terminal(page);
+    assert.ok(completed?.kind === "tool");
+    assert.deepEqual(completed.terminals, [{ id: terminalId, text: "构建完成\n" }]);
     const entry = page.entries.find(e => e.kind === "input" && e.content[0].type === "image");
     assert.ok(entry?.kind === "input");
     assert.equal(entry.content[0].data, "");

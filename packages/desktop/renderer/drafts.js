@@ -8,9 +8,7 @@ export function loadDraft(key) {
   try {
     const content = JSON.parse(localStorage.getItem(storageKey(key)) ?? "[]");
     if (!Array.isArray(content) || !content.every(block => block && typeof block.type === "string")) return [];
-    return content.map(block => block.type === "asset_reference"
-      ? { type: "text", text: [block.name, block.version].filter(value => typeof value === "string").join("@") }
-      : block);
+    return content;
   } catch { return []; }
 }
 

@@ -12,9 +12,9 @@ import { sessionOf } from "./state.ts";
 import { isMessage, updateOf } from "./transcript.ts";
 
 /** An agent as the project stream has it: its workspace relative to the project, so that the project can move. */
-export type StoredAgent = Omit<AgentSpec, "workspace"> & { workspace: PathRef };
+type StoredAgent = Omit<AgentSpec, "workspace"> & { workspace: PathRef };
 /** A session as the project knows it; the user's title for it is the project's word. */
-export type Registered = { agentId: string; main: boolean; title?: string };
+type Registered = { agentId: string; main: boolean; title?: string };
 
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -71,8 +71,7 @@ export type SessionState = { rec?: Omit<SessionRec, "titleEdited"> };
 /** Every field of `SessionRec` is set here, by the event that says it, or computed from what the events say. */
 export const SESSION: Projector<SessionState> = {
   name: "session",
-  // 2: Markdown plans are conversation, not to-dos.
-  version: 2,
+  version: 3,
   types: [""],
   init: () => ({}),
   apply(state, event, at) {
@@ -102,7 +101,6 @@ export const SESSION: Projector<SessionState> = {
       case "xsb.turn.executed": if (text(data.messageId)) rec.contextExecution = { messageId: data.messageId }; return;
       case "xsb.backend.bound":
         rec.backendSessionId = data.backendSessionId;
-        rec.backend = data.backend;
         rec.backendWorkspace = data.workspace;
         if (data.resumed) return;
         rec.backendFresh = true;
@@ -126,12 +124,23 @@ export const SESSION: Projector<SessionState> = {
           const ids = rec.completedCompactions?.epoch === epoch ? rec.completedCompactions.ids : [];
           if (text(data.compactionId)) rec.completedCompactions = { epoch, ids: [...ids, data.compactionId] };
         }
-        if (kind === "cleared") for (const key of ["renew", "completedCompactions", "contextRecovery", "contextExecution"] as const) delete rec[key];
+        if (kind === "cleared") for (const key of ["renew", "completedCompactions", "contextRecovery", "contextExecution", "migrationPending"] as const) delete rec[key];
         if (kind === "cleared" || kind === "not_restored") for (const key of ["contextCheckpoint", "contextHandoffPending", "migratedFrom"] as const) delete rec[key];
         return;
       }
-      case "xsb.context.handoff": if (text(data.ref)) rec.contextCheckpoint = rec.contextHandoffPending = data.ref; return;
-      case "xsb.context.handoff_given": delete rec.contextHandoffPending; return;
+      case "xsb.context.handoff":
+        if (!text(data.ref)) return;
+        if (data.kind === "migration" || (rec.migratedFrom && !rec.contextCheckpoint)) rec.migrationPending = data.ref;
+        else rec.contextHandoffPending = data.ref;
+        rec.contextCheckpoint = data.ref;
+        return;
+      case "xsb.context.handoff_given":
+        if (!data.ref && !rec.contextHandoffPending) delete rec.migrationPending;
+        delete rec.contextHandoffPending;
+        return;
+      case "xsb.context.handoff_completed":
+        if (rec.migrationPending === data.ref) delete rec.migrationPending;
+        return;
       case "xsb.context.compact_due": rec.compact = true; return;
       case "xsb.context.recovering":
         if (text(data.messageId)) rec.contextRecovery = { messageId: data.messageId, attempts: Number(data.attempts) || 0 };

@@ -266,8 +266,9 @@ turn 与 run：
 | `xsb.backend.released` | `reason`；可选 `renew`（`true`、`stopped`、`project_moved`） | 放开后端会话；`renew` 说下一 turn 怎样续接 |
 | `xsb.usage.reported` | 可选 `used`、`size` | 后端报告的上下文用量与窗口 |
 | `xsb.context.boundary` | `boundary`；可选 `compactionId` | 模型所见从这里重新开始（`dev.xsb/boundary`）。`compacted` 清掉用量并记下压缩 id；`cleared` 清掉续接、恢复、执行证据、检查点和迁移；`not_restored` 清掉检查点和迁移 |
-| `xsb.context.handoff` | `ref`（blob） | 交接检查点，等首个输入插入时送达：续接时由新后端会话写下，迁移时随新对话的第一次提交写下 |
-| `xsb.context.handoff_given` | — | 交接已随一次插入送达 |
+| `xsb.context.handoff` | `ref`（blob），跨后端迁移时 `kind: "migration"` | 保存待交接历史。迁移时随新对话一起提交，不因用户输入插入就清除 |
+| `xsb.context.handoff_given` | `ref`（旧记录可无） | 普通上下文续接的检查点已随一次插入送达 |
+| `xsb.context.handoff_completed` | `ref`, `messageId`, `runId`, `turnId` | 携带迁移历史的输入已插入，且与该输入关联的前台 run 明确正常结束。只结算该引用，不证明后续插话已获回答 |
 | `xsb.context.compact_due` | — | 下一次输入前先让后端原生压缩 |
 | `xsb.context.recovering` | `messageId`、`attempts`；可选 `renewAt` | 上下文恢复的尝试，与拒绝后学到的续接上限 |
 | `xsb.config.selected` | `selected`（configId → 值）；可选 `model`（`used`、`size`） | 用户的设置；带 `model` 表示换了模型，窗口和上限重新算 |

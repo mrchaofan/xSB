@@ -19,6 +19,7 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { defineConfig } from "rolldown";
+import { handoffAdapter } from "./scripts/handoff-adapters.mjs";
 
 const node = { platform: "node", external: ["electron"] };
 /** The entry of a wrapper published on npm: what its `bin` names. */
@@ -39,7 +40,7 @@ const program = (name, entry) => ({
  */
 const acpWrapper = (name, entry) => {
   const p = program(name, entry);
-  return { ...p, output: { ...p.output, intro: "delete process.env.ELECTRON_RUN_AS_NODE;" } };
+  return { ...p, plugins: [handoffAdapter(name)], output: { ...p.output, intro: "delete process.env.ELECTRON_RUN_AS_NODE;" } };
 };
 
 /** A shipped plugin: its folder as it is in plugins/, and its server bundled into it as server.mjs, which its .mcp.json starts. */
@@ -47,17 +48,13 @@ const plugin = (name, entry) => ({
   ...node,
   input: entry,
   output: { file: `dist/plugins/${name}/server.mjs`, format: "esm", codeSplitting: false },
-  plugins: [{ name: "manifest", writeBundle: () => {
-    fs.cpSync(`plugins/${name}`, `dist/plugins/${name}`, { recursive: true });
-    fs.rmSync(`dist/plugins/${name}/package.json`, { force: true });
-  } }],
+  plugins: [{ name: "manifest", writeBundle: () => fs.cpSync(`plugins/${name}`, `dist/plugins/${name}`, { recursive: true }) }],
 });
 
 /** The pages' files that are not code: copied as they are. mock.js is only loaded outside Electron. */
 const pages = {
   name: "pages",
   writeBundle() {
-    fs.rmSync("dist/presets", { recursive:true,force:true });
     // Retired shipped plugins must not survive an incremental build.
     const shippedPlugins = new Set(fs.readdirSync("plugins"));
     if (fs.existsSync("dist/plugins")) {

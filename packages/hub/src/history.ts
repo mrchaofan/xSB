@@ -80,7 +80,7 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
   }
   // Shown live; history pages keep only the last revision of each Markdown plan (historyPage).
   if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") return update;
-  if (update.sessionUpdate === "state_update") return update;
+  if (update.sessionUpdate === "state_update" || update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk") return update;
   if (update.sessionUpdate === "agent_thought_chunk") return { sessionUpdate: update.sessionUpdate, _meta: update._meta };
 }
 

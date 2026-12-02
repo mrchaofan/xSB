@@ -8,23 +8,25 @@
  * What it does is told by its events (`xsb.task.*`, `xsb.inbox.*`, `xsb.ledger.marked`), to whoever observes them.
  */
 import { isTerminal, textOf } from "@xsb/protocol";
-import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerState, Origin, Principal, StopReason, Task, TaskStatus } from "@xsb/protocol";
+import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerState, Principal, StopReason, Task, TaskStatus } from "@xsb/protocol";
 import type { Hooks, Veto } from "./hooks.ts";
 import { isVeto } from "./hooks.ts";
 import type { MailItem, State } from "./state.ts";
 import { sessionStream } from "./state.ts";
 import { newId, now } from "./util.ts";
 
-export type Delivering = { to: Addr; from: Origin; item: MailItem };
-/** What a session is to be given for a message: may be rewritten, or vetoed (then it is refused). */
-export type Submission = { to: Addr; from: Origin; item: MailItem; prompt: ContentBlock[] };
+/**
+ * What a session is to be given for a message: may be rewritten, or vetoed (then it is refused). `again`: it is given
+ * once more, after a context recovery.
+ */
+type Submission = { to: Addr; item: MailItem; prompt: ContentBlock[]; again: boolean };
 /** A task its executor's turn ended with: `verdict` says whether that ends it, and how. */
-export type Completion = { task: Task; result: string; verdict: "complete" | "fail"; why?: string };
+type Completion = { task: Task; result: string; verdict: "complete" | "fail"; why?: string };
 
 export type KernelDecide = {
-  "task.pre_stop": { task: Task; stopper: Principal };
+  /** Asked of the user's stops only: what the hub ends, it ends. */
+  "task.pre_stop": { task: Task };
   "task.pre_complete": Completion;
-  "message.pre_deliver": Delivering;
   "message.pre_submit": Submission;
 };
 
@@ -71,18 +73,16 @@ export class Kernel {
 
   /**
    * What the user says in a session: more of its open task, or the first of a new one. One transaction: a message
-   * refused by `message.pre_deliver` or `message.pre_submit` is discarded unseen, and a task it opened fails.
+   * refused by `message.pre_submit` is discarded unseen, and a task it opened fails.
    */
   accept(to: Addr, prompt: ContentBlock[], messageId: string): { item: MailItem; prompt: ContentBlock[] } | Veto {
     return this.state.atomic(() => {
       const open = this.openTask(to.sessionId);
       const task = open ?? newTask(to, prompt);
-      const item: MailItem = { id: messageId, to, from: { kind: "user" }, kind: open ? "message" : "task", taskId: task.id, prompt, ts: now() };
+      const item: MailItem = { id: messageId, to, kind: open ? "message" : "task", taskId: task.id, prompt, ts: now() };
       this.state.commit(sessionStream(to.sessionId), [...(open ? [] : [{ type: "xsb.task.created", data: { task } }]), { type: "xsb.inbox.added", data: { item } }]);
-      const delivered = this.hooks.decide("message.pre_deliver", { to, from: item.from, item });
-      if (isVeto(delivered)) return this.reject(item, delivered);
       this.mark(messageId, "submitted", aboutOf(item));
-      const given = this.submission(item);
+      const given = this.submission(item, false);
       return isVeto(given) ? given : { item, prompt: given };
     });
   }
@@ -94,7 +94,7 @@ export class Kernel {
   stopSession(to: Addr): Veto | void {
     return this.state.atomic(() => {
       const task = this.openTask(to.sessionId);
-      const asked = task && this.hooks.decide("task.pre_stop", { task, stopper: USER });
+      const asked = task && this.hooks.decide("task.pre_stop", { task });
       if (isVeto(asked)) return asked;
       this.takeBack([...this.state.mail.values()].filter((m) => m.to.sessionId === to.sessionId && !this.takenIn(m.id)));
       if (task) this.halt(task, USER, { status: "cancelled", reason: "cancelled",
@@ -102,16 +102,18 @@ export class Kernel {
     });
   }
 
-  /** Stop one task for `stopper`, as `task.pre_stop` allows. */
-  stop(task: Task, stopper: Principal, end: Stop): Veto | void {
+  /** The user stops one task, as `task.pre_stop` allows; it is cancelled, and `result` says so. */
+  stop(task: Task, result: string): Veto | void {
     const current = this.state.tasks.get(task.id) ?? task;
     if (isTerminal(current.status)) return;
-    const asked = this.hooks.decide("task.pre_stop", { task: current, stopper });
+    const asked = this.hooks.decide("task.pre_stop", { task: current });
     if (isVeto(asked)) return asked;
-    this.halt(current, stopper, end);
+    this.halt(current, USER, { status: "cancelled", reason: "cancelled", result });
   }
 
+  /** End a task that has not ended, and take back its first message if the backend was not given it. Nothing is asked. */
   private halt(task: Task, stopper: Principal, end: Stop): void {
+    if (isTerminal((this.state.tasks.get(task.id) ?? task).status)) return;
     this.state.atomic(() => {
       this.takeBack([...this.state.mail.values()].filter((m) => m.kind === "task" && m.taskId === task.id));
       this.end(task, end.status, end.reason, stopper, end.result);
@@ -150,16 +152,16 @@ export class Kernel {
 
   // ---- what a session reports (SessionLedger) ------------------------------------
 
-  /** What the session is given for mail (`message.pre_submit`); a veto refuses the mail. */
-  submission(item: MailItem): ContentBlock[] | Veto {
-    const decided = this.hooks.decide("message.pre_submit", { to: item.to, from: item.from, item, prompt: item.prompt ?? [] });
+  /** What the session is given for mail (`message.pre_submit`), first or `again`; a veto refuses the mail. */
+  submission(item: MailItem, again: boolean): ContentBlock[] | Veto {
+    const decided = this.hooks.decide("message.pre_submit", { to: item.to, item, prompt: item.prompt, again });
     return isVeto(decided) ? this.reject(item, decided) : decided.prompt;
   }
 
   /** The user takes back input the hub still holds: the first message of a task stops the task, any other is discarded. */
   withdraw(item: MailItem): Veto | void {
     const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
-    if (task) return this.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "The user cancelled this queued input." });
+    if (task) return this.stop(task, "The user cancelled this queued input.");
     this.state.atomic(() => this.takeBack([item]));
   }
 
@@ -211,7 +213,7 @@ export class Kernel {
       this.mark(messageId, outcome === "inserted" ? "inserted" : outcome === "unknown" ? "insertion_uncertain" : "discarded_unseen", about);
       if (outcome !== "inserted") this.ack([messageId]);
       const task = outcome === "unknown" && about.taskId ? this.state.tasks.get(about.taskId) : undefined;
-      if (task) this.stop(task, SYSTEM, { status: "failed", reason: "error", result: "Insertion could not be confirmed: the agent may or may not have received this input. It was not given again; verify the outcome." });
+      if (task) this.halt(task, SYSTEM, { status: "failed", reason: "error", result: "Insertion could not be confirmed: the agent may or may not have received this input. It was not given again; verify the outcome." });
     });
   }
 
@@ -227,7 +229,7 @@ export class Kernel {
       this.ack(report.inserted);
       const task = report.taskId ? this.state.tasks.get(report.taskId) : undefined;
       if (!task || isTerminal(task.status)) return;
-      if (failure) return void this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `The agent could not run the task: ${failure}` });
+      if (failure) return this.halt(task, SYSTEM, { status: "failed", reason: "error", result: `The agent could not run the task: ${failure}` });
       if (stopReason === "cancelled" || report.continues || task.status !== "running") return;
       const said = record();
       if (stopReason !== "end_turn") return this.end(task, "failed", "failed", SYSTEM, `${said}\n(The turn ended: ${stopReason}.)`.trim());
@@ -279,7 +281,7 @@ export class Kernel {
       this.mark(item.id, "discarded_unseen", aboutOf(item));
       this.ack([item.id]);
       const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
-      if (task) this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `It could not be delivered: ${veto.veto}.` });
+      if (task) this.halt(task, SYSTEM, { status: "failed", reason: "error", result: `It could not be delivered: ${veto.veto}.` });
     });
     return veto;
   }
@@ -293,6 +295,6 @@ export const TAKEN_IN = new Set<LedgerState>(["inserted", "inserted_unprocessed"
 const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
 
 const aboutOf = (item: MailItem): About =>
-  ({ agentId: item.to.agentId, sessionId: item.to.sessionId, from: item.from, ...(item.taskId ? { taskId: item.taskId } : {}) });
+  ({ agentId: item.to.agentId, sessionId: item.to.sessionId, ...(item.taskId ? { taskId: item.taskId } : {}) });
 
 const RANK: Record<LedgerState, number> = { submitted: 1, insertion_uncertain: 1.5, inserted: 2, inserted_unprocessed: 3, discarded_unseen: 4 };
