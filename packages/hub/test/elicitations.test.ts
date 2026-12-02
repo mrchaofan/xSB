@@ -88,7 +88,7 @@ test("a crash between the form index and its cancellation record settles the car
   const q: Question = { id: "original", turnId: "ended", source: "acp", state: "open", questions: [] };
   session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } });
   hub.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted cancellation"); };
-  assert.throws(() => hub.elicitations.restart(), /interrupted cancellation/);
+  assert.throws(() => hub.requests.restart(), /interrupted cancellation/);
   const restarted = new Hub(dir);
   try {
     await restarted.start();
@@ -124,6 +124,29 @@ test("an approval settled by another attached client withdraws the original card
   await until(() => signal!.aborted && !session.busy);
   // The client can receive the result after the Hub has settled the turn.
   await until(() => updates.some(u => u.content?.text?.includes("perm: selected yes")));
+});
+
+test("closing the session withdraws its permission request from that client; another attached client answers", async t => {
+  const { hub, client, session, send } = await setup(t);
+  const socket = net.connect(hub.paths.socket("acp"));
+  await new Promise(r => socket.once("connect", r));
+  const other = new Connection(socket, socket);
+  t.after(() => other.close());
+  const seen: any[] = [];
+  other.onNotification("session/update", p => seen.push(p.update));
+  await other.request("initialize", { protocolVersion: 2, info: { name: "approver", version: "0" } });
+  await other.request(History.page, { sessionId: session.id });
+  let signal: AbortSignal | undefined, choose: (() => void) | undefined;
+  client.onRequest("session/request_permission", (_, ctx) => { signal = ctx.signal; return new Promise(() => {}); });
+  other.onRequest("session/request_permission", p => new Promise<PermissionResponse>(resolve => {
+    choose = () => resolve({ outcome: { outcome: "selected", optionId: p.options[0].optionId } });
+  }));
+  await send("!perm");
+  await until(() => signal && choose);
+  await client.request("session/close", { sessionId: session.id });
+  await until(() => signal!.aborted);
+  choose!();
+  await until(() => seen.some(u => u.content?.text?.includes("perm: selected yes")));
 });
 
 for (const backend of ["claude", "codex"]) test(`${backend} questions return on their ACP request and keep the same turn`, async t => {

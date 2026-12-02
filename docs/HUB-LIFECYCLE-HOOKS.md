@@ -56,6 +56,7 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 - **调整时机**：`session.unbound` 原来只在后端进程退出时发，中枢主动关闭进程（`retireBackend`）时漏发；现在都发并带原因。`acp.turn_changed` 原来在用户停止提交之前发，现在在提交之后、turn 真正标记为停止时发。`turn.started` 的载荷由 `taskIds` 数组改为单个 `taskId`。
 - **保留**：`task.changed` 与 `task.created` / `task.started` / `task.ended` 有重叠，前者是给显示用的全量流，后三者是扩展挂接的生命周期节点（`task.ended` 还带结束前的状态）；`acp.session_renewed` 与 `session.bound` 不同时：前者在上下文边界写入时（清空时下一次绑定前就发），后者在后端会话绑定成功时。
 - **默认处理者**：内核不再为 `acp.pre_unowned_run`、`message.pre_deliver` 注册默认处理者；没有处理者时载荷原样通过，即默认行为。
+- **请求不设钩子点，也不由观察点驱动**：授权、表单、URL 交互（`requests.ts`）的撤销必须同步生效，观察点是提交后异步分发的，不能用来撤销，所以由会话在状态变化处直接调用 `Requests.cancel`，与相应观察点同一时刻：turn 建立时撤销旧 turn 的请求，先于 `turn.started`；turn 结束时撤销本轮请求（正常结束保留异步问题），先于 `turn.ended`；用户停止撤销本轮请求，先于 `acp.turn_changed`；换绑（`bind`，先于 `session.bound`）、进程退出（先于 `session.unbound`）、中枢关闭进程（`retireBackend` → `rotateBridge`，紧随 `session.unbound`）撤销该绑定的全部请求。前后顺序只在同一同步段内不同，观察者总是看到撤销之后的状态，无需调整。请求的打开与结算只通过 `agentChanged` 刷新客户端看到的状态（等你回答、后台提问、归档可否），不是扩展接口，不另加钩子点。
 
 `source()` 在调用当下捕获来源；观察者收到的是当时的快照。step 结束、后台结果、URL 交互完成均不能重新激活来源 turn。
 
@@ -65,7 +66,7 @@ ACP tool_call 按 backend binding + toolCallId 关联 step。授权与表单请�
 
 ## ACP 能力接入
 
-1. Claude、Codex 都通过 ACP v2 原生 form 提问，提交、跳过与取消通过原请求回传。Codex 主会话的异步表单可跨正常的前台结束边界保留。两个后端也可请求 URL 授权。URL 请求支持 session 或 request 作用域，保留不透明的 elicitationId，并在不同连接之间转换 requestId。用户同意打开页面后，外部授权仍由相应服务完成。凭据不进入对话。[表单生命周期](ASK.md)
+1. Claude、Codex 都通过 ACP v2 原生 form 提问，提交、跳过与取消通过原请求回传。Codex 主会话的异步表单可跨正常的前台结束边界保留。两个后端也可请求 URL 授权。URL 请求支持 session 或 request 作用域，保留不透明的 elicitationId，并在不同连接之间转换 requestId：request 作用域按 Hub 为哪个客户端请求发出了该后端请求精确对应（`Requests.forward`），并发时不会发给别的客户端。用户同意打开页面后，外部授权仍由相应服务完成。凭据不进入对话。[表单生命周期](ASK.md)
 2. xSB 不发起后端登录，不消费 authMethods、不声明 terminal auth、不提供登录扩展或终端。用户自行完成后端与服务配置；ACP 返回的错误码、消息与数据保留原样，界面展示错误。
 3. promptSuggestions 缓存为会话 UI 状态，点击只填入草稿。新输入/绑定变化清理旧建议；历史重放不复活建议。
 4. commands.skill 保留协议输入兼容；桌面端不提供“命令与技能”下拉。只有后端声明 session.prompt.skill 才发送 skill block。无 inline 能力时只能一个 skill 且位于首位，Hub 动态上下文置于其后；技能发现与加载仍由 Agent 负责。命令目录、登录状态和事件 ID 不进入常驻 systemPrompt。

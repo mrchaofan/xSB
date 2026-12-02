@@ -106,10 +106,28 @@ test("request-scoped authorization during session setup maps to the discovering 
   const { conn, session } = await client("startup");
   let shown: any, outer: number | undefined;
   conn.onRequest("elicitation/create", p => { shown = p; return { action: "accept" }; });
-  await conn.request(SessionControls.get, { sessionId: session.id, discover: true }, undefined, id => outer = id);
+  conn.onRequestSent = id => outer = id;
+  await conn.request(SessionControls.get, { sessionId: session.id, discover: true });
   assert.equal(shown.requestId, outer);
   assert.equal(session.current, undefined);
   assert.ok(session.rec.backendSessionId);
+  conn.close();
+});
+
+test("a request-scoped URL goes to the client whose request the backend request serves, not another one in flight", async () => {
+  const { conn, session } = await client("startup");
+  // Another client's request is in flight first, and sends nothing to this backend.
+  let elsewhere = 0;
+  const other = { urls: true, observer: false, conn: { isClosed: false, request: () => { elsewhere++; return new Promise(() => {}); } } } as any;
+  const over = new AbortController();
+  void hub.requests.forward(other, 7, over.signal, () => new Promise(() => {}));
+  let shown: any, outer: number | undefined;
+  conn.onRequest("elicitation/create", p => { shown = p; return { action: "accept" }; });
+  conn.onRequestSent = id => outer = id;
+  await conn.request(SessionControls.get, { sessionId: session.id, discover: true });
+  assert.equal(shown?.requestId, outer);
+  assert.equal(elsewhere, 0);
+  over.abort();
   conn.close();
 });
 

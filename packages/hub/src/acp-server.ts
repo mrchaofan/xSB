@@ -50,8 +50,7 @@ export class Client {
       const language = meta?.[LanguageExt.key];
       const config = loadProjectConfig(hub.paths);
       if (!config.language && LANGUAGES.includes(language)) saveProjectConfig(hub.paths, { ...config, language });
-      if (this.observer) queueMicrotask(() => hub.permissions.route());
-      if (this.forms) queueMicrotask(() => hub.elicitations.route());
+      if (this.observer) queueMicrotask(() => hub.requests.route());
       return {
         protocolVersion: PROTOCOL_VERSION,
         info: { name: "xsb", title: "xsb hub", version: VERSION },
@@ -140,7 +139,7 @@ export class Client {
       // Closing detaches this client. The session belongs to the agent and lives on.
       session.clients.delete(this);
       this.attached.delete(session);
-      hub.elicitations.detach(session, this);
+      hub.requests.detach(session, this);
       return {};
     });
 
@@ -156,12 +155,12 @@ export class Client {
       // The same message sent again (its answer was lost): no second copy.
       if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
       session.clearSuggestions();
-      hub.elicitations.cancel(session, "blocking");
+      hub.requests.cancel(session, "questions");
       const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
       const title = typeof first === "string" ? conversationTitle(first) : "";
       session.save({ promptedAt: now(), ...(title && { title }) });
       hub.agentChanged(session.agentId);
-      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
+      return hub.requests.forward(this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
     });
 
     conn.onRequest(MessageDelivery.cancel, (p) => {
@@ -189,7 +188,7 @@ export class Client {
     conn.onRequest(SessionControls.get, async (p, ctx) => {
       const session = this.own(p.sessionId);
       // Its settings are the backend session's: a new conversation opens one here, given nothing yet (`backendFresh`).
-      if (p.discover === true) await hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => session.ensureBackend());
+      if (p.discover === true) await hub.requests.forward(this, ctx.id, ctx.signal, () => session.ensureBackend());
       return session.composerState();
     });
 
@@ -202,7 +201,7 @@ export class Client {
 
     conn.onRequest("session/set_config_option", (p, ctx) => {
       const session = this.own(p.sessionId);
-      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => session.setConfig(p));
+      return hub.requests.forward(this, ctx.id, ctx.signal, () => session.setConfig(p));
     });
 
     // ---- agents ------------------------------------------------------------
@@ -293,8 +292,7 @@ export class Client {
     const alreadyAttached = this.attached.has(session);
     session.clients.add(this);
     this.attached.add(session);
-    this.hub.permissions.route();
-    if (!alreadyAttached) this.hub.elicitations.attach(session, this);
+    if (!alreadyAttached) this.hub.requests.attach(session, this);
   }
 
   /** A session this client may drive. Attaching is implicit: the hub is local and single-user. */

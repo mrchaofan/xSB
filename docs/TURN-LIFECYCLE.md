@@ -36,7 +36,7 @@ ACP 没有 turn 标识，Hub 用 ACP v2 提供的标识加上时序把后端消�
 
 1. **run**：后端报 `running` 时开一个 run。若此刻当前 turn 的 prompt 已发出或已插入，该 run 属于这个 turn，否则是无主 run（`turnId: null`），之后插入的输入可从回执起认领它。run 在 `idle` 时结束；只有属于当前 turn 的 run 结束才结束该 turn。
 2. **工具调用**：`tool_call` 在某个 run 中出现时，Hub 记下 `toolCallId → 该 run 的 turn`；终端经工具调用内容里的 `terminalId` 挂到同一来源。
-3. **授权与表单请求**：ACP 请求带 `subject.toolCall.toolCallId`。按第 2 条查到的 turn 已结束或被停止时，请求直接取消，不会落到新 turn 上（`LiveSession.requestScope`）。后台列表里的项和无主 run 的请求归后端绑定（第 6 节）。
+3. **授权与表单请求**：ACP 请求带 `subject.toolCall.toolCallId`。按第 2 条查到的 turn 已结束或被停止时，请求直接取消，不会落到新 turn 上（`LiveSession.requestScope`）。后台列表里的项和无主 run 的请求归后端绑定（第 6 节）。答复只在 `LiveSession.answerable` 确认该归属仍然有效时回给后端，否则后端收到取消；授权、表单、URL 交互共用 `Requests`（`requests.ts`）的分发与取消。
 4. **输入回执**：`session/prompt` 的响应与带 messageId 的 `user_message` 回显按 messageId 对应到具体输入，旧输入的迟到回执只结算旧输入。
 5. **可选扩展**：后端若在 `_meta["dev.xsb/turn"]` 回显 turn id，Hub 按它精确对应；官方适配器不回显。
 
@@ -87,10 +87,10 @@ Claude 和 Codex 的表单答复通过原 ACP 请求返回，Hub 校验问题、
 | 投递与插入、一个会话一个任务 | `Kernel.accept`、`Delivery.fromUser`、`LiveSession.steer`、`enqueue` | `kernel.test.ts`、`turns.test.ts` |
 | 用户停止快照 | `Delivery.userStop`、`cancelTask`、`Kernel.stopSession` | `stop.test.ts` |
 | 停止保留后端进程与后台工作 | `LiveSession.end` | `turns.test.ts`、`elicitations.test.ts`、ACP 端到端 44 |
-| 旧 turn 请求不落到新 turn | `LiveSession.requestScope` | `turns.test.ts` |
+| 旧 turn 请求不落到新 turn | `LiveSession.requestScope`、`answerable`、`Requests.cancel` | `turns.test.ts`、`elicitations.test.ts` |
 | 失败不重放、未回执记为插入未确认 | `LiveSession.end`（unanswered）、`Kernel.receipt` | `turns.test.ts` |
 | 终态输入不复活、重启不重放 | `Kernel.settled`、`Kernel.restart`、`Delivery.restart` | `kernel.test.ts`、`turns.test.ts` |
 | run 归属与回合外输出 | `LiveSession.startRun`、`onBackendUpdate` | `turns.test.ts`、ACP 端到端 |
-| 后台请求归属与单项停止 | `requestScope`、`cancelBackground` | `elicitations.test.ts` |
+| 后台请求归属与单项停止 | `requestScope`、`answerable`、`cancelBackground` | `elicitations.test.ts` |
 
 修改本契约时须同步 `TASK_LIFECYCLE_RULES` 与对应测试；文档和提示词不能替代运行时校验。

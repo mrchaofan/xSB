@@ -90,7 +90,7 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   const { state, hooks, kernel, B, dir } = setup(t);
   const hub = {
     state, kernel, hooks, paths: { dir }, stopping: false,
-    agentChanged() {}, log() {}, permissions: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, log() {}, requests: { cancel() {} }, policy: () => contextPolicy("mock"),
     rotateBridge() {},
   };
   const session = new LiveSession(hub as any, state.sessions.get(B.sessionId)!);
@@ -121,7 +121,7 @@ test("stop timeout revokes the old tools and closes the backend before unfreezin
   const effects: string[] = [];
   const hub = {
     state, kernel, hooks, paths: { dir }, stopping: false,
-    agentChanged() {}, log() {}, permissions: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, log() {}, requests: { cancel() {} }, policy: () => contextPolicy("mock"),
     rotateBridge() { effects.push("revoke"); },
     backends: { stop() { effects.push("remove process"); } },
   };

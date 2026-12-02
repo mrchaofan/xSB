@@ -62,7 +62,7 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账，以及挂载一切横切行为的 Hooks（[KERNEL.md](KERNEL.md)） |
 | `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
 | `lifecycle.ts` / `audit.ts` | 会话的钩子点与生命周期事件（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)）；审计 |
-| `permissions.ts` / `elicitations.ts` | 把后端的权限请求、表单转给人 |
+| `requests.ts` | 把后端的权限请求、表单和 URL 交互转给人 |
 | `prompts.ts` | Hub 对模型说的所有文字 |
 | `state.ts` | 内存状态 = 对事件日志的折叠 |
 | `daemon.ts` | 后台进程：独占一个项目、启动、停止 |

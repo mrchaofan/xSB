@@ -17,9 +17,9 @@ export class BackendPool {
   /** The hub is stopping: no process starts any more (`close`). */
   private closed = false;
   private log: (line: string) => void;
-  private events: Pick<BackendEvents, "url" | "urlComplete">;
+  private events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent">;
 
-  constructor(log: (line: string) => void, events: Pick<BackendEvents, "url" | "urlComplete"> = {}) {
+  constructor(log: (line: string) => void, events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent"> = {}) {
     this.log = log;
     this.events = events;
   }

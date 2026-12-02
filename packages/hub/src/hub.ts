@@ -1,4 +1,3 @@
-import { UrlElicitations } from "./url-elicitation.ts";
 import { Lifecycle } from "./lifecycle.ts";
 import type { HubHooks } from "./lifecycle.ts";
 /**
@@ -11,7 +10,7 @@ import type { HubHooks } from "./lifecycle.ts";
  * sessions, connected clients) and the two sockets, and wires the rest:
  * `kernel` keeps the user's tasks, the inboxes and the ledger without knowing ACP; `delivery` carries what the user
  * does to it and to the sessions; `hooks` is where extensions, the audit and the clients' feed observe and decide.
- * `backends` runs the agent processes, `permissions` finds a human for a backend's question.
+ * `backends` runs the agent processes, `requests` finds a human for what a backend asks.
  * All durable state is in `state`.
  */
 import fs from "node:fs";
@@ -36,8 +35,7 @@ import { servePublications } from "./publications.ts";
 import type { Publisher } from "./publications.ts";
 import { randomBytes } from "node:crypto";
 import { Paths } from "./paths.ts";
-import { Permissions } from "./permissions.ts";
-import { Elicitations } from "./elicitations.ts";
+import { Requests } from "./requests.ts";
 import { conversationPrompt, conversationRecord, isXsbText } from "./prompts.ts";
 import { contextFile, contextRef } from "./context.ts";
 import { turnsSinceCleared } from "./transcript.ts";
@@ -65,10 +63,8 @@ export class Hub {
   readonly kernel: Kernel;
   readonly delivery: Delivery;
   readonly archive: Archive;
-  readonly permissions: Permissions;
-  readonly elicitations: Elicitations;
+  readonly requests: Requests;
   readonly lifecycle: Lifecycle;
-  readonly urlElicitations: UrlElicitations;
   /** Set by `shutdown`: nothing starts, and turns cut short by it stay unacknowledged; the next start settles them without replaying them (Kernel.restart). */
   stopping = false;
 
@@ -91,13 +87,14 @@ export class Hub {
       (rec.backendWorkspace ? rec.backendWorkspace !== this.state.agents.get(rec.agentId)?.workspace : this.paths.moved || this.paths.previousRoots.length > 0));
     if (movedBindings.length) this.state.commit(movedBindings.map(rec => ops.putSession({ ...rec, backendSessionId: undefined, backendFresh: undefined, renew: "project_moved", used: undefined })));
     this.backends = new BackendPool((line) => this.log(line), {
-      url: (backend, request, signal) => this.urlElicitations.request(backend, request, signal),
-      urlComplete: (backend, id) => this.urlElicitations.complete(backend, id),
+      url: (backend, request, signal) => this.requests.url(backend, request, signal),
+      urlComplete: (backend, id) => this.requests.complete(backend, id),
+      requestSent: (conn, id) => this.requests.sent(conn, id),
     });
     const hooks: HubHooks = this.hooks = new Hooks(auditReports(this.state.store, (line) => this.log(line)));
     this.kernel = new Kernel(this.state, hooks);
     this.lifecycle = new Lifecycle(hooks);
-    this.urlElicitations = new UrlElicitations(this);
+    this.requests = new Requests(this);
     this.delivery = new Delivery(this);
     this.archive = new Archive(this);
     auditHook(hooks, this.state.store);
@@ -108,8 +105,6 @@ export class Hub {
     hooks.on("turn.ended", ({ source }) => {
       if (this.toolsPending.has(source.agentId)) setImmediate(() => this.retool(source.agentId));
     });
-    this.permissions = new Permissions(this);
-    this.elicitations = new Elicitations(this);
     hooks.on("acp.turn_changed", () => this.archive.refreshSoon());
     hooks.on("session.background_changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
@@ -144,7 +139,7 @@ export class Hub {
         session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "cancelled" } } });
       });
     }
-    this.elicitations.restart();
+    this.requests.restart();
     await this.listen(this.paths.socket("acp"), (socket) => {
       const client = new Client(this, new Connection(socket, socket, "client"));
       this.clients.add(client);
@@ -185,8 +180,7 @@ export class Hub {
     // the next start.
     this.stopping = true;
     this.archive.close();
-    this.urlElicitations.close();
-    for (const session of this.live.values()) { this.elicitations.cancel(session); this.permissions.cancel(session, "all"); }
+    this.requests.close();
     this.contextTokens.clear();
     this.publicationTokens.clear();
     for (const conn of this.mcpClients) conn.close();
@@ -223,10 +217,10 @@ export class Hub {
     const rec = this.state.mainSession(agent.id);
     const session = rec && this.live.get(rec.id);
     // A request of background work waits on no turn: it is shown on its own and leaves the state to the turn's work.
-    const asking = this.elicitations.waitingOn(agent.id, "turn");
-    const state = this.permissions.waitingOn(agent.id, "turn") || asking ? "requires_action" : session?.busy ? "running" : "idle";
+    const asking = this.requests.waitingOn(agent.id, "question");
+    const state = this.requests.waitingOn(agent.id, "turn") ? "requires_action" : session?.busy ? "running" : "idle";
     const background = session?.backgroundList.length ?? 0;
-    const backgroundAsking = this.permissions.waitingOn(agent.id, "background") || this.elicitations.waitingOn(agent.id, "background");
+    const backgroundAsking = this.requests.waitingOn(agent.id, "background");
     const turn = session?.current;
     return {
       ...agent,
@@ -306,7 +300,7 @@ export class Hub {
     if (session.busy) return;
     this.toolsPending.delete(agentId);
     this.revokePublications(session.id);
-    this.elicitations.cancel(session);
+    this.requests.cancel(session, "binding");
     this.backends.stop(agentId);
   }
 
@@ -424,7 +418,7 @@ export class Hub {
     this.state.commit([...queued, ops.putAgent({ ...this.agent(agentId), deleted: now() })]);
     for (const id of sessions) {
       const session = this.live.get(id);
-      if (session) this.elicitations.cancel(session);
+      if (session) this.requests.cancel(session, "binding");
       this.revokePublications(id);
     }
     this.backends.stop(agentId);
@@ -496,8 +490,7 @@ export class Hub {
 
   /** Revoke an unresponsive backend's existing tool bridges before accepting a new run. */
   rotateBridge(session: LiveSession): void {
-    this.elicitations.cancel(session);
-    this.permissions.cancel(session, "all");
+    this.requests.cancel(session, "binding");
     this.revokePublications(session.id);
     for (const [token, owner] of this.contextTokens)
       if (owner.session === session) this.contextTokens.delete(token);

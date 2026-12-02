@@ -147,7 +147,7 @@ async function openSession(
 
 /**
  * Answer permission requests at the terminal, one at a time. A command with no terminal does not call this: the
- * hub then finds that it cannot answer, and asks whoever can (permissions.ts in @xsb/hub).
+ * hub then finds that it cannot answer, and asks whoever can (requests.ts in @xsb/hub).
  */
 function servePermissions(conn: HubConnection, printer: Printer, ask: (question: string) => Promise<string>): void {
   let turn: Promise<unknown> = Promise.resolve();

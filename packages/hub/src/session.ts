@@ -63,9 +63,8 @@ const backgroundId = (item: Record<string, any>): string | undefined => {
   const id = item.type === "terminal" ? item.terminalId : item.type === "tool_call" ? item.toolCallId : item.type === "subagent" ? item.sessionId : undefined;
   return typeof id === "string" ? id : undefined;
 };
-/** A user request of the backend: the turn's, or the backend binding's for work outside turns. */
-export type BackgroundScope = { bridgeToken: string; backendSessionId: string; toolCallId?: string };
-export type RequestScope = { turnId: string } | BackgroundScope;
+/** Whose a backend's request for the user is: the backend binding's, and of it the turn's, or else work outside turns. */
+export type RequestScope = { bridgeToken: string; backendSessionId: string; turnId?: string; toolCallId?: string };
 const optionId = (option?: { configId?: string; id?: string }) => option?.configId ?? option?.id;
 
 /** Updates of a backend the hub does not pass on: it reports input and the state of its turns itself. */
@@ -418,11 +417,18 @@ export class LiveSession {
     return !this.current?.cancelledBy && !this.current?.recovering && ownedExecution;
   }
 
-  canAnswerForm(turnId: string, asynchronous: boolean): boolean {
+  /**
+   * Whether an answer to a request of `scope` (`requestScope`) may still reach the backend: the binding that asked is
+   * the session's, and a turn's request still has its turn. One that `lingers` (an async question) may also be
+   * answered after its turn's normal end, until the next turn.
+   */
+  answerable(scope: RequestScope, lingers = false): boolean {
+    if (this.hub.stopping || this.bridgeToken !== scope.bridgeToken || this.rec.backendSessionId !== scope.backendSessionId) return false;
+    if (!scope.turnId) return true;
     const turn = this.current;
-    if (turn && (turn.id !== turnId || !turn.started)) return false;
+    if (turn && (turn.id !== scope.turnId || !turn.started)) return false;
     if (turn && this.acceptsTools) return true;
-    if (!asynchronous || !this.backend || turn?.cancelledBy || turn?.recovering) return false;
+    if (!lingers || !this.backend || turn?.cancelledBy || turn?.recovering) return false;
     // An idle main conversation may still be waiting for an insertion receipt before the logical turn closes.
     return !turn || !this.currentRun && turn.runEnd?.stopReason === "end_turn" && !turn.runEnd.failure &&
       turn.inputs.some(input => input.sent && !input.in);
@@ -449,8 +455,7 @@ export class LiveSession {
   }
 
   private async bind(backend: Backend): Promise<void> {
-    this.hub.elicitations?.cancel(this);
-    this.hub.permissions?.cancel(this, "all");
+    this.hub.requests.cancel(this, "binding");
     this.asyncReplies = undefined;
     this.closeSteps("rebound", true);
     this.insertionRuns.clear();
@@ -794,8 +799,7 @@ export class LiveSession {
   /** The backend process is gone; the next turn binds to a new one. A turn it was running fails. */
   onBackendGone(backend: Backend, reason: string): void {
     if (this.backend !== backend) return;
-    this.hub.elicitations?.cancel(this);
-    this.hub.permissions.cancel(this, "all");
+    this.hub.requests.cancel(this, "binding");
     this.hub.revokePublications(this.id);
     this.lifecycle.emit("session.unbound", this.source(), { reason });
     this.closeSteps("disconnected", true);
@@ -815,28 +819,24 @@ export class LiveSession {
   requestScope(backendSessionId: string, target: string | undefined, toolCallId: unknown, signal?: AbortSignal): RequestScope | undefined {
     if (signal?.aborted || backendSessionId !== this.rec.backendSessionId) return;
     const turn = this.current;
+    const binding = { bridgeToken: this.bridgeToken, backendSessionId };
     const listed = typeof toolCallId === "string" && this.backgroundSteps.has(toolCallId);
     // A tool call announced in a run of another turn is that turn's: once it has ended or been stopped, nobody asks.
     const ranIn = typeof toolCallId === "string" ? this.toolSources.get(toolCallId)?.run.turnId : undefined;
     if (!listed && ranIn && ranIn !== turn?.id) return;
-    if (!listed && turn?.started && this.acceptsTools && this.currentRun?.turnId === turn.id && (!target || target === turn.id)) return { turnId: turn.id };
-    const background = { bridgeToken: this.bridgeToken, backendSessionId, ...(typeof toolCallId === "string" ? { toolCallId } : {}) };
+    if (!listed && turn?.started && this.acceptsTools && this.currentRun?.turnId === turn.id && (!target || target === turn.id)) return { ...binding, turnId: turn.id };
+    const background = { ...binding, ...(typeof toolCallId === "string" ? { toolCallId } : {}) };
     if (listed) return background;
     if (target && target !== turn?.id) return;
     if (!turn || !this.currentRun || this.currentRun.turnId !== turn.id) return background;
-  }
-
-  /** Whether a background request may still be answered: the binding that asked is still the session's. */
-  backgroundAnswerable(scope: BackgroundScope): boolean {
-    return !this.hub.stopping && this.bridgeToken === scope.bridgeToken && this.rec.backendSessionId === scope.backendSessionId;
   }
 
   onBackendPermission(request: PermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
     const target = (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id;
     const scope = this.requestScope(request.sessionId, target, request.subject?.toolCall?.toolCallId, signal);
     if (!scope) return Promise.resolve({ outcome: { outcome: "cancelled" } });
-    if ("turnId" in scope) this.observeExecution();
-    return this.hub.permissions.request(this, request, signal, scope);
+    if (scope.turnId) this.observeExecution();
+    return this.hub.requests.permission(this, request, signal, scope);
   }
 
   onBackendElicitation(request: import("@xsb/protocol").FormElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
@@ -844,8 +844,8 @@ export class LiveSession {
       (request._meta?.[OriginExt.key] as OriginMeta | undefined)?.turnId;
     const scope = this.requestScope(request.sessionId, target, request.toolCallId, signal);
     if (!scope) return Promise.resolve({ action: "cancel" });
-    if ("turnId" in scope) this.observeExecution();
-    return this.hub.elicitations.request(this, request, signal, scope);
+    if (scope.turnId) this.observeExecution();
+    return this.hub.requests.form(this, request, signal, scope);
   }
 
   save(patch: Partial<SessionRec>, record?: Op): void {
@@ -1233,7 +1233,7 @@ export class LiveSession {
   private async run(first: Input): Promise<void> {
     // A new Hub assignment must never receive an answer addressed to an earlier turn's question. Background work's
     // questions are addressed to no turn and stay open.
-    this.hub.elicitations?.cancel(this, "turn");
+    this.hub.requests.cancel(this, "turn");
     this.suggestions = [];
     this.notifyControls();
     const turn: Turn = { id: newId("turn"), first, inputs: [first], held: [], inserted: false, started: false, done: deferred() };
@@ -1536,13 +1536,9 @@ export class LiveSession {
     if (this.currentRun?.turnId === turn.id) this.finishRun(end);
     if (!turn.cancelledBy) for (const update of turn.refusalChunks ?? []) this.emit(update);
     turn.refusalChunks = [];
-    this.hub.permissions.cancel(this, "turn");
-    // Session-scoped async questions can still be answered in an idle main conversation.
-    // Task attempts, stops, failures and backend replacement always retire their pending requests.
-    if (this.hub.elicitations) {
-      const retainAsync = !turn.cancelledBy && !end.failure && end.stopReason === "end_turn";
-      this.hub.elicitations.cancel(this, retainAsync ? "blocking" : "turn");
-    }
+    // An async question can still be answered in an idle main conversation after a normal end; a stop or a failure
+    // retires every request of the turn.
+    this.hub.requests.cancel(this, !turn.cancelledBy && !end.failure && end.stopReason === "end_turn" ? "held" : "turn");
     // What is not in the conversation: on its way, or held by the hub.
     const out = turn.inputs.filter((i) => !i.in);
     const inserted = turn.inputs.filter((i) => i.in || i.receipted).map((i) => i.messageId);
@@ -1716,7 +1712,7 @@ export class LiveSession {
    * is cancelled last. The turn ends at the backend's idle, or after 10 seconds without one.
    */
   cancelUserWork(): void {
-    this.hub.elicitations?.cancel(this, "turn");
+    this.hub.requests.cancel(this, "turn");
     for (const input of this.queue.splice(0)) this.discard(input);
     const turn = this.current;
     if (!turn || turn.cancelledBy) return;
@@ -1726,7 +1722,6 @@ export class LiveSession {
       this.drop(input);
       this.discard(input);
     }
-    this.hub.permissions.cancel(this, "turn");
     if (!turn.started) return this.end({ stopReason: "cancelled" });
     this.stopTimer = setTimeout(() => {
       if (this.current !== turn) return;

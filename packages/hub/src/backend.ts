@@ -32,6 +32,8 @@ export type BackendEvents = {
   log(line: string): void;
   url?(backend: Backend, request: UrlElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse>;
   urlComplete?(backend: Backend, elicitationId: string): void;
+  /** A request was sent to the backend (Requests.forward). */
+  requestSent?(conn: Connection, id: number): void;
 };
 
 /** How long a stopped backend may take to exit before it is killed. */
@@ -123,6 +125,7 @@ export class Backend {
     let stderrTail: string[] = [];
     const conn = new Connection(proc.stdout!, proc.stdin!, `backend:${name}`);
     const backend = new Backend(proc, conn, name);
+    conn.onRequestSent = (id) => events.requestSent?.(conn, id);
 
     let exited = false;
     let exitReason = "";

@@ -7,7 +7,7 @@ import { text, isAssistantOnly, Boundaries, ConversationEvent, RunExt, TurnExt, 
 import type { Addr, ContentBlock, Task } from "@xsb/protocol";
 import { Store } from "@xsb/store";
 import { Delivery } from "../src/delivery.ts";
-import { Elicitations } from "../src/elicitations.ts";
+import { Requests } from "../src/requests.ts";
 import { Hooks, isVeto } from "../src/hooks.ts";
 import { Kernel, USER } from "../src/kernel.ts";
 import { Paths } from "../src/paths.ts";
@@ -33,7 +33,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const hub: any = {
     state, paths, live: new Map(), stopping: false,
     agentChanged() {}, archive: { newInput() {}, refreshSoon() {} }, log() {},
-    permissions: { asked: [] as any[], cancel() {}, request(_s: unknown, _r: unknown, _signal: unknown, scope: any) { this.asked.push(scope); return Promise.resolve({ outcome: { outcome: "cancelled" } }); } }, policy: () => contextPolicy("mock"),
+    requests: { asked: [] as any[], cancel() {}, permission(_s: unknown, _r: unknown, _signal: unknown, scope: any) { this.asked.push(scope); return Promise.resolve({ outcome: { outcome: "cancelled" } }); } }, policy: () => contextPolicy("mock"),
     agent: (id: string) => state.agents.get(id), role: () => ({ grants: ["dispatch", "message"], skills: [] }),
     toolServers: () => [{ from: "role", server: { name: "render" } }],
     rotateBridge() { effects.push("revoke"); }, revokePublications() {}, backends: { stop() { effects.push("stop process"); } },
@@ -760,8 +760,8 @@ for (const afterAnswer of [false, true]) test(afterAnswer
   assert.equal(turn.executed, undefined);
   assert.equal(session.acceptsTools, false, "late idle work cannot acquire the pending turn's tools");
   await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "late permission", options: [] } as any);
-  assert.equal(hub.permissions.asked.length, 1);
-  assert.equal(hub.permissions.asked[0].turnId, undefined, "unowned work asks the user for itself, never for the pending turn");
+  assert.equal(hub.requests.asked.length, 1);
+  assert.equal(hub.requests.asked[0].turnId, undefined, "unowned work asks the user for itself, never for the pending turn");
   await settle();
   assert.equal(session.current, turn);
   assert.equal(turn.inserted, false);
@@ -780,7 +780,7 @@ for (const afterAnswer of [false, true]) test(afterAnswer
 test("only a live conversation that is not stopping accepts an async answer between normal idle and its insertion receipt", async t => {
   for (const scope of ["main", "stopping"]) {
     const { session, hub, A, B, give, settle } = setup(t);
-    hub.elicitations = new Elicitations(hub);
+    hub.requests = new Requests(hub);
     const answer = deferred<{ action: "accept"; content: { choice: string } }>();
     session.clients.add({ forms: true, conn: { notify() {}, request: () => answer.promise } } as any);
     const backend = await session.ensureBackend(), receipt = deferred<string>();
@@ -796,8 +796,9 @@ test("only a live conversation that is not stopping accepts an async answer betw
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
     assert.equal(session.current, turn);
     assert.equal(session.acceptsTools, false);
-    assert.equal(session.canAnswerForm("other-turn", true), false);
-    assert.equal(session.canAnswerForm(turn.id, false), false);
+    const binding = { bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId! };
+    assert.equal(session.answerable({ ...binding, turnId: "other-turn" }, true), false);
+    assert.equal(session.answerable({ ...binding, turnId: turn.id }, false), false);
     if (scope === "stopping") hub.delivery.userStop(session);
     const choice = { action: "accept" as const, content: { choice: "continue" } };
     answer.resolve(choice);
@@ -1009,7 +1010,7 @@ test("autonomous execution asks the user for itself, outside any turn", async (t
   await session.ensureBackend();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "background write", options: [] } as any);
-  assert.deepEqual(hub.permissions.asked, [{ bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId }]);
+  assert.deepEqual(hub.requests.asked, [{ bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId }]);
   assert.equal(session.current, undefined);
 });
 
@@ -1025,13 +1026,13 @@ test("listed background work asks for itself while a later turn runs; stale fore
   const ask = (toolCallId: string, turnId?: string) => session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "write",
     subject: { type: "tool_call", toolCall: { toolCallId } }, options: [], ...(turnId ? { _meta: { [TurnExt.key]: { id: turnId } } } : {}) } as any);
   await ask("bg", old);
-  assert.deepEqual(hub.permissions.asked.at(-1), { bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId, toolCallId: "bg" });
+  assert.deepEqual(hub.requests.asked.at(-1), { bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId, toolCallId: "bg" });
   assert.equal(next.executed, undefined, "a background request is no evidence that the new turn executed");
-  const asked = hub.permissions.asked.length;
+  const asked = hub.requests.asked.length;
   assert.equal((await ask("foreground", old)).outcome.outcome, "cancelled");
-  assert.equal(hub.permissions.asked.length, asked, "the ended turn's foreground request reaches nobody");
+  assert.equal(hub.requests.asked.length, asked, "the ended turn's foreground request reaches nobody");
   await ask("foreground", next.id);
-  assert.deepEqual(hub.permissions.asked.at(-1), { turnId: next.id });
+  assert.deepEqual(hub.requests.asked.at(-1), { bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId, turnId: next.id });
 });
 
 test("failed user input stays in history but is not automatically added to the next prompt", async (t) => {

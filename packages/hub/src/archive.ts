@@ -51,8 +51,7 @@ export class Archive {
     const blocked = new Set<string>();
     const add = (agentId: string) => { if (state.agents.has(agentId)) blocked.add(agentId); };
     for (const session of this.hub.live.values()) {
-      if (session.hasExecution || session.rec.openForms?.length || this.hub.permissions.waitingOn(session.agentId) ||
-          this.hub.elicitations.waitingOn(session.agentId) || this.hub.urlElicitations.waitingOn(session.agentId)) add(session.agentId);
+      if (session.hasExecution || this.hub.requests.waitingOn(session.agentId)) add(session.agentId);
     }
     for (const task of state.tasks.values()) {
       if (isTerminal(task.status)) continue;
