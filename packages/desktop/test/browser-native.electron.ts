@@ -108,9 +108,10 @@ contextBridge.exposeInMainWorld('xsb', {
   const hostUrl = new URL(`file://${html}`).href;
   const tabHtml = path.join(cwd, 'tabs.html');
   fs.writeFileSync(tabHtml, `<html><link rel="stylesheet" href="styles.css"><body style="margin:0;height:100vh;display:flex;flex-direction:column"><div id="hostEditor" contenteditable="true">Chat</div>
-<div id="tabs"></div><div id="side-launcher"></div><section class="side" id="side-artifacts"><input id="fileSearch"></section>
+<div id="tabs" class="tabs"></div><div id="side-launcher"></div><section class="side" id="side-background" hidden></section><section class="side" id="side-artifacts"><input id="fileSearch"></section>
+<button id="toggle-artifact" hidden><span class="background-count"></span></button>
 <section class="side" id="side-web" style="position:relative;display:flex;flex:1;flex-direction:column"><header><button id="web-back"></button><button id="web-forward"></button><button id="web-reload"></button><button id="web-external"></button><button id="web-detach"></button><button id="web-annotate"></button><input id="web-url"></header><div id="web-annotate-bar" class="annotate-bar" hidden></div><main id="web-body" class="web-body"></main></section>
-<script>window.auditState = { pages: [], agents: [], artifacts: [], artifactTabs: [], tab: null, catalogTab: false };</script>
+<script>window.auditState = { open: ['sa'], pages: [], agents: [], artifacts: [], artifactTabs: [], tab: null, catalogTab: false };</script>
 <script type="module">
 import {onPage, onPageRemoved, selectTab} from './pages-audit.js';
 window.selectPage = selectTab;
@@ -182,6 +183,19 @@ xsb.on(event => {
   assert.equal(views(host).filter((view) => pages!.list().some((p) => pages!.contents(p.id) === view.webContents)).length, 1, 'a window shows one page');
   assert.equal(pages.contents(agentPage.id)!.isFocused(), false, 'an agent-created tab is displayed without the focus');
   assert.equal(await host.webContents.executeJavaScript('document.activeElement.id'), 'hostEditor');
+  host.show();
+  host.focus();
+  host.webContents.focus();
+  await until(() => host!.webContents.isFocused());
+  assert.ok(await host.webContents.executeJavaScript(`(() => {
+    const tab = document.querySelector('.tab[aria-current="true"]');
+    tab.focus({ focusVisible: true });
+    const bounds = tab.getBoundingClientRect();
+    const close = tab.querySelector('.icon-btn').getBoundingClientRect();
+    const aligned = tab.matches(':focus-visible') && close.width > 0 && close.top >= bounds.top && close.bottom <= bounds.bottom && close.left >= tab.querySelector('.tab-main').getBoundingClientRect().right;
+    document.querySelector('#hostEditor').focus();
+    return aligned;
+  })()`), 'keyboard focus keeps the close button beside the title and inside the tab');
   // Opening another tab can change the displayed page even while a different window has focus.
   const foreground = new BrowserWindow({ show: false });
   await foreground.loadURL('data:text/html,<input id="foregroundEditor">');
