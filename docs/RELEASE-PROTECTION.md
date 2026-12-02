@@ -6,6 +6,7 @@
 - 打包任务通过 GitHub OIDC 为 zip 和构建记录生成签名证明，证明文件随包发布。构建记录绑定实际 checkout 的版本提交、workflow 提交、run ID 和 zip 摘要。版本提交是在 dispatch 后生成的，不能把证明证书中的 workflow/source SHA 误当作实际构建提交。
 - 发布任务只下载当前 run 的两个平台 artifact，校验精确文件名单、校验和、签名的仓库/构建 workflow/main ref/workflow SHA，以及构建记录的版本提交和 run ID。不接受其他 run、其他 workflow 或本地构建的未签名包。
 - Release 先保持草稿。上传后核对 GitHub 返回的每个资产的摘要、大小和完整名单，然后发布；发布后再次检查资产和 `immutable`。
+- 草稿发现使用按创建时间排序的 GraphQL 分页；默认排序或 REST 列表可能只显示已发布版本。按标签匹配后用数字 ID 核对、发布。发现同标签多份记录立即停止；工作流重试查不到草稿也不新建，须先核对原运行是否留下草稿。
 - 仓库启用 **immutable releases**。新版本发布后，GitHub 禁止新增、替换和删除其资产，并锁定关联标签。已发布版本重跑只能验证，不能覆盖；草稿可恢复上传，但拒绝人工创建的草稿和额外资产。
 - 发布完成后要求 GitHub 返回 `immutable: true`，未锁定则报告失败。查询仓库开关需要 `Administration: read`，Actions 临时令牌没有该权限，因此不注入管理员 PAT，也不伪造发布前已检查开关的保证。
 

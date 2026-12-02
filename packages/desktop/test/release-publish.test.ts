@@ -11,6 +11,9 @@ const env = {
   RELEASE_TAG: "v1.2.3", RELEASE_COMMIT: "a".repeat(40), GITHUB_SHA: "b".repeat(40), GITHUB_RUN_ID: "123",
 };
 
+const page = (nodes: unknown[], hasNextPage = false) => ({ data: { repository: { releases: { nodes, pageInfo: { hasNextPage } } } } });
+const mutates = (args: string[]) => args[0] === "release" || args.includes("PATCH");
+
 function fixture(t: { after: (fn: () => void) => void }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-release-publish-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -31,24 +34,25 @@ function fixture(t: { after: (fn: () => void) => void }) {
     fs.writeFileSync(`${filename}.attestation.jsonl`, "fixture bundle");
   }
   const assets = verifyBuilds(directory, context, () => "");
-  const release = { tag_name: context.tag, draft: true, immutable: false, author: { login: "github-actions[bot]" }, assets: assets.map((asset) => ({ ...asset, state: "uploaded" })) };
+  const release = { id: 123, tag_name: context.tag, draft: true, immutable: false, author: { login: "github-actions[bot]" }, assets: assets.map((asset) => ({ ...asset, state: "uploaded" })) };
   const calls: string[][] = [];
   let exists = false;
   const command = (args: string[]) => {
     calls.push(args);
     if (args[0] === "attestation") return "";
     if (args[0] === "api") {
-      if (args[1].includes("/releases/tags/")) {
-        if (!exists || release.draft) throw Object.assign(new Error("missing"), { stderr: "gh: Not Found (HTTP 404)" });
-        return JSON.stringify(release);
+      if (args[1] === "graphql") {
+        assert.ok(args.includes("--paginate") && args.includes("--slurp"));
+        assert.match(args.find(arg => arg.startsWith("query=")) ?? "", /orderBy:\{field:CREATED_AT,direction:DESC\}/);
+        return JSON.stringify([page([{ tagName: "v0.0.1" }], true), page(exists ? [{ databaseId: release.id, tagName: release.tag_name }] : [])]);
       }
-      assert.equal(args[1], `repos/${context.repository}/releases?per_page=100`);
-      assert.ok(args.includes("--paginate") && args.includes("--slurp"));
-      return JSON.stringify([[{ tag_name: "v0.0.1" }], exists ? [release] : []]);
+      assert.equal(args[1], `repos/${context.repository}/releases/${release.id}`);
+      assert.ok(exists);
+      if (args.includes("PATCH")) { release.draft = false; release.immutable = true; }
+      return JSON.stringify(release);
     }
     if (args[1] === "create") exists = true;
     if (args[1] === "upload") release.assets = assets.map((asset) => ({ ...asset, state: "uploaded" }));
-    if (args[1] === "edit") { release.draft = false; release.immutable = true; }
     return "";
   };
   return { directory, context, assets, release, calls, command, setExists: () => { exists = true; } };
@@ -95,26 +99,22 @@ test("extra assets, modified bytes and records from another build commit or run 
 test("publishing uploads a draft before locking and verifies the resulting asset digests", (t) => {
   const f = fixture(t);
   publishRelease(f.directory, f.context, f.command);
-  const mutations = f.calls.filter((args) => args[0] === "release");
-  assert.deepEqual(mutations.map((args) => args[1]), ["create", "edit"]);
+  const mutations = f.calls.filter(mutates);
+  assert.equal(mutations.length, 2);
+  assert.equal(mutations[0][1], "create");
   assert.ok(mutations[0].includes("--draft"));
-  assert.ok(mutations[1].includes("--draft=false"));
+  assert.ok(mutations[1].includes("draft=false"));
   assert.equal(f.release.immutable, true);
   f.calls.length = 0;
   publishRelease(f.directory, f.context, f.command);
-  assert.ok(!f.calls.some((args) => args[0] === "release"), "Published rerun must not upload or edit");
+  assert.ok(!f.calls.some(mutates), "Published rerun must not upload or edit");
 });
 
 test("draft lookup uses all release pages because the tag endpoint hides drafts", (t) => {
   const f = fixture(t);
   f.setExists();
-  assert.throws(() => f.command(["api", `repos/${f.context.repository}/releases/tags/${f.context.tag}`]), /missing/);
-  f.calls.length = 0;
-  publishRelease(f.directory, f.context, f.command);
-  const lookups = f.calls.filter((args) => args[0] === "api");
-  assert.equal(lookups.length, 3, "find draft, verify uploaded draft, verify published release");
-  assert.ok(lookups.every((args) => args.includes("--paginate") && args.includes("--slurp")));
-  assert.deepEqual(f.calls.filter((args) => args[0] === "release").map((args) => args[1]), ["upload", "edit"]);
+  publishRelease(f.directory, { ...f.context, retry: true }, f.command);
+  assert.deepEqual(f.calls.filter(mutates).map((args) => args[1]), ["upload", `repos/${f.context.repository}/releases/${f.release.id}`]);
 });
 
 test("failed listings, ambiguous tags and vanished drafts never trigger publication", (t) => {
@@ -126,15 +126,16 @@ test("failed listings, ambiguous tags and vanished drafts never trigger publicat
     }), new RegExp(`HTTP ${status}`));
   }
   assert.throws(() => publishRelease(f.directory, f.context, (args: string[]) => {
-    if (args[0] === "api") return JSON.stringify([[f.release], [f.release]]);
+    if (args[1] === "graphql") return JSON.stringify([page([1, 2].map(databaseId => ({ databaseId, tagName: f.context.tag })))]);
     return f.command(args);
   }), /Multiple releases/);
-  assert.ok(!f.calls.some((args) => args[0] === "release"));
+  assert.throws(() => publishRelease(f.directory, { ...f.context, retry: true }, f.command), /refusing to create another draft/);
+  assert.ok(!f.calls.some(mutates));
   assert.throws(() => publishRelease(f.directory, f.context, (args: string[]) => {
-    if (args[0] === "api") return "[[]]";
+    if (args[1] === "graphql") return JSON.stringify([page([])]);
     return f.command(args);
   }), /Release not found after upload/);
-  assert.ok(!f.calls.some((args) => args[0] === "release" && args[1] === "edit"));
+  assert.ok(!f.calls.some((args) => args.includes("PATCH")));
 });
 
 test("draft reruns resume expected assets and refuse manual drafts or extra uploads", (t) => {
@@ -148,7 +149,7 @@ test("draft reruns resume expected assets and refuse manual drafts or extra uplo
   assert.ok(!f.calls.some((args) => args[0] === "release"));
   f.release.assets.length = 0;
   publishRelease(f.directory, f.context, f.command);
-  assert.deepEqual(f.calls.filter((args) => args[0] === "release").map((args) => args[1]), ["upload", "edit"]);
+  assert.deepEqual(f.calls.filter(mutates).map((args) => args[1]), ["upload", `repos/${f.context.repository}/releases/${f.release.id}`]);
 });
 
 test("an altered upload is caught before publication", (t) => {
@@ -158,7 +159,7 @@ test("an altered upload is caught before publication", (t) => {
     if (args[0] === "release" && args[1] === "create") f.release.assets[0].digest = "sha256:tampered";
     return result;
   }), /digest mismatch/);
-  assert.ok(!f.calls.some((args) => args[0] === "release" && args[1] === "edit"));
+  assert.ok(!f.calls.some((args) => args.includes("PATCH")));
   assert.equal(f.release.draft, true);
 });
 
@@ -182,7 +183,7 @@ test("a new publication without GitHub's immutable lock is reported as a failure
   const f = fixture(t);
   assert.throws(() => publishRelease(f.directory, f.context, (args: string[]) => {
     const result = f.command(args);
-    if (args[0] === "release" && args[1] === "edit") f.release.immutable = false;
+    if (args.includes("PATCH")) f.release.immutable = false;
     return result;
   }), /Published release was not locked/);
 });
