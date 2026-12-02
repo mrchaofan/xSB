@@ -4,6 +4,9 @@ export const CLI_DETAILS = {
   claude: { name: "Claude Code", vendor: "Anthropic", guide: "https://code.claude.com/docs/en/setup" },
 };
 
+/** 界面上给人看的后端名字：认得出的命令行写产品名（Claude Code、Codex），其余写配置里的名字。 */
+export const backendTitle = (backend) => CLI_DETAILS[backend.cli]?.name ?? backend.name;
+
 export function backendPresentation(backend, result, error, pending) {
   const state = pending ? pending : error ? "failed" : !backend.installed ? "missing" : result?.state ?? "found";
   const next = !backend.installed ? (backend.cli ? "install" : backend.missing ? "locate" : null)

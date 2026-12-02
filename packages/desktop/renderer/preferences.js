@@ -2,7 +2,8 @@
 // namespaced by the folder; they never change the hub's team configuration.
 const GLOBAL_KEY = "xsb.ui.global";
 const workspaceKey = (path) => `xsb.ui.workspace:${path}`;
-export const GLOBAL_DEFAULTS = { theme: "light", showTools: false };
+// defaultBackend：新建会话默认用的后端名字；null 表示没选（用第一个已安装的）。
+export const GLOBAL_DEFAULTS = { theme: "light", showTools: false, defaultBackend: null };
 export const WORKSPACE_DEFAULTS = { showCompleted: false };
 
 /** Move folder-keyed UI state to the project's persistent identity; keep old keys as a fallback. */
@@ -30,6 +31,7 @@ function read(key, defaults) {
     return Object.fromEntries(Object.entries(defaults).map(([name, fallback]) => {
       const value = saved?.[name];
       const valid = name === "theme" ? ["light", "dark", "system"].includes(value)
+        : name === "defaultBackend" ? typeof value === "string" && value !== ""
         : typeof value === "boolean";
       return [name, valid ? value : fallback];
     }));
