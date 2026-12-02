@@ -1,20 +1,16 @@
-import { Lifecycle } from "../src/lifecycle.ts";
 import assert from "node:assert/strict";
 import { contextPolicy } from "../src/context.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import type { Addr, Task } from "@xsb/protocol";
 import { Store } from "@xsb/store";
 import { Hooks, isVeto } from "../src/hooks.ts";
 import { Kernel, USER } from "../src/kernel.ts";
 import { State, ops } from "../src/state.ts";
+import type { MailItem } from "../src/state.ts";
 import type { Input } from "../src/session.ts";
-import type { Hub } from "../src/hub.ts";
-import { Jobs } from "../src/jobs.ts";
 
 function setup(t: test.TestContext, cleanup = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-stop-"));
@@ -28,147 +24,63 @@ function setup(t: test.TestContext, cleanup = true) {
   ]);
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
   const busy = new Set<string>();
-  const kernel = new Kernel(state, hooks, (to) => ({ exists: true, busy: busy.has(to.sessionId), awaits: () => false }));
-  const give = (from: Addr, to: Addr, title: string, extra: Partial<Task> = {}) => {
-    const task = kernel.dispatch(from, to, { title, topic: title, instructions: title, after: [], ...extra });
-    assert.ok(!isVeto(task));
-    return task;
-  };
+  const kernel = new Kernel(state, hooks, (to) => ({ exists: true, busy: busy.has(to.sessionId) }));
+  /** What the user asks of a session; its message id is `m-<title>`. */
+  const give = (to: Addr, title: string) => kernel.dispatchUser(to, [{ type: "text", text: title }], `m-${title}`);
   const hand = (task: Task) => { kernel.started(task.id); return state.tasks.get(task.id)!; };
   const stopped = (task: Task) => state.tasks.get(task.id)!.status === "cancelled";
   return { dir, state, hooks, busy, kernel, A, B, C, give, hand, stopped };
 }
 
-test("background calls of the same tool start together and cancellation preserves the other calls", { timeout: 10000 }, async (t) => {
-  const { dir, state, kernel, hooks, A } = setup(t, false);
-  const hub = {
-    state, kernel, lifecycle: new Lifecycle(hooks), stopping: false,
-    agent: (id: string) => state.agents.get(id)!,
-    toolServers: () => [{ server: { type: "stdio", name: "render", command: process.execPath,
-      args: [fileURLToPath(new URL("./mock-generator.ts", import.meta.url))] } }],
-  };
-  new Jobs(hub as unknown as Hub);
-  t.after(async () => {
-    kernel.stopSession(A, []);
-    await hooks.settled();
-    hub.stopping = true;
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  const tasks = Array.from({ length: 6 }, (_, i) => {
-    const job = kernel.createJob(A, { title: `render-${i}`, topic: "renders",
-      tool: { server: "render", name: "render", arguments: { prompt: `shot-${i}`, ms: 200 } } });
-    assert.ok(!isVeto(job));
-    return job;
-  });
-  await hooks.settled();
-  assert.ok(tasks.every(task => state.tasks.get(task.id)?.status === "running"), "all six calls start without a concurrency queue");
-  assert.ok(!isVeto(kernel.stop(tasks[0], USER, { status: "cancelled", reason: "cancelled", result: "stop one call" })));
-  assert.ok(tasks.slice(1).every(task => state.tasks.get(task.id)?.status === "running"));
-  for (let n = 0; n < 100 && tasks.slice(1).some(task => state.tasks.get(task.id)?.status === "running"); n++) await sleep(30);
-  assert.equal(state.tasks.get(tasks[0].id)?.status, "cancelled");
-  for (const task of tasks.slice(1)) {
-    assert.equal(state.tasks.get(task.id)?.status, "completed");
-    assert.match(state.tasks.get(task.id)?.result ?? "", /rendered: shot-/);
-  }
-});
-
-test("user stop cancels the entire accepted backlog before after can release it", async (t) => {
-  const { state, hooks, busy, kernel, A, B, C, give, hand, stopped } = setup(t);
-  const running = hand(give(A, B, "running"));
+test("user stop cancels the entire accepted backlog of a session as one snapshot", async (t) => {
+  const { state, hooks, busy, kernel, B, C, give, hand, stopped } = setup(t);
+  const running = hand(give(B, "running"));
   busy.add(B.sessionId);
-  const queued = give(C, B, "queued");
-  const blocked = give(A, B, "blocked", { after: [running.id] });
-  const message = kernel.post({ to: B, from: { kind: "agent", ...C }, kind: "message", content: "old instructions", pref: "wake" }).item;
-  const changed: Task[] = [];
-  hooks.on("task.changed", (task) => { changed.push(task); });
-  assert.ok(!isVeto(kernel.stopSession(B, [])));
-  hooks.emit("acp.turn_ended", { sessionId: B.sessionId, agentId: B.agentId, stopReason: "cancelled", failed: false });
-  await hooks.settled();
-  assert.ok([running, queued, blocked].every(stopped));
-  assert.ok(!changed.some((task) => task.id === blocked.id && task.status === "queued"));
+  const queued = give(B, "queued");
+  const message = kernel.post({ to: B, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "old instructions" }] }).item;
+  assert.equal(state.ledger.get(message.id)?.state, "submitted", "it goes into the running turn");
+  const elsewhere = hand(give(C, "another session"));
+  const withdrawn: string[] = [];
+  hooks.on("message.withdrawn", (items: MailItem[]) => { withdrawn.push(...items.map((m) => m.id)); });
+  assert.equal(kernel.stopSessions([{ to: B, pending: [], sent: [], inserted: [] }]), undefined);
+  assert.ok([running, queued].every(stopped), "the stop ends the tasks when it is committed, before the backend confirms");
   assert.equal(state.mail.has(message.id), false);
   assert.equal(state.ledger.get(message.id)?.state, "discarded_unseen");
-  assert.equal(kernel.generation(B.sessionId), 1);
-  const fresh = give(A, B, "fresh");
-  assert.equal(state.tasks.get(fresh.id)?.status, "queued");
-});
-
-test("an unowned run ending cannot confirm a stop that waits for a logical turn", async (t) => {
-  const { state, hooks, busy, kernel, A, B, give, hand } = setup(t);
-  const task = hand(give(A, B, "owned work"));
-  busy.add(B.sessionId);
-  assert.ok(!isVeto(kernel.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "stop" })));
-  hooks.emit("acp.run_ended", { ...B, run: { id: "background", turnId: null }, stopReason: "end_turn" });
   await hooks.settled();
-  assert.ok(state.tasks.get(task.id)!.stopping);
-  assert.equal(state.tasks.get(task.id)!.status, "running");
-  hooks.emit("acp.turn_ended", { ...B, stopReason: "cancelled", failed: false });
-  await hooks.settled();
-  assert.equal(state.tasks.get(task.id)!.status, "cancelled");
+  assert.ok([running, queued].every((task) => state.tasks.get(task.id)!.ended?.stopper.kind === "user"));
+  assert.ok(withdrawn.includes(message.id));
+  assert.equal(state.tasks.get(elsewhere.id)?.status, "running", "another session's work is not in the snapshot");
+  busy.clear();
+  const fresh = give(B, "fresh");
+  assert.equal(state.tasks.get(fresh.id)?.status, "queued", "work after the snapshot is a new request");
 });
 
-test("union cancellation removes a child shared only by stopped roots, and preserves another holder", (t) => {
-  const { state, kernel, A, B, C, give, hand, stopped } = setup(t);
-  const one = hand(give(A, B, "one"));
-  const two = hand(give(C, B, "two"));
-  const both = give(B, C, "both");
-  assert.deepEqual(both.parents, [one.id, two.id]);
-  const independent = hand(give(A, C, "independent"));
-  const shared = give(B, A, "shared");
-  kernel.update({ ...shared, parents: [...shared.parents!, independent.id] });
-  // update does not change graph edges; the original roots already index this child.
-  kernel.stopSession(B, []);
-  assert.ok([one, two, both].every(stopped));
-  assert.equal(state.tasks.get(shared.id)?.status, "queued");
-  assert.equal(state.tasks.get(independent.id)?.status, "running");
-});
-
-test("pending results survive as passive facts, but cancelled instructions do not reach the next digest", (t) => {
-  const { state, kernel, A, B, give, hand } = setup(t);
-  const work = hand(give(B, A, "finished", { deliveryPref: "wake" }));
-  kernel.complete(work, "completed", "FACT");
-  assert.ok(![...state.mail.values()].some(m => m.results?.taskIds.includes(work.id)), "ordinary calls have no automatic result prompt");
-  const oldResult = kernel.post({ to: B, from: { kind: "system" }, kind: "results", results: { taskIds: [work.id] }, pref: "wake" }).item;
-  const message = kernel.post({ to: B, from: { kind: "agent", ...A }, kind: "message", content: "do old work" }).item;
-  kernel.stopSession(B, []);
-  assert.equal(state.mail.has(oldResult.id), false);
-  assert.equal(state.mail.has(message.id), false);
-  const result = kernel.inbox(B.sessionId).find((m) => m.results?.taskIds.includes(work.id));
-  assert.ok(result);
-  assert.equal(result.pref, "lazy");
-  assert.equal(state.tasks.get(work.id)?.result, "FACT");
-});
-
-test("late results and retired subscriptions cannot revive stopped work, including after restart", (t) => {
-  const { dir, state, hooks, kernel, A, B, C, give, hand } = setup(t);
-  const work = hand(give(B, A, "late", { deliveryPref: "wake" }));
-  const other = hand(give(B, C, "still running"));
-  kernel.subscribe(B, [work, other], "all", "old wait");
-  kernel.stopSession(B, []);
-  assert.ok(![...state.gates.values()].some((g) => g.owner.sessionId === B.sessionId));
-  const restored = new State(new Store(dir));
-  restored.load();
-  const resumed = new Kernel(restored, hooks, () => ({ exists: true, busy: false, awaits: () => false }));
-  assert.equal(resumed.generation(B.sessionId), 1);
-  resumed.complete(restored.tasks.get(work.id)!, "completed", "LATE FACT");
-  assert.ok(!resumed.inbox(B.sessionId).some(m => m.results?.taskIds.includes(work.id)), "ordinary task completion does not prompt its caller after restart");
-  const fresh = resumed.dispatch(B, A, { title: "fresh", topic: "fresh", instructions: "fresh", after: [], deliveryPref: "wake" });
-  assert.ok(!isVeto(fresh));
-  resumed.started(fresh.id);
-  resumed.complete(restored.tasks.get(fresh.id)!, "completed", "NEW");
-  assert.ok(![...restored.mail.values()].some(m => m.results?.taskIds.includes(fresh.id)), "wake preference does not turn an ordinary call into a return prompt");
+test("user stop keeps inserted input in the ledger and withdraws only what was not sent", async (t) => {
+  const { state, kernel, B, give, hand } = setup(t);
+  const task = hand(give(B, "running"));
+  const inserted = state.mail.get(`m-${task.title}`)!;
+  kernel.mark(inserted.id, "inserted");
+  const sent = kernel.post({ to: B, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "sent" }] }).item;
+  const withdrawn: string[] = [];
+  kernel.hooks.on("message.withdrawn", (items: MailItem[]) => { withdrawn.push(...items.map((m) => m.id)); });
+  kernel.stopSessions([{ to: B, pending: [sent.id], sent: [sent.id], inserted: [inserted.id] }]);
+  assert.equal(state.ledger.get(inserted.id)?.state, "inserted");
+  assert.equal(state.mail.has(sent.id), false, "a pending input leaves the inbox");
+  assert.equal(state.ledger.get(sent.id)?.state, "submitted", "a sent input awaits its insertion receipt");
+  await kernel.hooks.settled();
+  assert.ok(!withdrawn.includes(sent.id) && !withdrawn.includes(inserted.id));
 });
 
 test("ordinary task cancellation preserves unrelated queued work", (t) => {
-  const { state, kernel, A, B, C, give, hand, stopped } = setup(t);
-  const running = hand(give(A, B, "cancel only this"));
-  const queued = give(C, B, "keep this");
-  const message = kernel.post({ to: B, from: { kind: "agent", ...C }, kind: "message", content: "keep message" }).item;
-  kernel.stop(running, USER, { status: "cancelled", reason: "cancelled", result: "cancel one" });
+  const { state, kernel, B, give, hand, stopped } = setup(t);
+  const running = hand(give(B, "cancel only this"));
+  const queued = give(B, "keep this");
+  const message = kernel.post({ to: B, from: { kind: "system" }, kind: "message", prompt: [{ type: "text", text: "keep message" }] }).item;
+  assert.equal(kernel.stop(running, USER, { status: "cancelled", reason: "cancelled", result: "cancel one" }), undefined);
   assert.ok(stopped(running));
   assert.equal(state.tasks.get(queued.id)?.status, "queued");
   assert.ok(state.mail.has(message.id));
-  assert.equal(kernel.generation(B.sessionId), 0);
+  assert.ok(state.mail.has(`m-${queued.title}`));
 });
 
 test("cancelled idle waits for an in-flight prompt's real insertion receipt", async (t) => {
@@ -188,9 +100,9 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   });
   const first = input("first", true), pending = input("pending", false);
   pending.batch = [pending];
-  const turn = { id: "old", protected: true, first, inputs: [first, pending], held: [], items: [], inserted: true, started: true, done: deferred<any>() };
+  const turn = { id: "old", first, inputs: [first, pending], held: [], items: [], inserted: true, started: true, done: deferred<any>() };
   session.current = turn;
-  Object.assign(session, { backend: { cancel() {}, caps: { orderedCancellation: true } } });
+  Object.assign(session, { backend: { cancel() {}, caps: {} } });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   session.beginUserStop();
   session.cancelUserWork();
@@ -218,7 +130,7 @@ test("stop timeout revokes the old tools and closes the backend before unfreezin
     messageId: "timeout", origin: { kind: "user" as const, messageId: "timeout" },
     prompt: [], content: [], in: true, inserted: deferred<void>(),
   };
-  session.current = { id: "old", protected: true, first, inputs: [first], held: [], items: [], inserted: true, started: true, done: deferred<any>() };
+  session.current = { id: "old", first, inputs: [first], held: [], items: [], inserted: true, started: true, done: deferred<any>() };
   Object.assign(session, { backend: { cancel() { effects.push("cancel"); }, stop() { effects.push("close transport"); } } });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -226,7 +138,7 @@ test("stop timeout revokes the old tools and closes the backend before unfreezin
   session.cancelUserWork();
   assert.equal(session.acceptsTools, false);
   t.mock.timers.tick(10_000);
-  assert.deepEqual(effects, ["cancel", "revoke", "remove process", "close transport"]);
+  assert.deepEqual(effects, ["cancel", "close transport", "revoke", "remove process"]);
   assert.equal(session.current, undefined);
   assert.equal(session.acceptsTools, true);
 });

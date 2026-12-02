@@ -13,11 +13,9 @@ const FILE = "audit.jsonl";
 const POINTS: (keyof KernelObserve)[] = [
   "task.created",
   "task.started",
-  "task.stopping",
   "task.ended",
   "message.routed",
   "message.withdrawn",
-  "notify.delivered",
   "message.insertion_receipt",
   "message.ledger",
   "acp.turn_ended",

@@ -219,7 +219,6 @@ test("an async Codex question leaves the turn running and accepts a reply on its
   respond!({ action: "accept", content: { question_0: "pg" } });
   await until(() => updates.some(u => u.content?.text?.includes("native answer:")));
   assert.equal(session.current?.id, original.id);
-  assert.equal(original.protected, true);
   await send("!say finish this turn");
   await until(() => !session.busy);
   assert.equal(original.inputs.length, 3, "only the three explicit user prompts were submitted");
@@ -370,4 +369,30 @@ test("background work that ended without the backend saying so leaves the list w
   assert.equal(session.composerState().background?.length, 1, "the backend never reported its end");
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
   assert.deepEqual(session.composerState().background, [], "the backend no longer runs it: it is over");
+});
+
+test("a user stop leaves the backend's background work running and stoppable", async t => {
+  const { client, session, send } = await setup(t);
+  await send("!bgtool 100000 none");
+  await until(() => !session.busy && session.composerState().background?.length === 1);
+  const backend = (session as any).backend;
+  const stopped = send("!sleep 5000");
+  await until(() => session.busy);
+  client.notify("session/cancel", { sessionId: session.id });
+  await stopped;
+  await until(() => !session.busy);
+  assert.equal((session as any).backend, backend, "the stop kept the backend process");
+  const [item] = session.composerState().background!;
+  assert.equal(item?.cancellable, true, "its background work goes on, and can still be stopped alone");
+  await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
+  await until(() => !session.composerState().background?.length);
+});
+
+test("background work leaves the list when the Hub closes the backend that ran it", async t => {
+  const { session, send } = await setup(t);
+  await send("!bgtool 100000 none");
+  await until(() => !session.busy && session.composerState().background?.length === 1);
+  session.clear();
+  assert.equal((session as any).backend, undefined, "clearing context closed the backend");
+  assert.deepEqual(session.composerState().background, [], "nothing unreachable stays listed as stoppable");
 });

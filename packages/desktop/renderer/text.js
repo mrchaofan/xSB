@@ -3,7 +3,6 @@
 export const TEXT = {
   "zh-CN": {
     "composer.suggestionComplete": "按 Tab 补全推荐词",
-    "flow.sessions": "会话",
     "flow.new": "新建会话",
     "flow.empty": "开始一次新的对话",
     "composer.settings": "模型与推理强度",
@@ -189,14 +188,6 @@ export const TEXT = {
     "ask.state.skipped": "已跳过，由智能体自行决定",
     "ask.state.superseded": "没有回答，改为发了消息",
     "ask.state.cancelled": "提问已取消",
-    "task.status.blocked": "等前置任务",
-    "task.status.queued": "排队中",
-    "task.status.running": "进行中",
-    "task.status.completed": "已完成",
-    "task.status.failed": "失败",
-    "task.status.cancelled": "已取消",
-    "task.status.interrupted": "已中断",
-    "task.status.superseded": "已改派",
 
     // 标题栏
     "titlebar.rail.toggle": "显示或隐藏会话列表",
@@ -219,7 +210,6 @@ export const TEXT = {
     "rail.label": "工作区会话",
     "rail.newWorkspaceWindow": "新建工作区",
     "task.initiator.user": "你",
-    "task.initiator.system": "系统",
 
     // 对话栏
     "lane.close": "关闭对话栏",
@@ -241,6 +231,7 @@ export const TEXT = {
     "background.stop.title": "只停止这一项",
     "background.stopping": "正在停止…",
     "background.stop.unsupported": "该后端不支持单独停止这一项",
+    "background.stop.failed": "没能停止这一项：{error}",
     "background.origin": "后台任务",
     "plan.title": "待办",
     "plan.summary": "待办 {done}/{total}",
@@ -288,14 +279,9 @@ export const TEXT = {
     "entry.tag.redelivered.title": "这条消息当时没送到，后来随你的下一条消息一起交给了模型。",
     "entry.tag.resent": "已重新发送",
     "entry.resend": "重新发送",
-    "entry.tag.queued": "排队中",
     "entry.tag.waiting": "等待发送",
     "entry.tag.cancelled": "已取消",
     "entry.cancel": "取消",
-    "entry.sendNow": "立即发送",
-    "entry.sendNow.sending": "等待前一条消息确认送达",
-    "entry.sendNow.stopping": "等待当前工作停止",
-    "entry.sendNow.waiting": "正在准备发送",
     "entry.reason.interrupted": "发送被中断，未自动重发",
     "entry.reason.stopped": "已停止",
     "entry.reason.failed": "发送失败",
@@ -536,7 +522,6 @@ export const TEXT = {
 
   en: {
     "composer.suggestionComplete": "Press Tab to complete the suggested prompt",
-    "flow.sessions": "Sessions",
     "flow.new": "New session",
     "flow.empty": "Start a conversation",
     "composer.settings": "Model and reasoning effort",
@@ -722,14 +707,6 @@ export const TEXT = {
     "ask.state.skipped": "Skipped: the agent decides",
     "ask.state.superseded": "Not answered: a message was sent instead",
     "ask.state.cancelled": "Question cancelled",
-    "task.status.blocked": "Blocked",
-    "task.status.queued": "Queued",
-    "task.status.running": "Running",
-    "task.status.completed": "Done",
-    "task.status.failed": "Failed",
-    "task.status.cancelled": "Canceled",
-    "task.status.interrupted": "Interrupted",
-    "task.status.superseded": "Replaced",
 
     // Title bar
     "titlebar.rail.toggle": "Show or hide sessions",
@@ -752,7 +729,6 @@ export const TEXT = {
     "rail.label": "Workspace sessions",
     "rail.newWorkspaceWindow": "New workspace",
     "task.initiator.user": "You",
-    "task.initiator.system": "System",
 
     // Conversation
     "lane.close": "Close conversation",
@@ -774,6 +750,7 @@ export const TEXT = {
     "background.stop.title": "Stop only this item",
     "background.stopping": "Stopping…",
     "background.stop.unsupported": "This backend cannot stop this item alone",
+    "background.stop.failed": "Could not stop this item: {error}",
     "background.origin": "Background work",
     "plan.title": "To-dos",
     "plan.summary": "To-dos {done}/{total}",
@@ -821,14 +798,9 @@ export const TEXT = {
     "entry.tag.redelivered.title": "This message did not get through then; it reached the model with your next message.",
     "entry.tag.resent": "Sent again",
     "entry.resend": "Send again",
-    "entry.tag.queued": "Queued",
     "entry.tag.waiting": "Waiting to send",
     "entry.tag.cancelled": "Cancelled",
     "entry.cancel": "Cancel",
-    "entry.sendNow": "Send now",
-    "entry.sendNow.sending": "Waiting for the previous message to be confirmed",
-    "entry.sendNow.stopping": "Waiting for current work to stop",
-    "entry.sendNow.waiting": "Preparing to send",
     "entry.reason.interrupted": "Sending was interrupted; not sent again",
     "entry.reason.stopped": "stopped",
     "entry.reason.failed": "delivery failed",

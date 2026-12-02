@@ -9,7 +9,6 @@ import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xs
 import { describeBackends, loadProjectConfig, saveProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
-import { USER } from "./kernel.ts";
 import { Paths } from "./paths.ts";
 import { conversed, ops } from "./state.ts";
 import type { LiveSession } from "./session.ts";
@@ -158,8 +157,6 @@ export class Client {
       if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
       session.clearSuggestions();
       hub.elicitations.cancel(session, "blocking");
-      // Accepted user input protects the current turn at once (docs/TURN-LIFECYCLE.md).
-      session.protect();
       const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
       const title = typeof first === "string" ? conversationTitle(first) : "";
       session.save({ promptedAt: now(), ...(title && { title }) });
@@ -170,11 +167,6 @@ export class Client {
     conn.onRequest(MessageDelivery.cancel, (p) => {
       if (typeof p.messageId !== "string") throw RpcError.invalidParams("messageId is required");
       this.own(p.sessionId).cancelQueued(p.messageId);
-      return {};
-    });
-    conn.onRequest(MessageDelivery.sendNow, (p) => {
-      if (typeof p.messageId !== "string" || typeof p.targetTurnId !== "string") throw RpcError.invalidParams("messageId and targetTurnId are required");
-      this.own(p.sessionId).sendQueued(p.messageId, p.targetTurnId);
       return {};
     });
 
@@ -283,7 +275,7 @@ export class Client {
     conn.onRequest(Tasks.list, (p) => ({
       tasks: [...hub.state.tasks.values()].filter(
         (t) =>
-          (!p.agentId || t.from?.agentId === p.agentId || t.to.agentId === p.agentId) &&
+          (!p.agentId || t.to.agentId === p.agentId) &&
           (!p.status || t.status === p.status),
       ),
     }));
@@ -291,9 +283,9 @@ export class Client {
     conn.onRequest(Tasks.cancel, (p) => {
       const task = hub.state.tasks.get(p?.taskId);
       if (!task) throw RpcError.notFound(`task ${p?.taskId}`);
-      const stopped = hub.kernel.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "Cancelled by the user." });
+      const stopped = hub.delivery.cancelTask(task);
       if (isVeto(stopped)) throw RpcError.invalidParams(stopped.veto);
-      return { task: hub.state.tasks.get(task.id), with: stopped.with };
+      return { task: hub.state.tasks.get(task.id) };
     });
   }
 

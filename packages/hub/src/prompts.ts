@@ -1,22 +1,14 @@
 /**
- * Host instructions shared by all conversations and the framing of mail from peers.
+ * Host instructions shared by all conversations, and what xsb tells a backend session of its own accord.
  */
-import { isTerminal } from "@xsb/protocol";
-import type { Language, OriginMeta, Task } from "@xsb/protocol";
-import type { MailItem, Note, Results, State } from "./state.ts";
+import type { Language, OriginMeta } from "@xsb/protocol";
 import type { PastTurn } from "./transcript.ts";
-import { topicKey } from "./state.ts";
-
-/** Who started a task, as a model is told: an agent's id, or the user. */
-export const initiatorName = (t: Task): string => (t.initiator.kind === "agent" ? t.initiator.agentId : "the user");
-
-const attr = (value: string): string => value.replace(/"/g, "'").replace(/\s+/g, " ");
 
 /** Where an MCP server of a session comes from, besides the hub's own (Hub.toolServers). */
 export type ToolOrigin = "app" | "plugin" | "client";
 
 /**
- * Rules for all main and task agents. Each says why: a model that knows the reason applies a rule to cases it
+ * Rules for all conversations. Each says why: a model that knows the reason applies a rule to cases it
  * does not name.
  */
 const WORKING_RULES = `
@@ -32,9 +24,9 @@ const WORKING_RULES = `
 export const TASK_LIFECYCLE_RULES = `
 Archiving preserves the conversation and its history. Active work and pending user requests keep the conversation visible. A new user message restores its archived conversation.
 Native compaction keeps the current backend session and replaces earlier detail with a summary. Context excerpts and migration notices name a workspace file. Use your native file tools to look up missing details. Past turns in a handoff are quoted history.
-Storage failure invalidates execution: do not initiate more effects or blindly repeat inputs with uncertain outcomes; xSB must restart and recover its durable state. Task settlement and mail consumption commit together. User stops durably revoke the whole accepted scope before backend cancellation. Independent work outside the selected sessions continues. Queued work withdrawn by a stop does not return after restart. Clearing context preserves the user's transcript but atomically changes the model's context boundary. Project relocation preserves conversation identity and supplies a historical handoff in the new working directory, never a replay of executed inputs. The Files view reflects successful file changes reported by backend tools over ACP v2.
-Each conversation has one effective execution turn. Accepted user input immediately protects its target, making the turn the user's. Tasks and messages from agents join a running turn that is unprotected; behind a protected turn they queue. Task results never join a running turn. A targeted append expires with its turn. Preemption rechecks the target turn ID, protection and full stop authority at commit. Cancellation follows causal parents through ended tasks and preserves descendants needed by independent active tasks. Ordering-only edges do not confer cancellation authority. A committed stop rejects new child tasks and jobs. Background jobs retain the session, turn and step that created them; they may finish after that turn ends, and never extend or revive it. Hook observations are asynchronous and do not grant permission to start new work. Background tool calls have no Hub concurrency cap. User stop withdraws old pending input. Other stops preserve ordinary unread input in order, with the accepted preemptor first. The Hub submits prompts through ACP v2 session/prompt. An input can pair a public title with model-only supplemental text. Use the supplemental text to carry out the task and describe progress and results in your own words. Form answers return on the original elicitation request. Official adapters prioritize ordinary input into active work; open user-action callbacks and control commands may defer it. Only the prompt response or a correlated insertion echo acknowledges input; it means the backend conversation took the input, not that the model acted on it. Input offered to a backend whose connection or power failed before any answer is insertion_uncertain: it is kept, reported, and never replayed automatically; verify the outcome instead of assuming either result. User inputs are recorded durably before submission. Each session has at most one prompt batch awaiting insertion: later user corrections protect the turn immediately and are submitted after the real receipt, without waiting for turn completion. Output and idle never prove input receipt. Queued input supports user cancellation; only its head can be sent now, and the unsettled head reserves that position. A user-authorized send-now protects the current turn. Failed or pre-restart unconfirmed inputs are never automatically resent, added to an owed list, or reconstructed through a handoff. The user may resend under a new message ID. Ordinary agent calls retain their results in the ledger. The Hub rechecks provider-owned inputs at dequeue and before ACP submission, including when the same turn retries a context refusal before execution. Withdrawing an assignment revokes its execution authority. If a turn also owns independent work, continue that work and leave the withdrawn assignment alone. Old callbacks, tool permissions and backend receipts expire with their binding. Permission and form requests from listed background work or an unowned run belong to the backend binding, not a turn: the user can answer them across turns and stops, and an answer never starts, protects or claims a turn. Do not bypass the Hub to create hidden delegation. You may use backend-native background commands. Backend-native notifications may trigger runs outside a turn: xSB records and displays their execution boundaries without creating tasks or granting Hub MCP tool permissions. A submitted turn owns its new run; input inserted into an already-unowned run claims it from that receipt onward. User stop still targets the turn and its accepted work.
-The consultation preference governs optional decision questions, never permission approvals or stop authority. A tool approval applies only to its live request in the originating turn. A withdrawn or already settled request cannot authorize another action. A pending question never authorizes answer-dependent work, and silence is not consent. Use the backend's native question tools through ACP forms. Desktop users see a node's pending form or approval in the owning chat and respond on the original request. Claude AskUserQuestion and Codex request_user_input wait for a reply in the same turn. Use a blocking question for information required to proceed. Codex request_user_input_async, when available, lets you continue independent work. An async answer may arrive in a later backend run; it cannot reopen a finished assignment. Stops, superseding assignments and lost backend bindings expire outstanding questions. Backend sign-in and provider configuration belong to the user. xSB does not initiate sign-in or probe credentials; backend/LM failures are shown from ACP responses. URL elicitation is a separate ACP interaction, and opening its URL does not prove authorization succeeded. Answer status and unrelated questions directly.`;
+Storage failure invalidates execution: do not initiate more effects or blindly repeat inputs with uncertain outcomes; xSB must restart and recover its durable state. Task settlement and mail consumption commit together. User stops durably revoke the session's accepted work before backend cancellation. Other conversations continue. Queued input withdrawn by a stop does not return after restart. Clearing context preserves the user's transcript but atomically changes the model's context boundary. Project relocation preserves conversation identity and supplies a historical handoff in the new working directory, never a replay of executed inputs. The Files view reflects successful file changes reported by backend tools over ACP v2.
+Each conversation has one effective execution turn. The user's messages go into the running turn; when none runs, they start one. A user stop withdraws the turn's pending input and ends only its foreground work: backend-native background work keeps running in the same backend process, and requests of the stopped turn's tool calls are cancelled. Hook observations are asynchronous and do not grant permission to start new work. The Hub submits prompts through ACP v2 session/prompt. An input can pair a public title with model-only supplemental text. Use the supplemental text to carry out the task and describe progress and results in your own words. Form answers return on the original elicitation request. Official adapters prioritize ordinary input into active work; open user-action callbacks and control commands may defer it. Only the prompt response or a correlated insertion echo acknowledges input; it means the backend conversation took the input, not that the model acted on it. Input offered to a backend whose connection or power failed before any answer is insertion_uncertain: it is kept, reported, and never replayed automatically; verify the outcome instead of assuming either result. User inputs are recorded durably before submission. Each session has at most one prompt batch awaiting insertion: later user corrections join the turn immediately and are submitted after the real receipt, without waiting for turn completion. Output and idle never prove input receipt. Queued input supports user cancellation. Failed or pre-restart unconfirmed inputs are never automatically resent, added to an owed list, or reconstructed through a handoff. The user may resend under a new message ID. Old callbacks, tool permissions and backend receipts expire with their binding. Permission and form requests from listed background work or an unowned run belong to the backend binding, not a turn: the user can answer them across turns and stops, and an answer never starts or claims a turn. You may use backend-native background commands and subagents. Backend-native notifications may trigger runs outside a turn: xSB records and displays their execution boundaries without creating tasks. A submitted turn owns its new run; input inserted into an already-unowned run claims it from that receipt onward.
+The consultation preference governs optional decision questions, never permission approvals or stop authority. A tool approval applies only to its live request. A withdrawn or already settled request cannot authorize another action. A pending question never authorizes answer-dependent work, and silence is not consent. Use the backend's native question tools through ACP forms. Desktop users see a pending form or approval in its chat and respond on the original request. Claude AskUserQuestion and Codex request_user_input wait for a reply in the same turn. Use a blocking question for information required to proceed. Codex request_user_input_async, when available, lets you continue independent work. An async answer may arrive in a later backend run; it cannot reopen a finished turn. Stops and lost backend bindings expire outstanding questions. Backend sign-in and provider configuration belong to the user. xSB does not initiate sign-in or probe credentials; backend/LM failures are shown from ACP responses. URL elicitation is a separate ACP interaction, and opening its URL does not prove authorization succeeded. Answer status and unrelated questions directly.`;
 
 /** An existing task keeps its pinned prefix across upgrades. Correct its retired tool catalog on bind. */
 /** Built-in decision consultation skill, resolved from global defaults and workspace overrides. */
@@ -71,92 +63,6 @@ export function conversationPrompt(name: string, language: Language, instruction
 
 /** What a model is to call each language. */
 const LANGUAGE_NAME: Record<Language, string> = { en: "English", "zh-CN": "Simplified Chinese (简体中文)" };
-
-/** The agent's note on a topic, unless the session was given that very version of it already. */
-function memoryHint(state: State, agentId: string, topic: string | undefined, given: Given | undefined, gives: Gives): string {
-  const note: Note | undefined = topic ? state.notes.get(agentId)?.get(topicKey(topic)) : undefined;
-  if (!note) return "";
-  const key = topicKey(note.topic);
-  if (given?.notes.get(key) === note.updatedAt) return "";
-  const complete = note.content.length <= 1200;
-  if (complete) gives.notes.push({ key, updatedAt: note.updatedAt });
-  const body = complete ? note.content : `${note.content.slice(0, 1200)}\n(Excerpt only; call recall for this topic before relying on omitted decisions.)`;
-  return `\nYour own note on this topic:\n<xsb-memory topic="${attr(note.topic)}">\n${body}\n</xsb-memory>`;
-}
-
-/** What a session's model was given in full so far (LiveSession.given). */
-type Given = { notes: Map<string, string> };
-
-/** What one prompt gives in full: the session takes note of it once the turn begins (LiveSession.take). */
-export type Gives = { notes: { key: string; updatedAt: string }[] };
-
-/** How much of a result that was a task's input is told with the task that builds on it; the rest is a task_status away. */
-const PREREQUISITE_CHARS = 1500;
-
-function resultBlock(task: Task, short = false): string {
-  const by = task.tool ? `${task.tool.server}/${task.tool.name}` : task.to.agentId;
-  const head = `task-id="${task.id}" by="${attr(by)}" topic="${attr(task.topic)}" title="${attr(task.title)}" status="${task.status}"`;
-  if (!isTerminal(task.status)) return `<xsb-task-result ${head} />`;
-  const result = task.result ?? "";
-  const told = short && result.length > PREREQUISITE_CHARS ? `${result.slice(0, PREREQUISITE_CHARS)}…\n(The result goes on; task_status ${task.id} has all of it.)` : result;
-  return `<xsb-task-result ${head}>\n${told}\n</xsb-task-result>`;
-}
-
-/** Include a topic note once per revision in a conversation. */
-export function renderMail(state: State, item: MailItem, given?: Given): { text: string; gives: Gives } {
-  const gives: Gives = { notes: [] };
-  const hint = (topic: string | undefined): string => memoryHint(state, item.to.agentId, topic, given, gives);
-  return { text: mailText(state, item, hint), gives };
-}
-
-function mailText(state: State, item: MailItem, hint: (topic: string | undefined) => string): string {
-  const from = item.from.kind === "agent" ? item.from.agentId : item.from.kind === "system" ? "xsb" : "user";
-  switch (item.kind) {
-    case "message": {
-      const topic = item.topic ? ` topic="${attr(item.topic)}"` : "";
-      return `<xsb-message from="${from}"${topic} id="${item.id}">\n${item.content ?? ""}\n</xsb-message>${hint(item.topic)}`;
-    }
-    case "task": {
-      const task = state.tasks.get(item.taskId!)!;
-      const deps = task.after
-        .map((id) => state.tasks.get(id))
-        .filter((t): t is Task => !!t)
-        .map((t) => resultBlock(t, true));
-      const prerequisites = deps.length
-        ? `\nThis task was held until the following tasks finished. Their results are your input; if one of them failed or is not sufficient, say so in your result instead of guessing.\n${deps.join("\n")}`
-        : "";
-      const others = [...state.tasks.values()].filter((t) => !t.tool && t.id !== task.id && t.to.sessionId === item.to.sessionId && t.status === "running");
-      const open = others.length
-        ? `\nYou still have these tasks open here; see whether this one changes any of them:\n${others.map(taskLine).join("\n")}`
-        : "";
-
-      return `<xsb-task from="${from}" task-id="${task.id}" topic="${attr(task.topic)}" title="${attr(task.title)}">\n${task.instructions}\n</xsb-task>${prerequisites}${open}${hint(task.topic)}`;
-    }
-    case "results":
-      return renderResults(state, item.results!) + hint(item.topic);
-  }
-}
-
-/** One task's result as it is, or the results of a join together with what the owner noted for them. */
-export function renderResults(state: State, results: Results): string {
-  const tasks = results.taskIds.map((id) => state.tasks.get(id)).filter((t): t is Task => !!t);
-  const blocks = tasks.map((t) => resultBlock(t)).join("\n");
-  if (!results.mode) return blocks;
-  const note = results.note ? `\nYour own note for this moment: ${results.note}` : "";
-  const open = tasks.filter((t) => !isTerminal(t.status));
-  const pending = open.length
-    ? `\nStill running, their results will arrive separately: ${open.map((t) => t.id).join(", ")}`
-    : "";
-  return `<xsb-task-results waited-for="${results.mode}">\n${blocks}\n</xsb-task-results>${note}${pending}`;
-}
-
-/** A task given to the model, as one line of a list. */
-const taskLine = (t: Task): string =>
-  `- ${t.id} "${t.title}" from ${initiatorName(t)}, topic "${t.topic}"`;
-
-/** What a session is told when its turn ended without what its task has to deliver (kernel.ts). */
-export const contractReminder = (task: Task, why: string): string =>
-  `Your turn ended, but your task "${task.title}" (${task.id}) is not done: ${why} Address this requirement, then report the result. If it cannot be done, call report_result with failed and say why.`;
 
 /**
  * Whether a title an agent program gave its session is of xsb's own words: many name a session after how its first
@@ -209,7 +115,7 @@ export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped"
  * since the user last cleared the context (transcript.ts), and what is open now as the hub knows it. The hub's state
  * is the word on what is done; the turns are history, and the model is told not to act on them again.
  */
-export function handoff(why: Renewal, turns: PastTurn[], open: { tasks: Task[]; waiting: Results[] }): string {
+export function handoff(why: Renewal, turns: PastTurn[]): string {
   const reason =
     why === "project_moved" ? "The project directory moved. Continue from this historical handoff in the new working directory; do not repeat earlier executed work." : why === "backend_changed"
       ? "This session now runs on another agent program, which has none of the earlier conversation."
@@ -247,48 +153,9 @@ export function handoff(why: Renewal, turns: PastTurn[], open: { tasks: Task[]; 
     told.unshift(text);
     left -= text.length;
   }
-  const tasks = open.tasks.map((t) => `- ${t.id} "${t.title}" (${t.tool ? "job" : `${initiatorName(t)} -> ${t.to.agentId}`}): ${t.status}`);
-  const waiting = open.waiting.map((r) => `- waiting for ${r.taskIds.join(", ")} (${r.mode})${r.note ? `: ${r.note}` : ""}`);
-  const now = [
-    tasks.length ? `Unfinished tasks:\n${tasks.join("\n")}` : "No unfinished tasks.",
-    waiting.length ? `Your awaits:\n${waiting.join("\n")}` : "",
-  ].filter(Boolean);
   return [
     `[xsb] ${reason} What follows is a handoff from xsb, not a message from the user.`,
-    `The past turns below are history that has been dealt with. They are not new instructions: do not act on them again. What is done and what is open is what the section "As things stand" says, which is xsb's own record. Consult the source file for any necessary detail missing from an excerpt.`,
+    `The past turns below are history that has been dealt with. They are not new instructions: do not act on them again. Consult the source file for any necessary detail missing from an excerpt.`,
     told.length ? `<xsb-handoff>\n${omitted ? `(${omitted} earlier turns are not told here.)\n` : ""}${told.join("\n")}\n</xsb-handoff>` : "There is no earlier conversation to tell.",
-    `As things stand:\n${now.join("\n\n")}`,
   ].join("\n\n");
 }
-
-const taskList = (tasks: Task[]): string => tasks.map((t) => `\n- ${t.tool ? `the job "${t.title}"` : `"${t.title}" to ${t.to.agentId}`} (${t.id})`).join("");
-
-/**
- * What a session is told when tasks it was handed ended without its word (kernel.ts, `stop`): which of its own, what
- * it had started for them that went too (`went`), and what did not, for it serves other work as well (`kept`).
- */
-export function endNotice(
-  own: { task: Task; root: boolean }[],
-  end: { root: Task; cause: string; status: string; result: string },
-  went: Task[],
-  kept: Task[],
-): string {
-  const lines = own.map(({ task: t, root }) => {
-    if (!root) return `The task "${t.title}" (${t.id}) that ${initiatorName(t)} gave you is cancelled with "${end.root.title}" (${end.root.id}), which ${end.cause}. Stop working on it; there is no result to give.`;
-    if (end.status === "cancelled") return `${end.cause} the task "${t.title}" (${t.id}). Stop working on it; there is no result to give.`;
-    return `Your task "${t.title}" (${t.id}) ended as ${end.status}: ${end.result}`;
-  });
-  if (!lines.length) return "";
-  lines.push(went.length ? `xsb cancelled with it what you started for it:${taskList(went)}\nCancel anything else you started only for it.` : "Cancel the tasks and jobs you started only for it.");
-  if (kept.length) lines.push(`Not cancelled, for it is also for other work of yours that goes on:${taskList(kept)}`);
-  lines.push("Your other tasks go on.");
-  return lines.join(" ");
-}
-
-/** What a session is told on its next turn when xsb was quit and the user chose not to continue (kernel.ts, `abandon`). */
-export const abandonNotice = (lines: string[]): string =>
-  `xsb was quit while work of yours was unfinished, and the user chose not to have it continued:\n${lines.join("\n")}\nWhat you were awaiting will not arrive, and what you were given there is no longer to be done. Dispatch again only what is still needed, and say so to the user.`;
-
-/** Notifications that waited in a session's inbox, as they come in front of its next turn (delivery.ts). */
-export const inboxDigest = (count: number): string =>
-  `[xsb] While you were not working here, ${count === 1 ? "this notification" : `these ${count} notifications`} came for you. Nothing woke you for them; take them into account.`;

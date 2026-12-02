@@ -57,12 +57,8 @@ export class Archive {
     for (const task of state.tasks.values()) {
       if (isTerminal(task.status)) continue;
       add(task.to.agentId);
-      if (task.from) add(task.from.agentId);
     }
-    for (const item of state.mail.values()) {
-      // Passive inbox notifications wait for the next conversation by design.
-      if (item.from.kind === "user" || item.pref !== "lazy") add(item.to.agentId);
-    }
+    for (const item of state.mail.values()) add(item.to.agentId);
     return blocked;
   }
 

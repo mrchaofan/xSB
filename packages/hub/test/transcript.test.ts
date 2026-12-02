@@ -47,7 +47,7 @@ test("handoffs preserve autonomous output separately from the preceding turn's r
   assert.deepEqual(turns[1].run, { id: "background", turnId: null });
   assert.equal(turns[1].inputs.length, 0);
   assert.equal(turns[2].inputs[0].text, "new instructions");
-  const told = handoff("renewed", turns, { tasks: [], waiting: [] });
+  const told = handoff("renewed", turns);
   assert.match(told, /<xsb-past-run[^]*output outside a turn/);
 });
 
@@ -90,7 +90,7 @@ test("an oversized latest input still hands off the recent decision without enla
     inputs: [{ origin: { kind: "user" }, text: `Use the selected image.\n${"asset contents\n".repeat(5000)}` }],
     tools: ["Read image\n" + "command details\n".repeat(5000)],
     reply: "Selected image registered; proceed to editing.",
-  }], { tasks: [], waiting: [] });
+  }]);
   assert.ok(text.includes("Use the selected image."));
   assert.ok(text.includes("Selected image registered; proceed to editing."));
   assert.ok(text.includes("Excerpt"));

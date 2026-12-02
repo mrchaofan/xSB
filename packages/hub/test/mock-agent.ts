@@ -33,7 +33,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { Connection, RpcError, TurnIsolation } from "@xsb/protocol";
+import { Connection, RpcError } from "@xsb/protocol";
 
 type Held = { prompt: any[]; resolve: (r: { messageId: string }) => void; reject: (e: unknown) => void };
 
@@ -289,7 +289,7 @@ conn.onRequest("initialize", (p) => {
       ...(flags.includes("--no-system-prompt") ? {} : { systemPrompt: {} }),
     },
   },
-  _meta: { ...(flags.includes("--no-turn-isolation") ? {} : { [TurnIsolation.key]: { version: TurnIsolation.version, afterIdle: true } }), ...(flags.includes("--legacy-steering-advertisement") ? { steering: { supported: true } } : {}) },
+  _meta: { ...(flags.includes("--legacy-steering-advertisement") ? { steering: { supported: true } } : {}) },
 });
 });
 function config(session: Session) {

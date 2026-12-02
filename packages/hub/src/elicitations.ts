@@ -139,8 +139,6 @@ export class Elicitations {
     if (!this.pending.has(p)) return;
     let answer: ElicitationResponse = response?.action === "accept" || response?.action === "decline" ? response : { action: "cancel" };
     if (!this.valid(p) || answer.action === "accept" && !p.validate(answer.content ?? {})) answer = { action: "cancel" };
-    // A human's answer protects this exact turn before returning control to the backend.
-    if (answer.action !== "cancel" && p.turnId) p.session.protect();
     if (p.turnId && p.async && answer.action === "accept" && elicitationAnswers(p.form, answer.content ?? {}).some(
       value => Array.isArray(value) ? value.length > 0 : typeof value === "string" && value.trim().length > 0,
     )) p.session.expectAsyncReplyRun(p.turnId!);

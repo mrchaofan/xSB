@@ -10,7 +10,6 @@ import { connectHub } from "./client.ts";
 import type { HubConnection } from "./client.ts";
 import { Printer } from "./printer.ts";
 import { language, t } from "./text.ts";
-import type { Shown } from "./text.ts";
 
 /** What went wrong, in the terminal's language. */
 const why = (e: unknown): string => explain(e, language);
@@ -233,12 +232,6 @@ async function send(args: Args, agentId: string | undefined, message: string): P
   }
 }
 
-/** Who started a task: an agent, or the user. */
-const shownStatus = (task: Task): Shown => (task.ended?.reason === "superseded" ? "superseded" : task.status);
-const initiatorOf = (task: Task): string => (task.initiator.kind === "agent" ? task.initiator.agentId : t.user);
-
-/** Who does a task: an agent, or for a job the tool that runs. */
-const doer = (task: Task): string => (task.tool ? `${task.tool.server}/${task.tool.name}` : task.to.agentId);
 
 async function watch(args: Args): Promise<void> {
   const paths = project(args);
@@ -259,7 +252,7 @@ async function watch(args: Args): Promise<void> {
   conn.onNotification(Agents.update, (p) => void follow(p.agent));
   conn.onNotification(Agents.removed, (p) => printer.line(t.agentRemoved(p.id)));
   conn.onNotification(Tasks.update, ({ task }: { task: Task }) =>
-    printer.line(t.taskLine(task.id, initiatorOf(task), doer(task), task.title, shownStatus(task))),
+    printer.line(t.taskLine(task.id, task.to.agentId, task.title, task.status)),
   );
   const rl = process.stdin.isTTY ? readline.createInterface({ input: process.stdin, output: process.stdout }) : undefined;
   if (rl) servePermissions(conn, printer, (q) => new Promise((resolve) => rl.question(q, resolve)));
@@ -281,7 +274,7 @@ async function report(args: Args, what: string): Promise<void> {
       const { tasks } = await conn.request<{ tasks: Task[] }>(Tasks.list, { agentId: flag(args, "agent") });
       const shown = what === "tasks" ? tasks : tasks.filter((task) => !isTerminal(task.status));
       if (what === "status" && shown.length) console.log(t.openTasks);
-      for (const task of shown) console.log(`${task.id}  ${t.taskStatus[shownStatus(task)].padEnd(10)} ${initiatorOf(task)} -> ${doer(task)}  [${task.topic}] ${task.title}`);
+      for (const task of shown) console.log(`${task.id}  ${t.taskStatus[task.status].padEnd(10)} ${task.to.agentId}  ${task.title}`);
     }
     if (what === "sessions") {
       const { sessions } = await conn.request("session/list", {});
@@ -297,8 +290,8 @@ async function cancelTask(args: Args, taskId: string | undefined): Promise<void>
   if (!taskId) throw new Error(t.usage("xsb tasks cancel <task-id>"));
   const conn = await connectHub(project(args), false);
   try {
-    const { with: also } = await conn.request<{ task: Task; with: Task[] }>(Tasks.cancel, { taskId });
-    console.log(t.taskCancelled(taskId, also.map((task) => task.id)));
+    await conn.request<{ task: Task }>(Tasks.cancel, { taskId });
+    console.log(t.taskCancelled(taskId));
   } finally {
     conn.close();
   }

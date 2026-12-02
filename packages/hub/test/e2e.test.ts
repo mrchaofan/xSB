@@ -16,7 +16,8 @@ import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task } from
 import { Hub } from "../src/hub.ts";
 import { isVeto } from "../src/hooks.ts";
 import { isTerminal as isTerminalStatus } from "@xsb/protocol";
-import { USER, agentPrincipal } from "../src/kernel.ts";
+import { USER } from "../src/kernel.ts";
+import { randomUUID } from "node:crypto";
 import type { LiveSession } from "../src/session.ts";
 import { Paths } from "../src/paths.ts";
 import { loadProjectConfig, saveProjectConfig } from "../src/config.ts";
@@ -54,7 +55,6 @@ fs.writeFileSync(
       compacting: { command: node, args: [MOCK, "--compact"] },
       "compact-fails": { command: node, args: [MOCK, "--compact-fails"] },
       "compacting-refusal": { command: node, args: [MOCK, "--compact", "--context-refusal", "--context-refusal-file", path.join(project, "refused-before-compacting")] },
-      unisolated: { command: node, args: [MOCK, "--no-turn-isolation"] },
       publisher: { command: node, args: [MOCK, "--plugin", "audit-output"] },
     },
   }),
@@ -514,61 +514,29 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
 }
 
 const addr = (s: LiveSession) => ({ agentId: s.agentId, sessionId: s.id });
-const dispatch = (from: LiveSession, to: string, input: { title: string; topic: string; instructions: string; after: string[] }): Task => {
-  const task = hub.kernel.dispatch(addr(from), { agentId: to, sessionId: hub.mainSession(to).id }, { deliveryPref: "wake", ...input });
-  assert.ok(!isVeto(task));
-  return task;
+/** Queues a user task behind whatever the conversation is doing, as a prompt from another client would. */
+const queueUser = (to: LiveSession, text: string): { task: Task; messageId: string } => {
+  const messageId = randomUUID();
+  return { task: hub.kernel.dispatchUser(addr(to), [{ type: "text", text }], messageId), messageId };
 };
-// Exercise the shared causal graph through real backend turns, including a
-// terminal intermediate task and a queued ordering-only dependency.
-{
-  const [parent,middle,leaf,waiting]=await Promise.all([create(),create(),create(),create()]);
-  const give=(from:LiveSession,to:LiveSession,title:string,after:string[]=[])=>dispatch(from,to.agentId,{title,topic:title,instructions:"!sleep 10000",after});
-  const started=(t:Task)=>until("inserted "+t.title,()=>hub.session(t.to.sessionId).current?.inserted);
-  const p=give(root,parent,"parent"); await started(p);
-  const x=give(parent,middle,"middle"); await started(x);
-  const z=give(middle,leaf,"leaf"); await started(z);
-  const y=give(parent,waiting,"waiting",[z.id]);
-  hub.kernel.complete(hub.state.tasks.get(x.id)!,"completed","middle done");
-  const cancelled=hub.kernel.stop(hub.state.tasks.get(p.id)!,agentPrincipal(root.agentId),{status:"cancelled",reason:"cancelled",result:"stop parent"});
-  assert.ok(!isVeto(cancelled));
-  assert.deepEqual(cancelled.with.map(t=>t.id).sort(),[y.id,z.id].sort());
-  await until("leaf stopped through terminal middle",()=>hub.state.tasks.get(z.id)?.status==="cancelled");
-  assert.equal(received(waiting.agentId).some(i=>i.text.includes(y.id)),false);
-}
 // 37. User stop withdraws the accepted backlog on every backend; new work is a separate turn.
 {
-  const b=await create();
   for (const backend of ["mock", "steerable"]) {
     const session=await create(backend), agentId=session.agentId, sessionId=session.id;
-    const work = dispatch(hub.session(a), agentId, { title: `stop running ${backend}`, topic: "stop queue", instructions: "!sleep 3000\n!say OLD-RUN", after: [] });
+    const work = queueUser(session, "!sleep 3000\n!say OLD-RUN");
     await until("old work inserted", () => session.current?.inserted);
-    const queued = dispatch(hub.session(a), agentId, { title: `stop queued ${backend}`, topic: "stop queue", instructions: "!say OLD-QUEUE", after: [] });
-    const blocked = dispatch(hub.session(a), agentId, { title: `stop blocked ${backend}`, topic: "stop queue", instructions: "!say OLD-BLOCKED", after: [work.id] });
-    const ordinary = hub.kernel.post({ to: addr(session), from: { kind: "agent", ...addr(hub.session(a)) }, kind: "message", content: "OLD-MESSAGE", pref: "wake" }).item;
-    const fact = dispatch(session, b.agentId, { title: `stop fact ${backend}`, topic: "stop queue", instructions: "!say SAVED-FACT", after: [] });
-    await until("fact completed", () => hub.state.tasks.get(fact.id)?.status === "completed");
-    assert.ok(![...hub.state.mail.values()].some(m => m.results?.taskIds.includes(fact.id)), "ordinary agent calls do not send return prompts");
-    hub.kernel.post({ to: addr(session), from: { kind: "system" }, kind: "results", results: { taskIds: [fact.id] }, pref: "lazy" });
+    const queued = queueUser(session, "!say OLD-QUEUE"), later = queueUser(session, "!say OLD-LATER");
     conn.notify("session/cancel", { sessionId });
     // Same connection preserves the boundary: this prompt arrives after stop, while confirmation can still be pending.
     await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "!say FRESH-WORK" }] });
     await until("fresh work completed", () => answered(agentId).includes("FRESH-WORK") && !session.busy);
-    await until("all old tasks cancelled", () => [work, queued, blocked].every((t) => hub.state.tasks.get(t.id)?.status === "cancelled"));
-    assert.ok(!received(agentId).some((i) => i.origin?.messageId === ordinary.id));
-    assert.ok(!received(agentId).some((i) => i.text.includes(`task-id="${queued.id}"`) || i.text.includes(`task-id="${blocked.id}"`)));
-    assert.doesNotMatch(answered(agentId), /OLD-RUN|OLD-QUEUE|OLD-BLOCKED|OLD-MESSAGE/);
-    assert.ok(received(agentId).some((i) => i.text.includes("SAVED-FACT")), "completed facts survive for the new turn");
-    assert.equal(hub.state.ledger.get(ordinary.id)?.state, "discarded_unseen");
-    const generation = hub.kernel.generation(sessionId);
-    const late = hub.kernel.post({ to: addr(session), from: { kind: "system" }, kind: "results", results: { taskIds: [fact.id] }, pref: "wake", workGeneration: generation - 1 }).item;
-    await hub.kernel.hooks.settled();
-    assert.equal(hub.state.ledger.get(late.id)?.state, "inboxed");
-    assert.equal(session.busy, false, "late old results cannot wake the stopped agent");
-    await idle(root.agentId);
-    await idle(b.agentId);
+    await until("all old tasks cancelled", () => [work, queued, later].every(({ task }) => hub.state.tasks.get(task.id)?.status === "cancelled"));
+    assert.ok(!received(agentId).some((i) => i.origin?.messageId === queued.messageId || i.origin?.messageId === later.messageId));
+    assert.doesNotMatch(answered(agentId), /OLD-RUN|OLD-QUEUE|OLD-LATER/);
+    assert.equal([...hub.state.mail.values()].some(m => m.to.sessionId === sessionId), false, "no old input is left to wake it");
+    await idle(agentId);
   }
-  console.log("ok 37 user stop withdraws backlog, preserves facts, and accepts new work");
+  console.log("ok 37 user stop withdraws the backlog and accepts new work");
 }
 
 // 12. Hub failures identify the backend; ACP provider errors preserve their original response.
@@ -611,7 +579,6 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
       await until("context work inserted", () => session.current?.inserted);
       backendId ??= session.rec.backendSessionId;
       bridgeToken ??= session.bridgeToken;
-      session.given.notes.set("retained-context", "v1");
       conn.notify("session/cancel", { sessionId });
       await until("context work stopped", () => !session.busy);
       assert.equal(session.rec.backendSessionId, backendId);
@@ -625,7 +592,6 @@ const dispatch = (from: LiveSession, to: string, input: { title: string; topic: 
       if (backend === "steerable") assert.ok(answered(agentId).includes(`images: ["${image.data}"]`), "original image bytes remain in backend context");
       assert.equal(session.rec.backendSessionId, backendId);
       assert.equal(session.bridgeToken, bridgeToken);
-      assert.equal(session.given.notes.get("retained-context"), "v1");
       assert.equal(boundaries().length, boundaryCount, "normal stop adds no summary handoff boundary");
     }
   }
@@ -843,55 +809,54 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   console.log("ok 43c a lost setting does not break the resume");
 }
 
-// 44. Without an ordering guarantee, a stop revokes the old turn's already-attached tools before the next turn.
+// 44. A stop keeps the backend process: tools attached in the stopped turn stay attached, the next turn runs on it.
 {
-  const session = await create("unisolated"),sessionId=session.id;
+  const session = await create("mock"),sessionId=session.id;
   await session.ensureBackend();
   const originalId = session.rec.backendSessionId, oldToken = session.bridgeToken;
   const scoped = hub.withToolContext({ type: "stdio", name: "browser", command: "browser" }, session);
   assert.ok(scoped.type === "stdio");
   const socket = net.connect(paths.socket("mcp")); await new Promise(resolve => socket.once("connect", resolve));
-  const oldTools = new Connection(socket, socket, "old-turn-tools");
-  await oldTools.request(ToolContext.attach, { token: scoped.env!.find(e => e.name === ToolContext.tokenEnv)!.value });
+  const tools = new Connection(socket, socket, "tools");
+  await tools.request(ToolContext.attach, { token: scoped.env!.find(e => e.name === ToolContext.tokenEnv)!.value });
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "!sleep 5000\n!say MUST-NOT-RESUME" }] });
   conn.notify("session/cancel", { sessionId });
   await idle(session.agentId);
-  assert.notEqual(session.bridgeToken, oldToken);
+  assert.equal(session.bridgeToken, oldToken);
   assert.equal(session.rec.backendSessionId, originalId);
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "!say NEW-TURN\n!sleep 500" }] });
   assert.equal(session.current?.started, true);
-  await assert.rejects(oldTools.request(ToolContext.current), /revoked|connection closed/);
-  oldTools.close();
+  assert.equal((await tools.request(ToolContext.current)).turnId, session.current?.id, "the same tools see the new turn");
+  tools.close();
   await idle(session.agentId);
   assert.doesNotMatch(answered(session.agentId), /MUST-NOT-RESUME/);
   assert.match(answered(session.agentId), /NEW-TURN/);
-  console.log("ok 44 unisolated stop fences old tools before the next turn");
+  console.log("ok 44 a stop keeps the backend process for the next turn");
 }
 
-// Queue controls cross the real ACP connection, preserving the unresolved head.
+// Queue controls cross the real ACP connection: an input that waits behind one being sent can be cancelled until it
+// is sent; the one the backend already has cannot.
 {
   const session = await create();
   const running = prompt(session.id, "!sleep 2500\n!say USER-WORK");
-  await until("protected turn for queue controls", () => session.current?.inserted);
-  const one = dispatch(hub.session(a), session.agentId, { title: "queued first", topic: "queue", instructions: "!say FIRST-QUEUE", after: [] });
-  const two = dispatch(hub.session(a), session.agentId, { title: "queued second", topic: "queue", instructions: "!say MUST-NOT-SEND", after: [] });
-  const idOf = (task: Task) => [...hub.state.mail.values()].find(m => m.taskId === task.id)?.id;
-  const first = await until("first queued message", () => idOf(one));
-  const second = await until("second queued message", () => idOf(two));
+  await until("running turn for queue controls", () => session.current?.inserted);
+  const one = queueUser(session, "!say FIRST-QUEUE");
   const queueView = (id: string) => hub.state.store.read(Paths.transcript(session.agentId, session.id))
     .map(r => r.update?._meta?.[MessageDelivery.key]).filter(v => v?.messageId === id).at(-1);
-  await until("head control published", () => queueView(first)?.canSendNow);
-  const turnId = session.current!.id;
-  await assert.rejects(conn.request(MessageDelivery.sendNow, { sessionId: session.id, messageId: second, targetTurnId: turnId }), /queue head/);
-  await conn.request(MessageDelivery.sendNow, { sessionId: session.id, messageId: first, targetTurnId: turnId });
-  assert.equal(queueView(second)?.isHead, false);
-  await assert.rejects(conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: first }), /no longer queued/);
-  await conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: second });
-  await until("queued cancellation committed", () => hub.state.tasks.get(two.id)?.status === "cancelled");
+  await until("first input being sent", () => queueView(one.messageId)?.state === "sending");
+  const two = queueUser(session, "!say MUST-NOT-SEND");
+  await until("second input waiting", () => queueView(two.messageId)?.canCancel);
+  assert.equal(queueView(two.messageId)?.state, "waiting");
+  assert.equal(queueView(one.messageId)?.canCancel, false);
+  await assert.rejects(conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: one.messageId }), /no longer queued/);
+  await conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: two.messageId });
+  await until("queued cancellation committed", () => hub.state.tasks.get(two.task.id)?.status === "cancelled");
   await running;
-  await until("first queued input inserted", () => hub.state.ledger.get(first)?.state === "inserted");
+  await until("first queued input inserted", () => hub.state.ledger.get(one.messageId)?.state === "inserted");
+  await idle(session.agentId);
+  assert.match(answered(session.agentId), /FIRST-QUEUE/);
   assert.ok(!received(session.agentId).some(i => i.text.includes("MUST-NOT-SEND")));
-  console.log("ok queue head send-now and cancellation over ACP v2");
+  console.log("ok queued input cancellation over ACP v2");
 }
 
 // ACP v2 plans: the hub keeps the backend session's current plans, shows them live and on attach, and drops them with
