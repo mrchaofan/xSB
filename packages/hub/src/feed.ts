@@ -90,8 +90,9 @@ export class SessionFeed {
   }
 
   /** After a restart: the turn that had taken in `count` inputs was cut short. They are not given again (Kernel.restart). */
-  interrupted(count: number): void {
+  interrupted(count: number, turnId?: string): void {
     this.record({ type: "xsb.turn.failed", data: {
+      turnId,
       message: `xsb stopped while this conversation was working on ${count === 1 ? "an input" : `${count} inputs`} it had already read. They were not given again, so how far the work got is unknown; check its results before going on.`,
       data: { errorKind: "execution_uncertain" } } });
   }

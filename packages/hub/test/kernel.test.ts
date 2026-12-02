@@ -24,9 +24,9 @@ for (const [agentId, sessionId] of [["b", "sb"], ["b", "sx"], ["b", "s1"], ["b",
   state.commit(PROJECT, [{ type: "xsb.session.created", data: { sessionId, agentId, main: false } }]);
 }
 /** What a hub start settles, session by session. */
-const restart = (k: Kernel, abandoned: boolean) => {
+const restart = (k: Kernel, abandoned: boolean, sessions: Iterable<string> = k.state.sessions.keys()) => {
   const all = { dropped: [] as ReturnType<Kernel["restart"]>["dropped"], taken: [] as ReturnType<Kernel["restart"]>["taken"] };
-  for (const sessionId of k.state.sessions.keys()) {
+  for (const sessionId of sessions) {
     const { dropped, taken } = k.restart(sessionId, abandoned);
     all.dropped.push(...dropped);
     all.taken.push(...taken);
@@ -275,7 +275,7 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   const insideMail = mailOf(inside);
   kernel.mark(insideMail.id, "inserted");
   const ids = [unsent, offered, inside].map((t) => mailOf(t).id);
-  const { dropped, taken } = restart(kernel, false);
+  const { dropped, taken } = restart(kernel, false, [S1.sessionId, S2.sessionId, S3.sessionId]);
   assert.equal(state.mail.size, 0, "nothing waits to be given again");
   assert.equal(state.ledger.get(ids[0])!.state, "discarded_unseen");
   assert.equal(state.ledger.get(ids[1])!.state, "insertion_uncertain");
