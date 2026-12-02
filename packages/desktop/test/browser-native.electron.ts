@@ -931,7 +931,7 @@ xsb.on(event => {
   for (const fn of listeners) fn(context);
   assert.equal(JSON.parse((await invoke('browser_downloads_list')).content[0].text).total, 0);
   assert.equal((await browser.call('browser_downloads_progress', { id: oldId }, new AbortController().signal)).isError, true);
-  await until(() => fs.existsSync(path.join(cwd, '.xsb2/downloads/slow.csv')) && fs.readFileSync(path.join(cwd, '.xsb2/downloads/slow.csv'), 'utf8') === 'abcdef');
+  await until(() => fs.existsSync(path.join(cwd, '.xsb3/downloads/slow.csv')) && fs.readFileSync(path.join(cwd, '.xsb3/downloads/slow.csv'), 'utf8') === 'abcdef');
   assert.equal(JSON.parse((await invoke('browser_downloads_list')).content[0].text).total, 0);
   assert.equal(pages.list().find(p => p.id === 'p1')!.controlling, false);
   await original.executeJavaScript("document.querySelector('#field').focus(); true");

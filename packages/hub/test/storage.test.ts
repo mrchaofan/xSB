@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Store } from "@xsb/store";
+import { once } from "node:events";
+import { Agents, Connection, History, PROTOCOL_VERSION, Tasks, text } from "@xsb/protocol";
+import type { Projector } from "@xsb/store";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
 import { hubSocket, readHubInfo, stopHub } from "../src/daemon.ts";
-import { State, ops, F } from "../src/state.ts";
-import { turnsSinceCleared } from "../src/transcript.ts";
+import { FILES } from "../src/history.ts";
+import { AGENTS, INBOX, LEDGER, SESSION, SESSIONS, TASKS } from "../src/projectors.ts";
+import { PUBLICATIONS } from "../src/publications.ts";
+import { PROJECT, sessionStream } from "../src/state.ts";
+import type { State } from "../src/state.ts";
+import { TRANSCRIPT } from "../src/transcript.ts";
+import { bind, records } from "./fixtures.ts";
 
 function scratch(t: test.TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-storage-"));
@@ -17,98 +25,136 @@ function scratch(t: test.TestContext) {
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); if (prior === undefined) delete process.env.XSB_HOME; else process.env.XSB_HOME = prior; });
   return dir;
 }
-function hub(t: test.TestContext) {
-  const h = new Hub(path.join(scratch(t), "project")); h.stopping = true;
-  t.after(async () => { await h.kernel.hooks.settled(); await h.backends.close(); });
+function hub(t: test.TestContext, project = path.join(scratch(t), "project")) {
+  const h = new Hub(project); h.stopping = true;
+  t.after(async () => { await h.backends.close(); });
   return h;
 }
 
-test("failed clear restores the session and replays its durable boundary on restart", t => {
-  const h = hub(t), s = h.createConversation();
-  s.save({ backendSessionId: "before", conversed: true });
-  s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "old" } });
-  const original = s.rec;
-  h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted clear"); };
-  assert.throws(() => s.clear(), /interrupted clear/);
-  assert.equal(s.rec, original);
-  const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.equal(restored.session(s.id).rec.backendSessionId, undefined);
-  assert.deepEqual(turnsSinceCleared(restored.state.store, s.agentId, s.id), []);
+const PROJECTORS: Projector<unknown>[] = [AGENTS, SESSIONS, SESSION, TASKS, INBOX, LEDGER, TRANSCRIPT, FILES, PUBLICATIONS];
+/** Every view of every stream the project lists, as a copy through JSON. */
+function views(state: State): Record<string, Record<string, unknown>> {
+  const streams = [PROJECT, ...[...state.sessions.keys()].map(sessionStream)];
+  return JSON.parse(JSON.stringify(Object.fromEntries(streams.map(stream => [stream, Object.fromEntries(PROJECTORS.map(p => [p.name, state.view(stream, p)]))]))));
+}
+
+test("a restart rebuilds every view from the streams, from scratch or from snapshots, as it was", async t => {
+  const h = hub(t), s = h.createConversation("claude", "Named"), other = h.createConversation();
+  const to = { agentId: s.agentId, sessionId: s.id };
+  // A turn's worth of what the hub records: input, its task and ledger, the backend's binding, updates and usage.
+  s.feed.accept("m1", { kind: "user", messageId: "m1" }, [text("draw a cat"), { type: "image", mimeType: "image/png", data: "aW1hZ2U=" }]);
+  const accepted = h.kernel.accept(to, [text("draw a cat")], "m1");
+  assert.ok(!("veto" in accepted));
+  bind(s, "backend-1", true);
+  h.kernel.given([{ messageId: "m1", about: { ...to, from: { kind: "user" }, taskId: accepted.item.taskId } }], "backend-1", "m1");
+  s.note("xsb.turn.started", { turnId: "turn-1", taskId: accepted.item.taskId });
+  s.feed.emit({ sessionUpdate: "plan_update", plan: { planId: "p", entries: [] } } as any);
+  s.feed.emit({ sessionUpdate: "tool_call_update", toolCallId: "w", status: "completed", content: [{ type: "diff", changes: [{ operation: "add", path: "cat.png" }] }] } as any);
+  s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Here is ") });
+  s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("the cat.") });
+  s.note("xsb.usage.reported", { used: 1200, size: 200000 });
+  h.kernel.receipt("m1", { ...to, from: { kind: "user" }, taskId: accepted.item.taskId }, "inserted");
+  h.kernel.turnEnded({ taskId: accepted.item.taskId, stopReason: "end_turn", inserted: ["m1"] }, () => "Here is the cat.");
+  s.note("xsb.turn.ended", { turnId: "turn-1", stopReason: "end_turn" });
+  s.feed.appendConversationEntry("publication_x", { kind: "plugin", id: "p", label: "P" }, "## Done");
+  h.setAgent(other.agentId, { title: "Renamed", avatar: "fox" });
+  h.archive.update(other.agentId, true);
+
+  const before = views(h.state);
+  const live = Object.fromEntries(PROJECTORS.map(p => [p.name, h.state.view(sessionStream(s.id), p)]));
+  assert.deepEqual(before[sessionStream(s.id)], live, "every view survives JSON");
+  assert.equal(h.state.tasks.get(accepted.item.taskId!)?.status, "completed");
+  assert.equal(s.rec.conversed, true);
+  assert.deepEqual(Object.keys(s.rec.plans ?? {}), ["p"]);
+
+  fs.rmSync(h.paths.projections, { recursive: true, force: true });
+  assert.deepEqual(views(new Hub(h.paths.project).state), before, "replayed from the streams alone");
+  h.state.close();
+  assert.ok(fs.readdirSync(h.paths.projections).length, "snapshots were written");
+  const snapshotted = new Hub(h.paths.project);
+  const read = t.mock.method(snapshotted.state.streams, "read");
+  assert.deepEqual(views(snapshotted.state), before, "restored from snapshots");
+  assert.ok(read.mock.calls.every(call => (call.arguments[1] ?? 0) > 0), "with no replay from the start");
 });
 
-test("turn settlement recovers both consumed mail and its task outcome", async t => {
+test("events and fields this build does not know pass by: the project opens and folds as before", t => {
   const h = hub(t), s = h.createConversation();
-  const task = h.kernel.dispatchUser({ agentId: s.agentId, sessionId: s.id }, [{ type: "text", text: "request" }], "m");
-  assert.ok(!("veto" in task)); h.kernel.started(task.id); await h.kernel.hooks.settled();
-  h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted settlement"); };
-  assert.throws(() => h.kernel.turnEnded(s.id, "end_turn", () => "done", undefined, ["m"]), /interrupted settlement/);
-  assert.ok(h.state.mail.has("m")); assert.equal(h.state.tasks.get(task.id)?.status, "running");
-  const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.equal(restored.state.mail.has("m"), false); assert.equal(restored.state.tasks.get(task.id)?.status, "completed");
+  const before = views(h.state);
+  h.state.commit(PROJECT, [{ type: "ext.future.registered", data: { anything: [1, 2] } }, { type: "xsb.agent.reshaped", v: 3, data: { agentId: s.agentId } }]);
+  h.state.commit(sessionStream(s.id), [{ type: "xsb.title.set", data: { title: "Kept", future: { nested: true } } }, { type: "xsb.turn.teleported", data: {} }]);
+  const reopened = new Hub(h.paths.project);
+  assert.equal(reopened.session(s.id).rec.title, "Kept");
+  // Besides the title, only the time of the session's last event moved.
+  const known = (all: ReturnType<typeof views>) => {
+    for (const stream of Object.values(all)) {
+      const rec = (stream.session as { rec?: Record<string, unknown> }).rec;
+      if (rec) { delete rec.updatedAt; delete rec.title; }
+    }
+    return all;
+  };
+  assert.deepEqual(known(views(reopened.state)), known(before));
 });
 
-test("loading an older project leaves out workflow task agents, agent-dispatched tasks and every non-user mail", t => {
+test("a torn last commit is cut off at the next start: it never happened", t => {
   const h = hub(t), s = h.createConversation();
-  const [agent] = h.state.store.read(F.agents), [session] = h.state.store.read(F.sessions);
-  const here = { agentId: s.agentId, sessionId: s.id }, to = { agentId: "node-1", sessionId: "node-session" };
-  const user = { kind: "user" } as const;
-  const mail = (id: string, extra: object, address = here) =>
-    ops.enqueue({ id, to: address, from: user, kind: "message", prompt: [{ type: "text", text: id }], ts: "now", ...extra } as any);
-  const task = (id: string, extra: object) => ops.putTask({ id, title: id, instructions: id, initiator: user, to: here,
-    status: "pending", createdAt: "now", updatedAt: "now", ...extra } as any);
-  h.state.store.tx([
-    { file: F.agents, rec: { op: "put", agent: { ...agent.agent, id: to.agentId, workflowOwner: s.id, workflowNode: "A" } } },
-    { file: F.sessions, rec: { op: "put", session: { ...session.session, id: to.sessionId, agentId: to.agentId } } },
-    mail("to-node", {}, to), mail("from-agent", { from: { kind: "agent", agentId: "peer", sessionId: "peer-session" } }),
-    mail("from-system", { from: { kind: "system" } }), mail("results", { kind: "results", results: { taskIds: ["dispatched"] } }),
-    mail("ordinary", {}),
-    task("dispatched", { initiator: { kind: "agent", agentId: "peer" }, from: { agentId: "peer", sessionId: "peer-session" } }),
-    task("for-node", { to }), task("user-task", {}),
-  ]);
-  const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.deepEqual([...restored.state.agents.keys()], [s.agentId]);
-  assert.deepEqual([...restored.state.sessions.keys()], [s.id]);
-  assert.deepEqual([...restored.live.keys()], [s.id]);
-  assert.deepEqual([...restored.state.mail.keys()], ["ordinary"]);
-  assert.deepEqual([...restored.state.tasks.keys()], ["user-task"]);
-});
-
-test("compaction preserves pending mail, deduplication and transcript offsets", t => {
-  const h = hub(t), s = h.createConversation();
-  s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
-  const file = `agents/${s.agentId}/sessions/${s.id}.jsonl`, transcript = h.state.store.read(file);
-  h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "one" }], ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
-  h.state.compact();
-  assert.equal(h.state.store.deltaBytes(F.agents), 0);
-  h.state.commit([ops.enqueue({ id: "later", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "two" }], ts: "later" })]);
+  s.note("xsb.title.set", { title: "Kept" });
+  const file = path.join(h.paths.streams, `${sessionStream(s.id)}.jsonl`);
+  const size = fs.statSync(file).size;
+  fs.appendFileSync(file, JSON.stringify({ seq: 99, ts: "", events: [{ type: "xsb.title.set", data: { title: "Torn" } }] }).slice(0, 40));
   const after = new Hub(h.paths.project); after.stopping = true;
-  assert.equal(after.state.store.deltaBytes(F.agents), 0);
-  assert.ok(after.state.store.deltaBytes(F.mailbox) > 0);
-  assert.deepEqual(after.state.store.read(file), transcript);
-  assert.equal(after.state.ledger.get("consumed")?.state, "seen");
-  assert.deepEqual([...after.state.mail.keys()], ["mail", "later"]);
+  assert.equal(after.session(s.id).rec.title, "Kept");
+  assert.equal(fs.statSync(file).size, size, "the torn tail is gone from the file");
+  after.session(s.id).note("xsb.title.set", { title: "Next" });
+  assert.equal(new Hub(h.paths.project).session(s.id).rec.title, "Next");
+  assert.deepEqual([...after.state.streams.read(sessionStream(s.id))].map(c => c.seq), [1, 2, 3], "and the next commit follows the last whole one");
 });
 
-test("snapshot publication restores an entire generation at every interruption point", t => {
-  const dir = scratch(t);
-  for (const point of ["after-snapshot-file-0", "before-snapshot-publish", "after-snapshot-publish"]) {
-    const root = path.join(dir, point), store = new Store(root);
-    store.tx([{ file: "a.jsonl", rec: { value: 1 } }, { file: "b.jsonl", rec: { value: 1 } }]);
-    store.failpoint = at => { if (at === point) throw Error("crash"); };
-    assert.throws(() => store.compact({ "a.jsonl": [{ value: 2 }], "b.jsonl": [{ value: 2 }] }));
-    const after = new Store(root); after.recover();
-    const expected = point === "after-snapshot-publish" ? 2 : 1;
-    assert.equal(after.read("a.jsonl").at(-1)?.value, expected); assert.equal(after.read("b.jsonl").at(-1)?.value, expected);
+test("a manifest requiring an unknown feature opens the project read-only: reads work, every write is refused", async t => {
+  const dir = scratch(t), project = path.join(dir, "project");
+  const first = new Hub(project); first.stopping = true;
+  const s = first.createConversation("claude", "Old work");
+  s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("history to keep") });
+  await first.backends.close();
+  const manifest = path.join(first.paths.dir, "manifest.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), requires: ["sharded-streams"] }));
+  const streams = () => fs.readdirSync(first.paths.streams, { recursive: true }).map(String).sort().map(f => [f, fs.statSync(path.join(first.paths.streams, f)).size]);
+  const bytes = streams(), manifestText = fs.readFileSync(manifest, "utf8");
+
+  const h = new Hub(project);
+  assert.equal(h.readOnly, true);
+  assert.deepEqual(h.paths.missing, ["sharded-streams"]);
+  await h.start();
+  const socket = net.connect(h.paths.socket("acp")); await once(socket, "connect");
+  const client = new Connection(socket, socket);
+  t.after(async () => { client.close(); socket.destroy(); await h.shutdown(); });
+  await client.request("initialize", { protocolVersion: PROTOCOL_VERSION, info: { name: "reader", version: "0" }, capabilities: { _meta: { [Agents.capability]: {}, [History.capability]: {} } } });
+  const { agents } = await client.request<{ agents: { id: string; name: string }[] }>(Agents.list, {});
+  assert.deepEqual(agents.map(a => a.name), ["Old work"]);
+  const page = await client.request<{ updates: any[] }>(History.page, { sessionId: s.id });
+  assert.ok(page.updates.some(u => u.content?.text === "history to keep"));
+  assert.deepEqual((await client.request<{ tasks: unknown[] }>(Tasks.list, {})).tasks, []);
+  for (const [method, params] of [
+    ["session/prompt", { sessionId: s.id, prompt: [text("hi")] }],
+    ["session/new", { cwd: project, mcpServers: [] }],
+    [Agents.set, { agentId: s.agentId, title: "Renamed" }],
+    [Agents.delete, { agentId: s.agentId }],
+  ] as const) {
+    await assert.rejects(client.request(method, params), (e: any) => e.data?.reason === "read_only" && /requires sharded-streams/.test(e.message), method);
   }
+  client.notify("session/cancel", { sessionId: s.id });
+  await client.request(Agents.list, {});
+  assert.deepEqual(streams(), bytes, "nothing was written");
+  assert.equal(fs.readFileSync(manifest, "utf8"), manifestText, "the manifest is left as the newer build wrote it");
+  assert.throws(() => h.state.commit(PROJECT, [{ type: "xsb.agent.deleted", data: {} }]), /read-only/);
 });
 
 test("project relocation keeps identity and resolves managed paths while preserving external paths", async t => {
   const dir = scratch(t), first = path.join(dir, "old"), second = path.join(dir, "new"), h = new Hub(first); h.stopping = true;
-  const s = h.createConversation(); s.save({ backendSessionId: "old-binding", conversed: true });
+  const s = h.createConversation(); bind(s, "old-binding");
   const external = path.join(dir, "external.txt");
   const file = h.paths.reference(path.join(first, "report.txt"));
   const outside = h.paths.reference(external);
-  await h.kernel.hooks.settled(); fs.renameSync(first, second);
+  fs.renameSync(first, second);
   const after = new Hub(second); after.stopping = true;
   assert.equal(after.paths.projectId, h.paths.projectId);
   assert.equal(after.agent(s.agentId).workspace, second);
@@ -118,38 +164,29 @@ test("project relocation keeps identity and resolves managed paths while preserv
   assert.equal(after.session(s.id).rec.backendSessionId, undefined);
 });
 
-test("full project copies get their own stable identity, including copies previously opened as moves", t => {
+test("a full project copy gets its own stable identity", t => {
   const dir = scratch(t), original = new Paths(path.join(dir, "original"));
   original.prepare();
   const originalId = original.projectId;
-  for (const opened of [false, true]) {
-    const copy = new Paths(path.join(dir, opened ? "already-opened" : "new-copy"));
-    fs.cpSync(original.project, copy.project, { recursive: true });
-    if (opened) {
-      const file = path.join(copy.dir, "project.json");
-      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-      fs.writeFileSync(file, JSON.stringify({ ...saved, root: copy.project, previousRoots: [original.project] }));
-    }
-    // A window started opening the copy first, but has not yet updated its UUID when the source opens.
-    original.prepare(undefined, [copy.project]);
-    assert.equal(original.projectId, originalId);
-    copy.prepare();
-    assert.notEqual(copy.projectId, original.projectId);
-    assert.equal(copy.resolveStored(path.join(original.project, "report.txt")), path.join(copy.project, "report.txt"));
-    const reopened = new Paths(copy.project); reopened.prepare();
-    assert.equal(reopened.projectId, copy.projectId);
-    assert.equal(new Paths(original.project).projectId, original.projectId);
-  }
+  const copy = new Paths(path.join(dir, "copy"));
+  fs.cpSync(original.project, copy.project, { recursive: true });
+  // A window started opening the copy first, but has not yet updated its UUID when the source opens.
+  original.prepare([copy.project]);
+  assert.equal(original.projectId, originalId);
+  copy.prepare();
+  assert.notEqual(copy.projectId, original.projectId);
+  assert.equal(copy.resolveStored(path.join(original.project, "report.txt")), path.join(copy.project, "report.txt"));
+  const reopened = new Paths(copy.project); reopened.prepare();
+  assert.equal(reopened.projectId, copy.projectId);
+  assert.equal(new Paths(original.project).projectId, original.projectId);
 });
 
-test("two Hubs opening old copies concurrently retain independent UUIDs after the common source is gone", async t => {
+test("two Hubs opening copies concurrently retain independent UUIDs after the common source is gone", async t => {
   const dir = scratch(t), original = new Paths(path.join(dir, "gone"));
   original.prepare();
   const copies = ["first", "second"].map(name => {
     const copy = new Paths(path.join(dir, name));
     fs.cpSync(original.project, copy.project, { recursive: true });
-    const file = path.join(copy.dir, "project.json");
-    fs.writeFileSync(file, JSON.stringify({ version: 1, id: original.projectId, root: copy.project, previousRoots: [original.project] }));
     return copy;
   });
   fs.rmSync(original.project, { recursive: true });
@@ -177,7 +214,7 @@ test("relocation preserves the UUID through path aliases and reuse of the old di
   first.prepare();
   const alias = new Paths(path.join(dir, "alias"));
   fs.symlinkSync(first.project, alias.project, "junction");
-  alias.prepare(undefined, [first.project]);
+  alias.prepare([first.project]);
   assert.equal(alias.projectId, first.projectId);
   first.prepare();
   assert.equal(first.projectId, alias.projectId);
@@ -185,35 +222,28 @@ test("relocation preserves the UUID through path aliases and reuse of the old di
   const moved = new Paths(path.join(dir, "moved"));
   fs.renameSync(first.project, moved.project);
   const unrelated = new Paths(first.project); unrelated.prepare();
-  moved.prepare(undefined, [unrelated.project]);
+  moved.prepare([unrelated.project]);
   assert.equal(moved.projectId, first.projectId);
   assert.notEqual(moved.projectId, unrelated.projectId);
 });
 
-test("a cleanup interrupted before snapshot publication resumes on restart", async t => {
+test("what an interrupted creation or purge leaves, the next start removes", async t => {
   const h = hub(t), s = h.createConversation();
+  fs.mkdirSync(h.paths.agentDir(s.agentId), { recursive: true });
+  fs.writeFileSync(h.paths.instructions(s.agentId), "be brief");
+  // A creation cut short: the session's stream is written, the project never listed it.
+  h.state.commit(sessionStream("ses_orphan"), [{ type: "xsb.session.started", data: { agentId: "chat_never", main: true } }]);
   await h.deleteConversation(s.agentId);
-  h.state.store.failpoint = point => { if (point === "before-snapshot-publish") throw Error("interrupted cleanup"); };
-  assert.throws(() => h.purgeDeleted(), /interrupted cleanup/);
+  // A purge cut short: the project forgot the conversation, its stream and folder were still there.
+  h.state.remove = () => { throw Error("interrupted purge"); };
+  assert.throws(() => h.purgeDeleted(), /interrupted purge/);
+  const stream = (id: string) => path.join(h.paths.streams, `${sessionStream(id)}.jsonl`);
+  assert.ok(fs.existsSync(stream(s.id)) && fs.existsSync(stream("ses_orphan")));
   const restored = new Hub(h.paths.project); restored.stopping = true;
-  assert.equal(restored.state.agents.has(s.agentId), false);
+  assert.equal(restored.state.agent(s.agentId), undefined);
   assert.equal(restored.state.sessions.has(s.id), false);
+  assert.ok(!fs.existsSync(stream(s.id)) && !fs.existsSync(stream("ses_orphan")));
   assert.equal(fs.existsSync(h.paths.agentDir(s.agentId)), false);
   assert.deepEqual(restored.purgeDeleted(), { conversations: 0, bytes: 0 });
+  assert.deepEqual(records(restored.state, s.id), []);
 });
-
-test("a pre-upgrade cleanup journal leaves formerly registered files in place", async t => {
-  const h = hub(t), s = h.createConversation();
-  const dir = path.join(h.paths.dir, "assets", "workflow", "cover"), file = path.join(dir, "v1.png");
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, "original");
-  h.state.store.append("conversations/assets.jsonl", { op: "put", asset: { id: "workflow/cover", path: file, by: s.agentId, version: 1 } });
-  await h.deleteConversation(s.agentId);
-  fs.writeFileSync(path.join(h.paths.dir, "conversations", "cleanup.json"), JSON.stringify({
-    agents: [s.agentId], files: [h.paths.agentDir(s.agentId), file],
-  }));
-  const after = new Hub(h.paths.project); after.stopping = true;
-  assert.equal(after.state.agents.has(s.agentId), false);
-  assert.equal(fs.readFileSync(file, "utf8"), "original");
-});
-

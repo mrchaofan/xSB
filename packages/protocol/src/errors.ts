@@ -49,6 +49,7 @@ const en = {
   not_a_project: (d: Facts) => `no .xsb here (${d.project}); run "xsb init" first`,
   hub_not_started: (d: Facts) => `the hub did not start; see ${d.log}`,
   hub_gone: () => "the hub stopped before this was done",
+  read_only: (d: Facts) => `This project was written by a newer xSB (it requires ${list(d.missing, "an unknown feature")}), so it is open read-only. Update xSB to change it.`,
 };
 
 export type Reason = keyof typeof en;
@@ -73,6 +74,7 @@ const zh: Record<Reason, (d: Facts) => string> = {
   not_a_project: (d) => `这里没有 .xsb（${d.project}）；请先执行 "xsb init"`,
   hub_not_started: (d) => `中枢没有启动；详见 ${d.log}`,
   hub_gone: () => "中枢在这件事做完之前停止了",
+  read_only: (d) => `这个项目由更新版本的 xSB 写入（需要 ${list(d.missing, "未知的特性")}），现在只读打开。更新 xSB 后才能修改。`,
 };
 
 const TEXT: Record<Language, Record<Reason, (d: Facts) => string>> = { en, "zh-CN": zh };

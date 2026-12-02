@@ -142,7 +142,6 @@ export const Agents = {
    * request _dev.xsb/agents/set { agentId, title?, avatar?, backend? } -> { agent: AgentInfo }
    */
   set: `_${NS}/agents/set`,
-  asks: `_${NS}/agents/asks`,
   /**
    * Move a main conversation that has been given to its agent program onto another backend: a new conversation, whose
    * model can read the saved history from a file in its workspace. Refused while a turn of it runs.
@@ -210,11 +209,6 @@ export type BackendInfo = {
 /** One session of one agent: where mail comes from and goes to. */
 export type Addr = { agentId: string; sessionId: string };
 
-/** What an agent's id may be. It names a directory and is a word of a command line, so it starts with a letter or a digit. */
-export const AGENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
-/** What a role, a skill or an MCP server may be called. */
-export const NAME = /^[\w-]+$/;
-
 /**
  * `interrupted`: xsb was quit while the task was unfinished and the user chose not to have it continued. It has
  * ended without a result.
@@ -264,25 +258,23 @@ export const Tasks = {
  *
  *   notify     _dev.xsb/messages/update { entry: LedgerEntry }   (hub -> observers)
  *
- *   inboxed               kept for the agent; comes with its next turn            (a notification that wakes nobody)
- *   queued                waits in xsb behind the running turn; the model knows nothing of it
  *   submitted             routed/submitted; no insertion receipt yet
  *   inserted              accepted by the backend conversation, not proof of model execution
- *   seen                  legacy confirmed/consumed state; not proof that a model read it
  *   inserted_unprocessed  insertion confirmed; execution ended interrupted, without a model-read guarantee
  *   discarded_unseen      delivery revoked/declined or old unsent input interrupted; not automatically retried
  *   insertion_uncertain   offered before a connection/power failure; insertion could not be confirmed
  *
  * The signals are ACP v2's: "inserted" is the answer to `session/prompt` (its insertion), "discarded_unseen" the
- * -32800 of a prompt cancelled before it; legacy "seen" is retained for compatibility. Current output or idle never advances input confirmation.
+ * -32800 of a prompt cancelled before it. Current output or idle never advances input confirmation.
  */
-export type LedgerState = "inboxed" | "queued" | "submitted" | "inserted" | "seen" | "inserted_unprocessed" | "discarded_unseen" | "insertion_uncertain";
+export type LedgerState = "submitted" | "inserted" | "inserted_unprocessed" | "discarded_unseen" | "insertion_uncertain";
 export type LedgerEntry = { messageId: string; agentId: string; sessionId: string; from: Origin; taskId?: string; state: LedgerState; ts: string; discardReason?: DiscardReason; offered?: { backendSessionId: string; key: string } };
 export const Ledger = {
   update: `_${NS}/messages/update`,
   /**
-   * What became of messages, by id: `_dev.xsb/messages/status { messageIds }` -> `{ states: { [id]: LedgerState | "unknown" } }`.
-   * "unknown": xsb never accepted it (a client may then send it again under the same id).
+   * What became of messages, by id: `_dev.xsb/messages/status { messageIds }` -> `{ states: { [id]: LedgerState | "inboxed" | "unknown" } }`.
+   * "inboxed": accepted, waiting in xsb, not yet given to the backend. "unknown": xsb never accepted it (a client may
+   * then send it again under the same id).
    */
   status: `_${NS}/messages/status`,
 } as const;
@@ -298,18 +290,19 @@ export const Ledger = {
  *
  * A transcript is append-only: a boundary is a record added after what it closes, never a change to it. Whatever
  * decides what a model sees reads a transcript from its end and stops at the first `cleared`. The other kinds
- * mark where the backend session was replaced without the user asking for it (another backend, or one that could
- * not be restored): the model is given a handoff instead, made from what precedes them up to the last `cleared`.
+ * mark where the backend session was replaced (one that could not be restored, a conversation grown too long, one
+ * the user moved to another backend): the model is given a handoff instead, made from what precedes them up to the
+ * last `cleared`.
  * `renewed`: the conversation grew past the project's limit, and goes on in a new backend session, handed what came
  * before.
  */
 /**
- * Why what precedes a boundary is no longer what the model works from: the user cleared it; the backend changed;
- * the backend session could not be restored; it had grown too long (`renewed`); it went on after a stop; work was
+ * Why what precedes a boundary is no longer what the model works from: the user cleared it; the user moved the
+ * conversation to another backend (`migrated`, which opens the new one); the backend session could not be restored; it had grown too long (`renewed`); it went on after a stop; work was
  * isolated after an input it held expired (`isolated`); or the backend compacted it itself (`compacted`, no handoff:
  * the backend's own summary stands in for it).
  */
-export type BoundaryKind = "cleared" | "backend_changed" | "not_restored" | "renewed" | "stopped" | "isolated" | "compacted" | "migrated" | "project_moved";
+export type BoundaryKind = "cleared" | "not_restored" | "renewed" | "stopped" | "isolated" | "compacted" | "migrated" | "project_moved";
 export type Boundary = {
   kind: BoundaryKind;
   /** The backend the session continues on. */
@@ -321,9 +314,9 @@ export type Boundary = {
 };
 
 /**
- * A turn that mail started (a task, a message, results) and that failed. Nobody waits on such a turn, so its failure
- * is recorded in the transcript and shown to whoever watches the session:
- *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/turn_failed": { message, data? } } }
+ * A turn that failed, or work a restart cut short (no `turnId`). The prompt that started it may have been answered
+ * long ago, so its failure is recorded in the transcript and shown to whoever watches the session:
+ *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/turn_failed": { turnId?, message, data? } } }
  * `data` is the error's, with a `reason` a client can word for its reader (errors.ts).
  */
 export const TurnFailure = { key: `${NS}/turn_failed` } as const;
@@ -340,13 +333,10 @@ export const TurnFailure = { key: `${NS}/turn_failed` } as const;
  */
 export const Discarded = { key: `${NS}/discarded` } as const;
 /**
- * `reason`: why the model did not see it. `owed`: it failed to get there, and xsb gives it to the model in front of the
- * user's next message (`Redelivered` says when it did); a client may also offer to send it again (`OriginExt.resendOf`).
- * `content` may be empty when the message was already recorded (`Accepted`): it is that message.
+ * `reason`: why the model did not see it. `content` may be empty when the message was already recorded (`Accepted`):
+ * it is that message.
  */
-export type Discarded = { messageId: string; origin: OriginMeta; content: ContentBlock[]; reason?: DiscardReason; detail?: string; owed?: boolean;
-  /** The user sent it again, as this message: it is no longer owed. */
-  resentAs?: string };
+export type Discarded = { messageId: string; origin: OriginMeta; content: ContentBlock[]; reason?: DiscardReason; detail?: string };
 export type DiscardReason = "stopped" | "failed" | "too_large" | "refused" | "expired" | "abandoned" | "uncertain" | "interrupted";
 
 /**
@@ -365,13 +355,6 @@ export const MessageDelivery = {
 } as const;
 export type MessageDelivery = { messageId: string; state: "waiting" | "sending"; canCancel: boolean };
 
-
-/**
- * Messages the model had not seen (`Discarded` with `owed`) went into its conversation along with `with`, in front of it:
- *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/redelivered": Redelivered } }
- */
-export const Redelivered = { key: `${NS}/redelivered` } as const;
-export type Redelivered = { messageIds: string[]; with: string };
 
 /**
  * How the model was given an input that differs from what it is (`user_message_chunk` `_meta`), for a reader to see:
@@ -411,7 +394,7 @@ export type QuestionAnswer = string | string[] | null;
 /** A desktop submission for an open form. The id selects the original live callback. */
 export type Answer = { questionId: string; answers?: QuestionAnswer[]; skipped?: boolean };
 
-/** Desktop history pages use byte cursors and image references, leaving ACP replay unchanged. */
+/** Desktop history pages, with opaque cursors and image references naming an event of the session stream; ACP replay is unchanged. */
 export const History = {
   capability: `${NS}/history`,
   page: `_${NS}/history/page`,
@@ -522,8 +505,6 @@ export type Origin =
 
 export type OriginMeta = Origin & {
   messageId?: string;
-  /** On `session/prompt`: this sends again a message the model did not see (`Discarded`), as a message of its own. */
-  resendOf?: string;
   taskId?: string;
   turnId?: string;
   /** What the message is: free text, a task, or a task's result. */

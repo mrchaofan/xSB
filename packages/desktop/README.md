@@ -2,7 +2,7 @@
 
 左栏可创建独立会话。详见[界面交互](../../docs/GUI.md)。
 
-xsb 的桌面应用：一个工作区一个窗口。它和 `@xsb/cli` 一样只是 Hub 的一个 ACP 客户端，不读写 `.xsb2/` 下的状态（除了把一个文件夹初始化为工作区，用的是 `@xsb/hub` 的 `initProject`）。
+xsb 的桌面应用：一个工作区一个窗口。它和 `@xsb/cli` 一样只是 Hub 的一个 ACP 客户端，不读写 `.xsb3/` 下的状态（除了把一个文件夹初始化为工作区，用的是 `@xsb/hub` 的 `initProject`）。
 
 ```bash
 npm start -w @xsb/desktop                 # 欢迎页

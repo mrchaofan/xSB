@@ -1,40 +1,23 @@
 /**
- * Plugins: one folder each, in three plugin folders of the same layout:
+ * Plugins: one folder each, in three places of the same layout; a later place replaces a plugin of the same name.
  *
- *   <app>/plugins/<name>/             shipped with the app: beside the code, wherever the app is
+ *   <app>/plugins/<name>/             shipped with the app
  *   ~/.xsb2_global/plugins/<name>/    added on this machine
- *   <project>/.xsb2/plugins/<name>/   added for one project
+ *   <project>/.xsb3/plugins/<name>/   added for one project
  *
- * The three differ in nothing but where the plugin folder is. A later one replaces a plugin of the same name. Adding
- * a plugin is putting its folder there; every conversation reads the folders when its backend starts, so a restart
- * (or `_dev.xsb/tools/apply`) is all it takes.
+ * `<name>/.mcp.json` lists its tool servers as MCP clients write them. In it `./` is a file of the folder,
+ * `${CLAUDE_PLUGIN_ROOT}` the folder, `${NAME}` / `${NAME:-default}` a variable of the hub's environment, and the
+ * command `node` the app's Node. Every conversation reads the folders when its backend starts.
  *
- * A plugin's folder has the layout agent programs share:
- *
- *   <name>/.mcp.json    its tool servers, as MCP clients write them:
- *                       { "mcpServers": { "<server>": { "command", "args", "env" } | { "type": "http", "url", "headers" } } }
- *   <name>/README.md    for people (not read here)
- *
- * (commands/, agents/, skills/ and hooks/ of that layout are not used yet.) Nothing in a plugin says where it is:
- * a command or argument starting with `./` is a file of its folder, `${CLAUDE_PLUGIN_ROOT}` is the folder, as plugins
- * written for Claude Code say it, and `${NAME}` / `${NAME:-default}` a variable of the hub's environment. The command
- * `node` is the Node the app runs on. What a server tells a model about itself is its own `instructions` (MCP's
- * `initialize`), not a file here.
- *
- * Settings live in the config files (config.ts): `plugins.<name>.enabled: false` turns one off on this machine or in
- * a project. A project's plugins travel with its folder and may come from someone else: they start once this
- * machine approved them (`approvedPlugins`, fingerprints of what they start).
- *
- * Nothing here throws on what it finds: a missing folder is none, a broken plugin is listed with its problem and
- * left out, an unreadable config file is read as empty. Changing a setting in a config file that cannot be read is
- * refused, so that what the user wrote in it is not overwritten (config.ts, `updateJson`).
+ * `plugins.<name>.enabled: false` in a config file turns one off. A project's plugins may come from someone else: they
+ * start once this machine approved a fingerprint of what they start (trust.json). Nothing here throws on what it
+ * finds: a broken plugin is listed with its problem and left out.
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@xsb/protocol";
-import { globalDir, globalConfiguration, projectConfig, updateGlobalConfig, updateProjectConfig } from "./config.ts";
-import { approvedFingerprints, recordPluginApproval } from "./trust.ts";
+import { approvedFingerprints, globalDir, globalConfiguration, projectConfig, recordPluginApproval, updateGlobalConfig, updateProjectConfig } from "./config.ts";
 import { shipped, type Paths } from "./paths.ts";
 
 export type PluginScope = "builtin" | "global" | "project";
@@ -46,7 +29,7 @@ export type PluginView = {
   name: string;
   scope: PluginScope;
   dir: string;
-  /** What it starts, a line for each server: its variables, command and arguments, as written. */
+  /** A line for each server: its variables, command and arguments, as written. */
   runs?: string;
   problem?: PluginProblem;
   /** Turned off by the setting of its own scope, or of the project for any plugin. */
@@ -60,17 +43,15 @@ export type PluginView = {
   active: boolean;
 };
 
-/** A server of `.mcp.json`, as written. */
 type Declared = { type?: string; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string> };
 /** `servers`: by name, as written. `text`: the `.mcp.json` as written, for the fingerprint. */
 type Found = { name: string; scope: PluginScope; dir: string; servers?: Record<string, Declared>; text?: string; problem?: PluginProblem };
 
-export const MANIFEST = ".mcp.json";
+const MANIFEST = ".mcp.json";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-/** xSB's historical built-in namespace stays reserved for existing sessions. */
-const named = (name: string) => NAME.test(name) && name !== "xsb";
+/** A plugin's name, and an extension's (extensions.ts); xSB's historical built-in namespace stays reserved. */
+export const pluginNamed = (name: string): boolean => NAME.test(name) && name !== "xsb";
 
-/** The plugin folder of each place: all that tells the places apart. */
 export function pluginRoot(scope: PluginScope, paths?: Paths): string | undefined {
   if (scope === "builtin") return shipped("plugins");
   if (scope === "global") return path.join(globalDir(), "plugins");
@@ -91,10 +72,10 @@ function read(text: string): Record<string, Declared> | PluginProblem {
   if (!isObject(json)) return "bad_json";
   const servers = "mcpServers" in json ? json.mcpServers : json;
   if (!isObject(servers) || !Object.values(servers).every(isServer)) return "bad_field";
-  return Object.keys(servers).every(named) ? servers as Record<string, Declared> : "bad_name";
+  return Object.keys(servers).every(pluginNamed) ? servers as Record<string, Declared> : "bad_name";
 }
 
-/** The plugins of one place, in name order. A folder that is not there is no plugin. */
+/** The plugins of one place, in name order. */
 function scan(scope: PluginScope, paths?: Paths): Found[] {
   const root = pluginRoot(scope, paths);
   let names: string[] = [];
@@ -102,7 +83,7 @@ function scan(scope: PluginScope, paths?: Paths): Found[] {
   catch { return []; }
   return names.map((name) => {
     const dir = path.join(root!, name);
-    if (!named(name)) return { name, scope, dir, problem: "bad_name" as const };
+    if (!pluginNamed(name)) return { name, scope, dir, problem: "bad_name" as const };
     let text: string;
     try { text = fs.readFileSync(path.join(dir, MANIFEST), "utf8"); } catch { return { name, scope, dir, problem: "no_manifest" as const }; }
     const servers = read(text);
@@ -110,14 +91,14 @@ function scan(scope: PluginScope, paths?: Paths): Found[] {
   });
 }
 
-/** A value of `.mcp.json` where the plugin is now: its folder and the hub's variables filled in, `./` in its folder. */
+/** A value of `.mcp.json` with the folder and the hub's variables filled in. */
 function fill(p: Found, value: string): string {
   const s = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, name, fallback) =>
     name === "CLAUDE_PLUGIN_ROOT" ? p.dir : process.env[name] ?? fallback ?? "");
   return s.startsWith("./") ? path.join(p.dir, s) : s;
 }
 
-/** A plugin's servers as `mcpServers` entries of a backend session, in name order. */
+/** As `mcpServers` entries of a backend session, in name order. */
 function serversOf(p: Found): McpServer[] {
   const pairs = (map: Record<string, string> = {}) => Object.entries(map).map(([name, value]) => ({ name, value: fill(p, value) }));
   return Object.entries(p.servers ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, s]): McpServer => {
@@ -130,19 +111,11 @@ function serversOf(p: Found): McpServer[] {
   });
 }
 
-/** Plugins turned off in a config, whatever shape a hand edit left it in. */
-const offIn = (config: { plugins?: unknown }): Set<string> => {
-  const set = config.plugins && typeof config.plugins === "object" ? config.plugins as Record<string, { enabled?: unknown }> : {};
-  return new Set(Object.entries(set).filter(([, v]) => v && typeof v === "object" && v.enabled === false).map(([name]) => name));
-};
-/** The machine's approved fingerprints, whatever shape a hand edit left them in. */
-const approvedIn = (config: { approvedPlugins?: unknown }): Set<string> =>
-  new Set(Array.isArray(config.approvedPlugins) ? config.approvedPlugins.filter((x): x is string => typeof x === "string") : []);
+/** Plugins turned off in a config (config.ts has checked their shape). */
+const offIn = (config: { plugins?: Record<string, { enabled?: boolean }> }): Set<string> =>
+  new Set(Object.entries(config.plugins ?? {}).filter(([, v]) => v.enabled === false).map(([name]) => name));
 
-/**
- * What a project plugin was approved as: its `.mcp.json` and the files of its folder that its servers are started
- * with. A change to either asks again. (Files those load in turn are not in it; the approval says to check the folder.)
- */
+/** A project plugin's approval covers its `.mcp.json` and the files of its folder its servers start with; a change asks again. */
 const fingerprint = (p: Found, paths?: Paths) => {
   const hash = createHash("sha256").update(JSON.stringify([paths?.project, p.name, p.text]));
   for (const server of serversOf(p)) {
@@ -159,11 +132,10 @@ const fingerprint = (p: Found, paths?: Paths) => {
   return hash.digest("hex");
 };
 
-/** Every plugin of every place, each with how it stands. */
 function survey(paths?: Paths): { found: Found; view: PluginView }[] {
   const configuration = globalConfiguration(), global = configuration.config;
   const offGlobal = offIn(global), offProject = paths ? offIn(projectConfig(paths)) : new Set<string>();
-  const approved = approvedFingerprints(approvedIn(global));
+  const approved = approvedFingerprints();
   const found = (["builtin", "global", "project"] as const).flatMap((scope) => scan(scope, paths));
   const last = new Map(found.filter((p) => !p.problem).map((p) => [p.name, p]));
   return found.map((p) => {
@@ -186,10 +158,7 @@ export const listPlugins = (paths?: Paths): PluginView[] => survey(paths).map((x
 
 type PluginServer = { server: McpServer; pluginId: string; revision: string };
 
-/**
- * The servers a conversation of the project gets, in name order: the same set gives the same prompt. Of two servers
- * of one name, the later plugin's is it.
- */
+/** In name order, so the same set gives the same prompt; of two servers of one name, the later plugin's wins. */
 export function activePlugins(paths?: Paths): PluginServer[] {
   const selected = new Map<string, PluginServer>();
   for (const { found, view } of survey(paths)) {
@@ -200,7 +169,6 @@ export function activePlugins(paths?: Paths): PluginServer[] {
   return [...selected.values()].sort((a, b) => a.server.name.localeCompare(b.server.name));
 }
 
-/** Turn a plugin on or off on this machine (`global`) or in the project (`project`). */
 export function setPluginEnabled(scope: "global" | "project", name: string, enabled: boolean, paths?: Paths): void {
   const update = <T extends { plugins?: Record<string, { enabled?: boolean }> }>(config: T): T => {
     const { [name]: _old, ...rest } = config.plugins ?? {};
@@ -211,14 +179,13 @@ export function setPluginEnabled(scope: "global" | "project", name: string, enab
   updateProjectConfig(paths, update);
 }
 
-/** Approve, on this machine, a project plugin as its folder has it now. */
+/** Approve a project plugin as its folder has it now. */
 export function approvePlugin(paths: Paths, name: string): void {
   const p = scan("project", paths).find((x) => x.name === name && !x.problem);
   if (!p) throw new Error(`no usable plugin ${name} in this project`);
   recordPluginApproval(paths.project, name, fingerprint(p, paths));
 }
 
-/** The folder of a place, made if it is not there, for the user to put plugins in. */
 export function ensurePluginRoot(scope: "global" | "project", paths?: Paths): string {
   const root = pluginRoot(scope, paths);
   if (!root) throw new Error("no project is open");
@@ -229,4 +196,3 @@ export function ensurePluginRoot(scope: "global" | "project", paths?: Paths): st
 /** Fingerprint of what a set of tool servers starts, without the per-session tokens: equal means no change. */
 export const toolsKey = (tools: { server: McpServer; pluginId?: string; revision?: string }[]): string =>
   JSON.stringify(tools.map(({ server, pluginId, revision }) => [server, pluginId, revision]));
-

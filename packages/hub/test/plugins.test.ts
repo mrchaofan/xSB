@@ -8,7 +8,7 @@ import { PluginPublication, ToolContext, type McpServer } from "@xsb/protocol";
 import type { Backend } from "../src/backend.ts";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
-import { initProject } from "../src/config.ts";
+import { initProject, pluginApprovals } from "../src/config.ts";
 import { activePlugins, approvePlugin, listPlugins, pluginRoot, setPluginEnabled } from "../src/plugins.ts";
 
 function setup(t: test.TestContext) {
@@ -67,7 +67,7 @@ test("a plugin's .mcp.json names its servers; nothing in it says where the plugi
 test("the places have one layout and differ in their folder only; a later place replaces a plugin of the same name", (t) => {
   const { paths, put } = setup(t);
   assert.equal(path.basename(pluginRoot("builtin")!), "plugins", "the app's own are beside its code");
-  assert.equal(path.relative(paths.project, pluginRoot("project", paths)!), path.join(".xsb2", "plugins"));
+  assert.equal(path.relative(paths.project, pluginRoot("project", paths)!), path.join(".xsb3", "plugins"));
   put("global", "browser");
   put("global", "search");
   put("project", "search", { search: { command: "node", args: ["./local.js"] }, extra: { command: "node", args: ["./local.js"] } }, { "local.js": "" });
@@ -103,6 +103,22 @@ test("turned off on this machine or in the project; a project plugin changed aft
   assert.ok(!active(paths).includes("render"));
 });
 
+test("a trust file that cannot be read approves nothing, whatever it approved before", (t) => {
+  const { paths, put } = setup(t);
+  put("project", "render");
+  approvePlugin(paths, "render");
+  assert.ok(active(paths).includes("render"));
+  const trust = path.join(process.env.XSB_HOME!, "trust.json");
+  for (const damaged of ["{ broken", JSON.stringify({ version: 1, approvals: [{ fingerprint: 5 }] }), JSON.stringify({ version: 9, approvals: [] })]) {
+    fs.writeFileSync(trust, damaged);
+    assert.ok(!active(paths).includes("render"), damaged);
+    assert.equal(listPlugins(paths).find((p) => p.name === "render")?.approved, false);
+    assert.deepEqual(pluginApprovals(), []);
+  }
+  assert.throws(() => approvePlugin(paths, "render"), "a damaged trust file is not overwritten");
+  assert.equal(fs.readFileSync(trust, "utf8"), JSON.stringify({ version: 9, approvals: [] }));
+});
+
 test("nothing it finds breaks it: missing folders, broken plugins and config files are skipped and told", (t) => {
   const { paths, roots, put } = setup(t);
   assert.deepEqual(listPlugins(paths).filter((v) => v.scope !== "builtin"), [], "no folders, no plugins");
@@ -124,7 +140,7 @@ test("nothing it finds breaks it: missing folders, broken plugins and config fil
   assert.deepEqual(active(paths), ["good"]);
   fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), "{ broken");
   assert.deepEqual(active(paths), ["good"], "an unreadable config file turns nothing off");
-  fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), JSON.stringify({ version: 1, approvedPlugins: 5, plugins: null }));
+  fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), JSON.stringify({ version: 1, plugins: null }));
   assert.deepEqual(active(paths), ["good"], "nor does one of the wrong shape");
   fs.rmSync(roots.global, { recursive: true, force: true });
   assert.deepEqual(active(paths), [], "a deleted folder is no plugin, and no error");
@@ -137,11 +153,11 @@ test("conversations get the active plugins in name order; only a change restarts
   const hub = new Hub(paths.project);
   const session = hub.createConversation("claude", "talk");
   const agent = hub.agent(session.agentId);
-  assert.deepEqual(hub.toolServers(agent).map((t) => t.server.name), ["alpha", "zeta"]);
+  assert.deepEqual(hub.toolServers().map((t) => t.server.name), ["alpha", "zeta"]);
   assert.match(hub.systemPromptFor(agent), /alpha\nzeta/);
   const stopped: string[] = [];
   (hub as any).backends = { stop: (id: string) => stopped.push(id) };
-  session.toolsKey = hub.toolsKeyFor(session);
+  session.binding.toolsKey = hub.toolsKeyFor(session);
   put("global", "unused", null, {});
   setPluginEnabled("global", "nothing-there", false);
   hub.applyTools();
@@ -186,9 +202,9 @@ test("only installed stdio plugins receive a publication credential, fenced at e
     },
   } };
   // Exercise the actual resume fallback and capture what the backend would give each stdio process.
-  session.save({ backendSessionId: "prior" });
+  session.note("xsb.backend.bound", { backendSessionId: "prior", backend: hub.agent(session.agentId).backend, workspace: hub.agent(session.agentId).workspace, resumed: true });
   hub.backends.for = async () => backend as unknown as Backend;
-  await session.ensureBackend();
+  await session.binding.ensure();
   assert.equal(granted.length, 2);
   assert.notEqual(granted[0], granted[1]);
   assert.equal(hub["publisher"](granted[0]), undefined);
@@ -196,7 +212,7 @@ test("only installed stdio plugins receive a publication credential, fenced at e
   hub.rotateBridge(session);
   assert.equal(hub["publisher"](granted[1]), undefined);
   session.onBackendGone(backend as unknown as Backend, "closed");
-  await session.ensureBackend();
+  await session.binding.ensure();
   const rebound = granted.at(-1)!;
   assert.deepEqual(hub["publisher"](rebound), { session, pluginId: "reports" });
   session.onBackendGone(backend as unknown as Backend, "closed");

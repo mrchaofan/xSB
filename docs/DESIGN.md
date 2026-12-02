@@ -11,7 +11,7 @@ xsb 在一个工作区中管理多个主 Agent。每个 Agent 是一个长期存
  xsb chat / send / watch ───────────────────┤  ACP v2 + 扩展
                                             ▼
                                    ┌─────────────────┐
-                                   │    Hub 守护进程   │  .xsb2/ 下的 jsonl + wal
+                                   │    Hub 守护进程   │  .xsb3/ 下的事件流 + 投影
                                    │  会话 · 邮箱 · 任务 │
                                    └────────┬────────┘
                                             │ ACP v2 + 扩展
@@ -47,7 +47,7 @@ xsb 在一个工作区中管理多个主 Agent。每个 Agent 是一个长期存
 | [@xsb/adapter](../packages/adapter) | 三方 agent 的唯一封装：`AgentAdapter` → stdio 上的 ACP | 不补能力；缺的由 Hub 统一补 |
 | [@xsb/hub](../packages/hub) | 系统的全部行为 | 不实现 agent loop；不依赖 CLI |
 | [@xsb/desktop](../packages/desktop) | 窗口里的交互（[GUI.md](GUI.md)） | 与 CLI 相同；也不依赖 CLI |
-| [@xsb/cli](../packages/cli) | 终端上的交互 | 不读写 `.xsb2/` 下的状态，一切经 ACP |
+| [@xsb/cli](../packages/cli) | 终端上的交互 | 不读写 `.xsb3/` 下的状态，一切经 ACP |
 
 约束：下层不引用上层。Hub 的守护进程是 `@xsb/hub` 自己的入口（`xsb-hub`），不经过 CLI。CLI 与 Hub 之间共享的数据形状（`AgentInfo`、`Task`）定义在 `@xsb/protocol`，因为它们是 ACP 扩展的一部分。
 
@@ -57,35 +57,40 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | - | - |
 | `hub.ts` | 组合根：Agent、会话、已连接客户端的登记，两个 socket 的生命周期 |
 | `acp-server.ts` | 对外的 ACP agent：一个已连接客户端的全部请求处理 |
-| `session.ts` | 一个会话的回合引擎：排队、运行、插话、取消，与后端会话的绑定；向台账报告输入的去向。不区分后端 |
+| `session.ts` | 一个会话的回合引擎：排队、turn 状态机、插话、用户停止，后端输出与请求归属哪个 turn；向台账报告输入的去向。不区分后端 |
+| `binding.ts` | 会话的后端绑定：恢复或新建后端会话、交接、模型设置、原生压缩，撤销与释放 |
+| `budget.ts` | 会话的上下文容量：用量与估算、续接阈值、提示预算与超长输入落盘、请求前缀（常驻指令、提示、交接） |
+| `runs.ts` / `background.ts` | 后端的 run（开始、认领、结束、插入窗口）；工具调用、终端与后台列表的来源 |
+| `feed.ts` / `composer.ts` | 会话写进对话记录、推给客户端的内容（含用户输入的待送达、已送达、已丢弃）；输入框显示的设置、命令、建议与后台工作 |
 | `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt` / `steer` / `cancel` / 每个 Agent 至多一个进程的进程池 |
-| `kernel.ts` / `hooks.ts` / `ledger.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账，以及挂载一切横切行为的 Hooks（[KERNEL.md](KERNEL.md)） |
-| `delivery.ts` / `audit.ts` | 挂在 Hooks 上的 Effector：投进会话、审计 |
-| `permissions.ts` / `elicitations.ts` | 把后端的权限请求、表单转给人 |
+| `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账（[KERNEL.md](KERNEL.md)）；裁决点的引擎（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)），观察即订阅事件流（`Hub.on`） |
+| `extensions.ts` | 进程内扩展的接口：写自己命名空间的事件、注册投影、观察、blob（[STORAGE.md](STORAGE.md) 第 5 节） |
+| `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
+| `requests.ts` | 把后端的权限请求、表单和 URL 交互转给人 |
 | `prompts.ts` | Hub 对模型说的所有文字 |
-| `state.ts` | 内存状态 = 对事件日志的折叠 |
+| `state.ts` / `projectors.ts` | 事件流与投影：一次提交一个流、事务内的簿记视图、跨会话的任务/收件箱/台账表 / 簿记投影（智能体、会话登记、会话记录、任务、收件箱、台账） |
 | `daemon.ts` | 后台进程：独占一个项目、启动、停止 |
-| `config.ts` / `paths.ts` | 两个配置文件 / `.xsb2/` 的布局 |
+| `config.ts` / `paths.ts` | 机器配置、项目配置与插件信任记录，各一份 schema（读时略去无效字段并报告，写时拒绝）/ `.xsb3/` 的布局与 manifest |
+| `transcript.ts` / `history.ts` | 会话流里的对话：事件到客户端更新的映射、大内容进出 blob、交接与任务记录读的 `transcript` 投影 / 桌面的历史分页、图片与文件列表（`files` 投影） |
 
 ## 2. 接入后端
 
 ### 2.1 配置：两个文件
 
-全局目录是当前用户在本机的 `~/.xsb2_global/`；`XSB_HOME` 只能设为非空绝对目录，并与项目数据目录分离。`config.json` 保存后端、限额和插件开关；新项目插件批准写入独立的 `trust.json`（项目路径、名称、内容指纹、批准/撤销时间），旧 `approvedPlugins` 继续兼容读取。所有配置写入者用同一个跨进程文件锁完成读改写，临时文件 fsync 后原子替换，并保留最近有效配置。损坏配置采用有效快照并提供诊断，不能重新启用原先禁用的插件；后端条目分别校验，限额联合检查预留预算小于输入预算。桌面设置页可导出/导入全局配置、插件文件、界面偏好和渠道选择，凭证、批准记录及机器生成的启动器不随备份转移。
+全局目录是当前用户在本机的 `~/.xsb2_global/`；`XSB_HOME` 只能设为非空绝对目录，并与项目数据目录分离。`config.json` 保存后端、限额和插件开关；项目插件批准写入独立的 `trust.json`（项目路径、名称、内容指纹、批准/撤销时间）。所有配置写入者用同一个跨进程文件锁完成读改写，临时文件 fsync 后原子替换，并保留最近有效配置。读取时无效字段和不认识的限额名称略去并给出诊断，写入时拒绝；损坏配置采用有效快照并提供诊断，不能重新启用原先禁用的插件；`trust.json` 损坏时视为没有任何批准，不用快照顶替；后端条目分别校验，限额联合检查预留预算小于输入预算。桌面设置页可导出/导入全局配置、插件文件、界面偏好和渠道选择，凭证、批准记录及机器生成的启动器不随备份转移。
 
 | 文件 | 字段 | 含义 |
 | - | - | - |
 | `~/.xsb2_global/config.json`（这台机器） | `backends.<名称>.command` | 启动该后端的可执行文件，按 PATH 查找 |
 | | `backends.<名称>.args` | 启动参数 |
 | | `plugins.<名称>.enabled` | 在这台机器上停用某个插件（见下） |
-| | `approvedPlugins` | 这台机器确认过的工作区插件的指纹 |
-| `<项目>/.xsb2/config.json`（这个项目） | `defaultAgent` | 普通 ACP 客户端不指定时连到哪个 Agent |
+| `<项目>/.xsb3/config.json`（这个项目） | `defaultAgent` | 普通 ACP 客户端不指定时连到哪个 Agent |
 | | `language` | Agent 的工作语言（`en` 或 `zh-CN`），见 3.4 |
 | | `plugins.<名称>.enabled` | 在这个项目里停用某个插件 |
 
-**插件（工具服务，MCP）**（[plugins.ts](../packages/hub/src/plugins.ts)）：每个插件一个文件夹，放在三个结构相同的插件文件夹里——应用自带 `<应用>/plugins/<名称>/`（在代码旁边的 `dist/plugins`，中枢按自身位置相对找到，不靠环境变量或绝对路径，不在 asar 内）、这台机器 `~/.xsb2_global/plugins/<名称>/`、项目 `.xsb2/plugins/<名称>/`。内置插件和用户添加的插件完全同构，区别只是插件文件夹在哪；后面的同名代替前面的。插件文件夹采用各智能体程序通用的结构：`.mcp.json` 按 MCP 客户端的通用写法声明工具服务（`{"mcpServers": {"<服务名>": {"command", "args", "env"}}}`，网络服务写 `{"type": "http", "url", "headers"}`；也可以省去 `mcpServers` 这一层），`README.md` 给人看；`commands/`、`agents/`、`skills/`、`hooks/` 目前不读。一个插件可以有多个服务，服务名是 `.mcp.json` 里的键（两个插件的服务同名时取后面的）。插件里不写自己的位置：以 `./` 开头的命令或参数是插件文件夹里的文件，`${CLAUDE_PLUGIN_ROOT}` 是插件文件夹（与为 Claude Code 写的插件一致），`${变量名}`、`${变量名:-默认值}` 取中枢的环境变量；命令 `node` 指应用自带的 Node。给模型的说明由服务自己在 MCP `initialize` 的 `instructions` 里给出，系统提示词只列服务名。内置的 browser 也是这样的文件夹（`.mcp.json` 启动打包出的 `./server.mjs`）。添加插件就是放入文件夹，重启桌面端或调用 `_dev.xsb/tools/apply`；中枢在启动后端时读取，按名称排序，工具与提示词不变的会话不会被重启。项目插件随项目走，要在这台机器上确认（按项目路径、名称、`.mcp.json` 以及它启动时用到的插件文件夹内文件的内容算指纹，任一改动都要重新确认；这些文件再加载的其他文件不在指纹内）后才启动。文件夹缺失或被删、`.mcp.json` 缺失或格式错误、名称不合规、配置文件损坏，都只让那个插件标为"无法使用"并跳过，不影响会话和桌面端。
+**插件（工具服务，MCP）**（[plugins.ts](../packages/hub/src/plugins.ts)）：每个插件一个文件夹，放在三个结构相同的插件文件夹里——应用自带 `<应用>/plugins/<名称>/`（在代码旁边的 `dist/plugins`，中枢按自身位置相对找到，不靠环境变量或绝对路径，不在 asar 内）、这台机器 `~/.xsb2_global/plugins/<名称>/`、项目 `.xsb3/plugins/<名称>/`。内置插件和用户添加的插件完全同构，区别只是插件文件夹在哪；后面的同名代替前面的。插件文件夹采用各智能体程序通用的结构：`.mcp.json` 按 MCP 客户端的通用写法声明工具服务（`{"mcpServers": {"<服务名>": {"command", "args", "env"}}}`，网络服务写 `{"type": "http", "url", "headers"}`；也可以省去 `mcpServers` 这一层），`README.md` 给人看；`commands/`、`agents/`、`skills/`、`hooks/` 目前不读。一个插件可以有多个服务，服务名是 `.mcp.json` 里的键（两个插件的服务同名时取后面的）。插件里不写自己的位置：以 `./` 开头的命令或参数是插件文件夹里的文件，`${CLAUDE_PLUGIN_ROOT}` 是插件文件夹（与为 Claude Code 写的插件一致），`${变量名}`、`${变量名:-默认值}` 取中枢的环境变量；命令 `node` 指应用自带的 Node。给模型的说明由服务自己在 MCP `initialize` 的 `instructions` 里给出，系统提示词只列服务名。内置的 browser 也是这样的文件夹（`.mcp.json` 启动打包出的 `./server.mjs`）。添加插件就是放入文件夹，重启桌面端或调用 `_dev.xsb/tools/apply`；中枢在启动后端时读取，按名称排序，工具与提示词不变的会话不会被重启。项目插件随项目走，要在这台机器上确认（按项目路径、名称、`.mcp.json` 以及它启动时用到的插件文件夹内文件的内容算指纹，任一改动都要重新确认；这些文件再加载的其他文件不在指纹内）后才启动。文件夹缺失或被删、`.mcp.json` 缺失或格式错误、名称不合规、配置文件损坏，都只让那个插件标为"无法使用"并跳过，不影响会话和桌面端。
 
-两个文件各有一个 `version`，只表示该文件自身的格式。后端只在全局定义，项目不能覆盖；Agent 用后端的**名称**引用它（`agents.jsonl` 的 `backend`）。两个文件都是每次使用时读取，修改后不必重启 Hub。
+两个文件各有一个 `version`，只表示该文件自身的格式。后端只在全局定义，项目不能覆盖；Agent 用后端的**名称**引用它（project 流里 `xsb.agent.created` 的 `agent.backend`）。两个文件都是每次使用时读取，修改后不必重启 Hub。
 
 #### 插件向主对话发布 Markdown
 
@@ -98,6 +103,10 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 成功时返回 `result.id`。同一主会话中的同一插件用原键和原文重试，会拿到同一 ID，重启后也有效。同键提交不同正文会报错。来源取自 Hub 已绑定的插件身份。插件发布到它所绑定的主会话。发布凭据随绑定失效。只读的 `XSB_TOOL_CONTEXT_TOKEN` 只用于查询运行状态。
 
 请求参数限于上例三个字段。正文始终作为 Markdown 展示，即使其中有形似 JSON 事件的文本。Hub 生成带版本、稳定 ID 和来源的展示记录，持久提交后推送给客户端。该接口不授予代发用户或 Agent 消息、创建 turn、标记步骤起止或调用工具的能力。历史投影沿用提交时的正文，旧 ACP 对话记录沿用原格式读取。
+
+#### 进程内扩展
+
+插件文件夹是另一个进程。要记录自己的事实、维护自己的视图、观察中枢的事件，用进程内扩展：嵌入 `@xsb/hub` 时在 `new Hub(project, { extensions })` 里给出，名字与插件同一规则，事件写在 `ext.<名称>.*`。接口与权限见 [STORAGE.md 第 5 节](STORAGE.md#5-扩展点)。
 
 ### 2.2 优先用官方 ACP 封装，只说 ACP v2
 
@@ -181,14 +190,14 @@ Hub 不知道读报错的人用什么语言，所以它不负责措辞。凡是�
 
 | # | 情形 | 结果 |
 |---|---|---|
-| 1 | 会话空闲，用户说话 | 开一轮。会话没有未结束的用户任务时，这句话成为该会话的用户任务（`Kernel.dispatchUser`） |
+| 1 | 会话空闲，用户说话 | 开一轮。会话没有未结束的用户任务时，这句话成为该会话的用户任务（`Kernel.accept`） |
 | 2 | 会话在工作，用户说话 | 立即单独发给后端，并入当前 turn（统一使用 `session/prompt`，由官方适配器优先尝试插入），不与任何输入合并，带自己的 messageId 和来源。会话有未结束的用户任务时，这句话属于它；没有时也不开新任务 |
 | 3 | 同上，但上一批 prompt 后端还没回执（后端在启动或恢复，或已交出、还没应答） | 在中枢里等这批回执，然后发出；每个会话同时只有一批 prompt 等待插入 |
 | 4 | 插话在这段工作结束前进了对话 | 属于这一轮；这一轮结束时完结的任务，结果里有它 |
-| 5 | 后端报 `idle` 时，插话还没进对话 | 这一轮就此结束，任务按这一轮完结，结果里没有它。它是下一轮的第一条：后端仍持有的由后端自己开始下一段工作，中枢不重发；后端已丢弃的，中枢用 `session/prompt` 作为新的一轮发出，并补成用户任务（`Kernel.adoptUser`） |
+| 5 | 后端报 `idle` 时，插话还没发出（被扣留，或后端以 -32800 明确未收；已发出、未回执的，这一轮等它的回执再结束） | 这一轮就此结束，它是下一轮的第一条，中枢用 `session/prompt` 发出；任务不在这一轮完结，延续到下一轮结束 |
 | 6 | 用户停止（`session/cancel`） | 先在一个事务里冻结并结束本会话的任务（停止方是用户），撤回未读输入：排队中和已交出未回执的输入不转入下一轮，未交出的记为丢弃。提交后才向后端发 `session/cancel`。已进对话的留在对话里。`session/cancel` 只停前台：后端进程保留，后端的后台工作继续。被停 turn 迟到的授权或表单请求，按其 toolCallId 所在 run 的 turn 判定并取消。停止后的新请求等后端报告旧轮 idle 再执行；撤回写入持久化状态，重启也不恢复 |
 | 7 | 后端 10 秒内不确认停止 | 关闭旧进程，下一轮以交接开新的后端会话 |
-| 8 | 一轮失败（后端出错） | 没进对话的输入记为丢弃，会话记录里追加 `_meta["dev.xsb/discarded"] = { messageId, origin, content }`（[ext.ts](../packages/protocol/src/ext.ts) 的 `Discarded`）。有已发出、未回执的输入时，关闭旧进程，在新进程恢复后端会话，保证同一输入只有一份到达模型 |
+| 8 | 一轮失败（后端出错） | 没进对话的输入都不重发。没发出的记为丢弃，会话记录里追加 `_meta["dev.xsb/discarded"] = { messageId, origin, content }`（[ext.ts](../packages/protocol/src/ext.ts) 的 `Discarded`）；已发出、未回执的记为插入未确认（`insertion_uncertain`，原因 `uncertain`），任务按“插入未确认”失败。这时后端可能仍持有那份输入，因此关闭旧进程，下一轮在新进程恢复后端会话，旧输入的迟到执行不会被算进新的一轮 |
 | 9 | 任务隐式完结（[KERNEL.md](KERNEL.md) 4） | 结果是任务交给模型起、到完结为止的完整经过，按时间顺序：智能体的每条消息全文，用户的插话全文，其他输入各一行，每次工具调用一行（名称、状态）；不含思考和工具输出，不含任务自己的说明。超过上限时，最后一条消息和用户插话保持全文，其余消息截短。`task.pre_complete` 可判为失败 |
 
 每条输入的去向记在台账里（`Ledger`，[KERNEL.md](KERNEL.md) 8）：只有 prompt 应答或可关联的插入回显算插入回执；-32800 是未插入；输出和 idle 不证明插入。
@@ -197,7 +206,7 @@ Hub 不知道读报错的人用什么语言，所以它不负责措辞。凡是�
 
 ```
 通告   agentCapabilities._meta["dev.xsb/agents"] = { version: 1 }
-选择   session/new 的 params._meta["dev.xsb/agent"] = "<agentId>"；不带则用默认 Agent
+选择   session/new 新建一个对话（params._meta["dev.xsb/backend"] 选后端），session/resume 打开已有的
 标注   SessionInfo._meta["dev.xsb/agent"]、_meta["dev.xsb/main"]
 请求   _dev.xsb/agents/list | set | migrate | delete | purge
 通知   _dev.xsb/agents/update { agent }、_dev.xsb/agents/removed { id }
@@ -230,7 +239,7 @@ Hub 不知道读报错的人用什么语言，所以它不负责措辞。凡是�
 | | 是什么 | 由谁决定 |
 | - | - | - |
 | 界面语言 | 窗口、命令输出、报错用什么语言 | 每个客户端自己：桌面应用取系统语言，CLI 取终端的 `LC_ALL` / `LC_MESSAGES` / `LANG`。没有对应文字表的语言用英文 |
-| 工作语言 | Agent 对用户说话、写交付物用什么语言 | 项目：`.xsb2/config.json` 的 `language` |
+| 工作语言 | Agent 对用户说话、写交付物用什么语言 | 项目：`.xsb3/config.json` 的 `language` |
 
 ```
 声明   clientCapabilities._meta["dev.xsb/language"] = "zh-CN"
@@ -259,40 +268,36 @@ turn、插话和停止的规范见 [turn 生命周期契约](TURN-LIFECYCLE.md)�
 
 ## 5. 存储
 
-项目数据在 `.xsb2/` 下，业务状态由 JSONL 事件日志重放得到；运行时先恢复 WAL，再读取当前存储代（[state.ts](../packages/hub/src/state.ts)）：
+项目数据在 `.xsb3/` 下（设计见 [STORAGE.md](STORAGE.md)）：只有一种持久化，即只追加的事件流；其余状态都是投影，启动时由流（和可删的投影快照）重建（[state.ts](../packages/hub/src/state.ts)、[projectors.ts](../packages/hub/src/projectors.ts)）。旧的 `.xsb3/` 不读、不迁、不删。
 
 ```
-.xsb2/
+.xsb3/
+  manifest.json                     项目 ID、当前位置和先前位置、requires（读者必须理解的特性）
   config.json                       项目设置（机器设置在 ~/.xsb2_global/config.json）
-  project.json                      稳定项目 ID、当前位置和先前位置
-  conversations/agents.jsonl …      初始日志的逻辑名称：agents、sessions、tasks、mailbox、ledger
-  conversations/current.json       原子发布的逻辑日志 → 存储代文件映射
-  conversations/generations/<代>/   完整有效状态快照，后续事件追加在本代日志中
-  conversations/cleanup.json        可重试的永久清理计划
-  audit.jsonl                       审计：Kernel 的事件、否决、死信；只写不读
-  wal.jsonl                         预写日志
+  streams/project.jsonl             智能体与会话的登记、改名、归档、删除
+  streams/sessions/<sid>.jsonl      一个会话里发生的一切：输入、任务、台账、turn、run、绑定、用量、边界、后端更新
+  projections/<name>@<v>/…          投影快照（缓存，可整目录删除）
+  blobs/<sha256>                    图片、超长输入、交接原文；事件里只放哈希
   agents/<id>/instructions.md       这个 Agent 是谁、怎么工作（可手改）
-  agents/<id>/sessions/<sid>.jsonl  会话记录（`session/resume` 带 `replayFrom` 时回放）
-  agents/<id>/scratch/              它的草稿和中间文件
-  agents/<id>/context/              按内容引用的交接与大内容
   desktop/outbox.json               桌面客户端按 messageId 保存的发件箱
-  run/                              锁、pid、socket、日志
+  run/                              锁、pid、socket、日志、audit.jsonl（否决的审计：只写不读）
 ```
 
-- 单文件的修改就是追加一行；崩溃留下的半行在下次打开时丢弃。
-- 任一写入失败后 Store 拒绝继续修改，Hub 撤销执行入口并退出；恢复必须使用新实例并重建内存状态。
-- 累计新增记录超过 64 MiB 时，Hub 在提交间隙将有效状态写入新存储代，所有文件落盘后用一个清单原子发布，再清理旧日志。去重账本保留；audit 超过 16 MiB 轮转并保留旧文件。正文不重写，图片和分页的偏移引用保持稳定。
-- Agent workspace 路径按项目相对、数据目录相对、外部绝对三类保存；旧格式路径兼容读取。项目移动保持会话和项目身份、解析旧文件链接，并以交接建立新 cwd 的后端会话。桌面草稿与侧栏状态按项目 ID 索引并迁移原来的路径键。
-- 跨文件的修改走 WAL（[store.ts](../packages/store/src/store.ts)）：先把整组记录写进 `wal.jsonl` 并落盘，再逐个追加（每条带事务标记），最后写 commit。重启时对没有 commit 的事务补写缺失的记录。例如"用户停止"是一个事务：任务冻结、确认原邮件、撤回输入的台账，要么全有要么全无。
+- **一次提交是一行**：一行里可以有多个事件，一次 write 加 fsync；崩溃留下的半行在下次打开时截掉，等于没发生。原子性靠单行，没有 WAL。命令在 `State.atomic` 里攒下事件，结束时每个流提交一次；事务内，台账、任务、收件箱、会话记录这些簿记投影已经反映本事务说过的事件。
+- 每个命令只写一个流。确实要写两个流的（新建会话、删除会话、改后端），先写会话流，再写 project 流；project 没登记的会话流被忽略，下次启动删除（`State.prune`）。清理已删除的会话时 project 先忘掉它，再删它的流、快照和目录。
+- 任一提交失败后 State 拒绝继续写入，Hub 撤销执行入口并退出；下次启动由流重建。
+- `requires` 有不认识的项时项目以只读方式打开：读取（列表、历史、图片、文件）照常，所有写命令在 ACP 入口统一以 `read_only` 拒绝（[acp-server.ts](../packages/hub/src/acp-server.ts)）。
+- Agent workspace 路径按项目相对、数据目录相对、外部绝对三类保存。项目移动保持会话和项目身份、解析旧文件链接，并以交接建立新 cwd 的后端会话；复制出的项目在打开时取得新的项目 ID。桌面草稿与侧栏状态按项目 ID 索引。
 - 邮件只在持久化结算中消费，任务结束与邮件 ack 一起提交。重启不重放：未插入的输入记为丢弃或插入未确认，已插入输入按执行结果未知结算。
-- **也可以让它不接着做。** 停止 Hub 的一方可以留下一个标记（`run/abandon`，`stopHub(paths, true)`）：下一次启动的 Hub 看到它，就把没做完的一切放弃再开始（[kernel.ts](../packages/hub/src/kernel.ts) 的 `abandon`），标记随即删除。放弃是一个事务：未确认的邮件全部确认掉，没结束的任务记为 `interrupted`（停止方是用户）。不唤醒任何会话，因为那本身就是一轮，会把用户不想继续的事又做起来。标记是留给下一个 Hub 的，不是对当前这个的请求，所以不管当前这个怎么结束（包括被直接杀掉）都算数。桌面应用在用户确认"仍然退出"时用它（GUI.md）；`xsb hub stop` 不用，仍是下次接着做。
+- **也可以让它不接着做。** 停止 Hub 的一方可以留下一个标记（`run/abandon`，`stopHub(paths, true)`）：下一次启动的 Hub 看到它，就把没做完的一切放弃再开始（[kernel.ts](../packages/hub/src/kernel.ts) 的 `restart`），标记随即删除。放弃按会话各是一次提交：未确认的邮件全部确认掉，没结束的任务记为 `interrupted`（停止方是用户）。不唤醒任何会话，因为那本身就是一轮，会把用户不想继续的事又做起来。标记是留给下一个 Hub 的，不是对当前这个的请求，所以不管当前这个怎么结束（包括被直接杀掉）都算数。桌面应用在用户确认"仍然退出"时用它（GUI.md）；`xsb hub stop` 不用，仍是下次接着做。
 - 一个项目只有一个 Hub，因为 Hub 是这个项目日志的唯一写入者、Agent 进程的持有者、两个 socket 的监听者：两个 Hub 会各写各的日志、把同一封邮件跑两遍、互相抢走 socket。单例由内核保证，不靠文件内容：Hub 在运行期间持有 `run/hub.lock` 上的文件锁（[lock.ts](../packages/hub/src/lock.ts)），进程不管怎么结束（包括被强杀、断电）锁都随之释放，所以没有"残留的锁"要判断，也没有接管的竞争。同时启动的第二个 Hub 拿不到锁，在碰到 socket 和日志之前就退出。`run/hub.json` 只说明持锁的是谁（pid、启动时间），只在锁被持有时才作数：Hub 被强杀后它会留下，里面的 pid 可能已经是别的程序，`xsb hub status` / `stop` 不会把它当成 Hub。Node 没有自己的 `flock`，标准库里够得着的文件锁只有 SQLite 的：对一个空数据库开独占事务（`node:sqlite`），POSIX 上是 fcntl 锁，Windows 上是 LockFileEx。
 
 ## 6. 已验证与未验证
 
 `npm test`（各库有自己的测试）：
 
-- `@xsb/store`：在事务的每一步模拟崩溃，恢复后全有或全无，恢复可重复执行。
+- `@xsb/store`：流的单行提交、末行写坏截断、分段与倒序读取；投影的重放、快照与作废、上抬函数、订阅。
+- `@xsb/hub`，storage：写入一批事件后重启，从流重放与从快照恢复的投影都与重启前相同；末行写坏截断；只读模式下读取照常、写命令被拒；中断的创建与清理在下次启动收尾。
 - `@xsb/hub`，Kernel 单测（不起任何进程）：统一收口、裁决链否决与 fail-closed、投递去向（插话、轮次、丢弃）、隐式完结与 `task.pre_complete`、用户停止与确认后落账、台账的推进、观察者的隔离与死信、重启不重放、放弃。
 - `@xsb/hub`，turns / stop / elicitations 与端到端（真实 Hub、真实 socket，后端用脚本化的 mock ACP v2 agent，分立即插入与扣住两种）：一个会话至多一个有效 turn、用户插话并入当前 turn、串行插入回执、停止撤回未读输入并保留后端进程、旧 turn 迟到的授权与表单请求被取消、失败后在新进程恢复且不重复输入、上下文边界与交接、重启后状态重建与历史回放、五种后端错误码、经 `@xsb/adapter` 封装的三方 agent。
 - `@xsb/cli`：真实的后台 Hub，经 ACP v2。按需启动、开关参数解析、退出码、同一项目拒绝第二个 Hub、停止后状态保留。
@@ -306,9 +311,9 @@ turn、插话和停止的规范见 [turn 生命周期契约](TURN-LIFECYCLE.md)�
 ## 7. 已知取舍
 
 - Hub 对后端不提供 `fs/*` 和 `terminal/*`，Agent 用自己的文件和命令工具。
-- 项目的工作语言定下后不随客户端变化；换语言要手改 `.xsb2/config.json`，并重启 Agent 才对已有会话生效。用户直接写的说明不翻译，写的是什么语言就是什么语言。
+- 项目的工作语言定下后不随客户端变化；换语言要手改 `.xsb3/config.json`，并重启 Agent 才对已有会话生效。用户直接写的说明不翻译，写的是什么语言就是什么语言。
 - CLI 的语言取自终端的环境变量，可能与系统语言不同（不少终端固定为 `en_US.UTF-8`）。
-- Agent 默认都在项目目录（`.xsb2/` 的父目录）里工作，能直接用用户放在项目里的材料，也互相看得见对方的改动。草稿和中间文件放在自己的 `agents/<id>/scratch/`，会话记录由 Hub 写进 `.xsb2/`，与工作目录无关。对外 `session/new` 的 `cwd` 不改变 Agent 的工作目录。
+- Agent 默认都在项目目录（`.xsb3/` 的父目录）里工作，能直接用用户放在项目里的材料，也互相看得见对方的改动。草稿和中间文件放在自己的 `agents/<id>/scratch/`，会话记录由 Hub 写进 `.xsb3/`，与工作目录无关。对外 `session/new` 的 `cwd` 不改变 Agent 的工作目录。
 - Hub 面向本机单用户：能连上 socket 的客户端可以操作任何会话。
 - 后端扣住的消息（codex）要等它当前的工作结束才进入；用户的话也一样，只是排在扣着的其余消息之前。
 - 删除 Agent 不删除它的目录和会话记录；同名重建会接上原来的主会话。

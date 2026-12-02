@@ -1,10 +1,42 @@
 import path from "node:path";
-import { Discarded, History, OriginExt, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
-import type { ContentBlock, FileChange, HistoryImage, OriginMeta, SessionUpdate } from "@xsb/protocol";
+import { Discarded, History, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import type { ContentBlock, FileChange, HistoryImage, SessionUpdate } from "@xsb/protocol";
+import type { Projector } from "@xsb/store";
 import type { Hub } from "./hub.ts";
 import type { LiveSession } from "./session.ts";
-import type { Store } from "@xsb/store";
-import { Paths } from "./paths.ts";
+import { sessionStream as stream } from "./state.ts";
+import type { State } from "./state.ts";
+import { unstash, updateOf } from "./transcript.ts";
+
+/**
+ * A history cursor and an image reference name an event by its place in the session stream: the commit's seq and the
+ * event's index in it, as one number. A cursor `before` a place excludes it and all after it.
+ */
+const PER_COMMIT = 2 ** 20;
+export const position = (seq: number, index: number): number => seq * PER_COMMIT + index;
+
+/** The updates of a session from the newest, each with its place. */
+function* backward(state: State, sessionId: string, before = Infinity): Generator<{ offset: number; update: SessionUpdate }> {
+  for (const { event, at, index } of state.eventsBackward(stream(sessionId), Math.floor(before / PER_COMMIT) + 1)) {
+    const offset = position(at.seq, index);
+    const update = offset < before ? updateOf(event) : undefined;
+    if (update) yield { offset, update };
+  }
+}
+
+/** Where a client that has read nothing yet subscribes: later updates arrive live, older ones by page. */
+export function historyEnd(state: State, sessionId: string): number | null {
+  const seq = state.streams.seq(stream(sessionId));
+  return seq ? position(seq + 1, 0) : null;
+}
+
+/** Every update of a session from the oldest, with what its blobs hold: a client replaying the conversation. */
+export function* replay(state: State, sessionId: string): Generator<SessionUpdate> {
+  for (const { event } of state.events(stream(sessionId))) {
+    const update = updateOf(event);
+    if (update) yield unstash(update, state.blobs);
+  }
+}
 
 /** Codex image generation can report a local savedPath alongside its inline image or file id. */
 function savedOutput(output: unknown): string | undefined {
@@ -41,18 +73,15 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
     }
     if (update.content !== undefined) {
       const changes = fileChanges(update.content);
-      const terminals = Array.isArray(update.content)
-        ? update.content.filter(b => b?.type === "terminal" && typeof b.terminalId === "string")
-        : [];
+      const terminals = Array.isArray(update.content) ? update.content.filter(b => b?.type === "terminal" && typeof b.terminalId === "string") : [];
       view.content = update.content === null ? null : [...terminals, ...(changes.length ? [{ type: "diff", changes }] : [])];
     }
     return view;
   }
   // Shown live; history pages leave them out (historyPage).
   if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") return update;
-  if (update.sessionUpdate === "state_update" || update.sessionUpdate === "agent_thought_chunk") {
-    return update.sessionUpdate === "agent_thought_chunk" ? { sessionUpdate: update.sessionUpdate, _meta: update._meta } : update;
-  }
+  if (update.sessionUpdate === "state_update") return update;
+  if (update.sessionUpdate === "agent_thought_chunk") return { sessionUpdate: update.sessionUpdate, _meta: update._meta };
 }
 
 type FileCall = {
@@ -63,91 +92,63 @@ type FileCall = {
   savedPath?: string | null;
   completedAt?: { ts: string; order: number };
 };
-type ToolEvent = Omit<FileCall, "completedAt"> & { id: string; ts: string; order: number };
-type SessionFiles = { bytes: number; calls: Map<string, FileCall> };
-const bySession = new WeakMap<LiveSession, SessionFiles>();
 
-/** Read only the transcript tail since the last request. Keep file metadata in memory,
- * never patch text, terminal output or inline image data. The transcript remains authoritative.
- */
-function sessionFiles(session: LiveSession, store: Store) {
-  const file = Paths.transcript(session.agentId, session.id);
-  const size = store.bytes(file);
-  let cache = bySession.get(session);
-  if (!cache || size < cache.bytes) {
-    cache = { bytes: 0, calls: new Map() };
-    bySession.set(session, cache);
-  }
-  if (size === cache.bytes) return cache.calls.values();
-  const tail: ToolEvent[] = [];
-  for (const { record, offset } of store.readBackwardEntries(file, size)) {
-    if (offset < cache.bytes) break;
-    const u = record.update;
-    if ((u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update") || typeof u.toolCallId !== "string") continue;
-    if (u.status === undefined && u.name === undefined && u.rawInput === undefined && u.content === undefined && u.rawOutput === undefined) continue;
-    tail.push({
-      id: u.toolCallId, status: u.status, name: u.name,
-      input: u.rawInput === undefined ? undefined : fileEditInput(u.rawInput) ?? null,
-      changes: u.content === undefined ? undefined : fileChanges(u.content),
-      savedPath: u.rawOutput === undefined ? undefined : savedOutput(u.rawOutput) ?? null,
-      ts: record.ts ?? "", order: record.toolOrder ?? offset,
-    });
-  }
-  for (const event of tail.reverse()) {
-    const call: FileCall = cache.calls.get(event.id) ?? {};
-    if (event.status !== undefined && event.status !== call.status) {
-      call.status = event.status;
-      call.completedAt = event.status === "completed" ? { ts: event.ts, order: event.order } : undefined;
+/** File metadata of each tool call, never text, terminal output or inline image data. */
+export const FILES: Projector<{ calls: Record<string, FileCall> }> = {
+  name: "files",
+  version: 1,
+  types: ["acp.update"],
+  init: () => ({ calls: {} }),
+  apply({ calls }, event, at) {
+    const u = updateOf(event) as any;
+    if ((u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update") || typeof u.toolCallId !== "string") return;
+    const call = calls[u.toolCallId] ?? {};
+    if (u.status !== undefined && u.status !== call.status) {
+      call.status = u.status;
+      if (u.status === "completed") call.completedAt = { ts: at.ts, order: at.seq };
+      else delete call.completedAt;
     }
-    if (event.name !== undefined) call.name = event.name;
-    if (event.input !== undefined) call.input = event.input;
-    if (event.changes !== undefined) call.changes = event.changes;
-    if (event.savedPath !== undefined) call.savedPath = event.savedPath;
-    cache.calls.set(event.id, call);
-  }
-  cache.bytes = size;
-  return cache.calls.values();
-}
+    if (u.name !== undefined) call.name = u.name;
+    if (u.rawInput !== undefined) call.input = fileEditInput(u.rawInput) ?? null;
+    if (u.content !== undefined) call.changes = fileChanges(u.content);
+    if (u.rawOutput !== undefined) call.savedPath = savedOutput(u.rawOutput) ?? null;
+    calls[u.toolCallId] = call;
+  },
+};
 
-export function historyFiles(hub: Hub, session: LiveSession) {
-  const completed: { ts: string; order: number; agentId: string; changes?: FileChange[]; savedPath?: string | null }[] = [];
-  for (const call of sessionFiles(session, hub.state.store)) {
-    if (!call.completedAt) continue;
+/** The files a conversation's completed tool calls left in its workspace, in the order they were last written. */
+export function historyFiles(hub: Hub, session: LiveSession): { files: { path: string }[] } {
+  const completed = Object.values(hub.state.view(session.stream, FILES).calls).flatMap((call) => {
     const savedPath = call.savedPath ?? (call.changes?.length ? undefined : fileEditPath(call.name, call.input));
-    if (call.changes?.length || savedPath)
-      completed.push({ ...call.completedAt, agentId: session.agentId, changes: call.changes, savedPath });
-  }
-  completed.sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
-  const files = new Map<string, string>();
-  for (const { changes, savedPath, agentId } of completed) {
-    const workspace = hub.agent(agentId).workspace;
-    const resolve = (target: string) => hub.paths.resolveStored(path.resolve(workspace, target));
+    return call.completedAt && (call.changes?.length || savedPath) ? [{ ...call.completedAt, changes: call.changes, savedPath }] : [];
+  }).sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
+  const workspace = hub.agent(session.agentId).workspace;
+  const resolve = (target: string) => hub.paths.resolveStored(path.resolve(workspace, target));
+  const files = new Set<string>();
+  for (const { changes, savedPath } of completed) {
     for (const change of changes ?? []) {
-      const file = resolve(change.path);
       if (change.operation === "move") files.delete(resolve(change.oldPath));
-      if (change.operation === "delete") files.delete(file);
-      else files.set(file, agentId);
+      if (change.operation === "delete") files.delete(resolve(change.path));
+      else files.add(resolve(change.path));
     }
-    if (savedPath) files.set(resolve(savedPath), agentId);
+    if (savedPath) files.add(resolve(savedPath));
   }
-  return { files: [...files].map(([path, agentId]) => ({ path, agentId })) };
+  return { files: [...files].map((file) => ({ path: file })) };
 }
 
 /** Page by logical turns. An owned run can start and produce output before its input receipt arrives. */
-export function historyPage(store: Store, agentId: string, sessionId: string, before?: number, turns = 10) {
+export function historyPage(state: State, sessionId: string, before?: number, turns = 10) {
   const reversed: SessionUpdate[] = [];
   const owners = new Set<string>();
   const turnsWithEntries = new Set<string>();
   let first: { offset: number; length: number } | undefined;
-  for (const { offset, record } of store.readBackwardEntries(Paths.transcript(agentId, sessionId), before)) {
-    const update = historyUpdate(record.update, sessionId, offset);
+  for (const { offset, update: raw } of backward(state, sessionId, before)) {
+    const update = historyUpdate(raw, sessionId, offset);
     // Plans that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
     if (!update || update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") continue;
     const input = update.sessionUpdate === "user_message_chunk";
-    const origin = input ? update._meta?.[OriginExt.key] as OriginMeta | undefined : undefined;
     const turn = historyTurn(update);
-    // Old transcripts only marked steered inputs. All blocks of an opening message share one key.
-    const owner = turn ? `turn:${turn.id}` : input && !origin?.steered ? `input:${update.messageId}` : undefined;
+    const owner = turn && `turn:${turn.id}`;
     if (turn?.record === "entry") turnsWithEntries.add(turn.id);
     // A turn whose input was model-only can still have visible output. Empty runs don't fill a page.
     const runStarted = turn?.record === "run" && turnsWithEntries.has(turn.id);
@@ -158,16 +159,16 @@ export function historyPage(store: Store, agentId: string, sessionId: string, be
       owners.add(owner);
     }
     reversed.push(update);
-    // Hold intervening records until their side of the boundary is known. This keeps queued acceptance
-    // and unrelated tool updates in chronological order, even with several runs or inputs per turn.
+    // Intervening records wait until their side of the boundary is known, so they stay in order across runs and inputs.
     if (owner && owners.has(owner)) first = { offset, length: reversed.length };
   }
   return { updates: reversed.reverse(), cursor: null };
 }
 
-export function historyImage(store: Store, agentId: string, ref: HistoryImage): ContentBlock {
+export function historyImage(state: State, ref: HistoryImage): ContentBlock {
   if (!Number.isSafeInteger(ref.offset) || ref.offset < 0 || !Number.isSafeInteger(ref.index) || ref.index < -1) throw RpcError.invalidParams("invalid image reference");
-  const update = store.readAt(Paths.transcript(agentId, ref.sessionId), ref.offset)?.update;
+  const event = state.event(stream(ref.sessionId), Math.floor(ref.offset / PER_COMMIT), ref.offset % PER_COMMIT);
+  const update = event && unstash(updateOf(event), state.blobs);
   const view = update && userVisibleUpdate(update);
   const original = update?._meta?.[Discarded.key] as Discarded | undefined;
   const discarded = view?._meta?.[Discarded.key] as Discarded | undefined;

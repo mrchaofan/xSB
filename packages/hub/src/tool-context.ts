@@ -14,21 +14,21 @@ export function contextServer(server: McpServer, socket: string, token: string):
   ] };
 }
 
-/** Tools may observe runtime turns, but cannot enqueue mail or invoke team tools. */
+/** Tools may observe runtime turns, but cannot enqueue mail. */
 export function serveToolContext(hub: Hub, conn: Connection, lookup: (token: string) => ContextOwner | undefined): void {
   let owner: ContextOwner | undefined;
   let token = "";
   let unsubscribe: (() => void) | undefined;
   const state = (): ToolContextState => {
-    if (hub.stopping || !owner || lookup(token) !== owner || !hub.state.agents.has(owner.session.agentId)) throw RpcError.invalidParams("tool context credential revoked or not attached");
+    if (hub.stopping || !owner || lookup(token) !== owner || !hub.state.agent(owner.session.agentId)) throw RpcError.invalidParams("tool context credential revoked or not attached");
     return owner.session.toolContext();
   };
   conn.onRequest(ToolContext.attach, (p) => {
     token = p.token; owner = lookup(token);
     const initial = state();
     unsubscribe?.();
-    unsubscribe = hub.kernel.hooks.on("acp.turn_changed", ({ sessionId }) => {
-      if (sessionId !== owner?.session.id || conn.isClosed) return;
+    unsubscribe = hub.on("live.turn.changed", ({ stream }) => {
+      if (stream !== owner?.session.stream || conn.isClosed) return;
       try { conn.notify(ToolContext.changed, state()); } catch { conn.close(); }
     });
     void conn.closed.then(() => unsubscribe?.());

@@ -10,7 +10,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { F, State } from "../src/state.ts";
+import { State, sessionStream } from "../src/state.ts";
+import { records } from "./fixtures.ts";
 import { Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
 import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
@@ -20,7 +21,6 @@ import { USER } from "../src/kernel.ts";
 import { randomUUID } from "node:crypto";
 import type { LiveSession } from "../src/session.ts";
 import { Paths } from "../src/paths.ts";
-import { loadProjectConfig, saveProjectConfig } from "../src/config.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { ToolContext } from "@xsb/protocol";
@@ -68,8 +68,6 @@ let permissionAsked = 0;
 /** What the test's client answers to a permission request; the first option when unset. */
 let permissionChoice: string | undefined;
 const removed: string[] = [];
-/** Agents that said they wait for the user (`ask_user`), with their question. */
-const asks: string[] = [];
 
 /**
  * A client of the hub over ACP v2. `turn` sends a prompt and resolves with how the work it went into ended: the
@@ -117,7 +115,6 @@ async function connect(): Promise<Client> {
     }
   });
   conn.onNotification(Agents.removed, ({ id }) => removed.push(id));
-  conn.onNotification(Agents.asks, ({ agentId, question }) => asks.push(`${agentId}: ${question}`));
   conn.onRequest("session/request_permission", (p) => {
     permissionAsked++;
     return { outcome: { outcome: "selected", optionId: permissionChoice ?? p.options[0].optionId } };
@@ -129,7 +126,7 @@ async function connect(): Promise<Client> {
 const received = (agentId: string): { text: string; origin: any }[] => {
   const messages = new Map<string, { text: string; origin: any }>();
   for (const session of hub.state.sessions.values()) if (session.agentId === agentId) {
-    for (const { update } of hub.state.store.read(Paths.transcript(agentId, session.id))) {
+    for (const { update } of records(hub.state, session.id)) {
       if (update?.sessionUpdate !== "user_message_chunk") continue;
       const id = update.messageId, block = update.content.text ?? "";
       const message = messages.get(id);
@@ -144,7 +141,7 @@ const received = (agentId: string): { text: string; origin: any }[] => {
 const answered = (agentId: string): string =>
   [...hub.state.sessions.values()]
     .filter((s) => s.agentId === agentId)
-    .flatMap((s) => hub.state.store.read(Paths.transcript(agentId, s.id)))
+    .flatMap((s) => records(hub.state, s.id))
     .map((r: any) => r.update)
     .filter((u: any) => u?.sessionUpdate === "agent_message_chunk")
     .map((u: any) => u.content.text)
@@ -184,14 +181,15 @@ const idle = (agentId: string) => until("agent idle",() => !hub.mainSession(agen
 
 /** Read the history file exactly as the backend was told to find it. */
 async function readOfferedHistory(session: LiveSession, offer: string): Promise<string> {
-  const file = offer.match(/(?<![\w.\/\\-])\.xsb2[/\\]agents[/\\]([\w-]+)[/\\]context[/\\][\da-f]{64}\.txt/);
+  const file = offer.match(/(?<![\w.\/\\-])\.xsb3[/\\]blobs[/\\][\da-f]{64}/);
   assert.ok(file, "the backend receives a workspace-relative path to its historical record");
-  assert.equal(file[1], session.agentId);
   const before = said.get(session.id)?.length ?? 0;
   await prompt(session.id, `!readFile ${file[0]}`);
   return said.get(session.id)!.slice(before);
 }
 
+/** The conversation a backend switch made, checked again after a restart. */
+let migratedId = "";
 const root = await create(), a = root.id;
 await prompt(a,"hello");
 assert.match(said.get(a)!, /echo: hello/);
@@ -250,7 +248,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   }
   await prompt(empty.id, "!say ON-STEERABLE");
   assert.match(said.get(empty.id)!, /ON-STEERABLE/);
-  const marks = (sid: string, agentId: string) => hub.state.store.read(Paths.transcript(agentId, sid)).map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
+  const marks = (sid: string, agentId: string) => records(hub.state, sid).map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
   assert.deepEqual(marks(empty.id, empty.agentId), [], "nothing to hand over: no boundary");
 
   const talked = await create("mock");
@@ -269,31 +267,48 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await running;
   await idle(talked.agentId);
   await assert.rejects(conn.request(Agents.migrate, { agentId: talked.agentId, backend: "no-such-backend" }), /backend/);
+  const coat = path.join(project, "coat.txt");
+  await prompt(talked.id, `!update ${JSON.stringify({ sessionUpdate: "tool_call", toolCallId: "edit-coat", title: "Write coat.txt", kind: "edit", status: "completed",
+    content: [{ type: "diff", changes: [{ operation: "add", path: coat }] }] })}`);
   const { agent: moved } = await conn.request(Agents.migrate, { agentId: talked.agentId, backend: "steerable" });
   assert.equal(moved.backend, "steerable");
   assert.ok(!moved.conversed, "no records yet: its own backend can still change");
   const next = moved.mainSessionId;
   assert.deepEqual(marks(next, moved.id), ["migrated"]);
+  const migrated = hub.session(next);
+  const record = Paths.blobFile(migrated.rec.migratedFrom!.ref);
   await prompt(next, "!echo");
   const offer = said.get(next)!;
-  assert.match(offer, /continues an earlier one/, "told with the first message");
-  assert.doesNotMatch(offer, /previous_conversation|read_context|REMEMBER-THE-RED-COAT/);
-  const migrated = hub.session(next);
-  assert.equal(migrated.rec.migratedFrom?.pending, false, "file handoff confirmed by its insertion receipt");
-  assert.match(await readOfferedHistory(migrated, offer), /REMEMBER-THE-RED-COAT/);
+  assert.match(offer, /\[xsb\] The user switched from the conversation "[^"]+" on the agent program "mock" to this agent program, "steerable"[^]*not a message from the user/,
+    "handed over with the first message");
+  assert.match(offer, /<xsb-handoff>[^]*OPEN-CONVERSATION[^]*REMEMBER-THE-RED-COAT[^]*<\/xsb-handoff>/, "the latest turns, as they were");
+  assert.ok(offer.includes(`The whole earlier conversation, oldest first, is in ${record}.`), "and where the whole record is");
+  assert.match(offer, /Files the earlier conversation changed in the workspace:\W+- coat\.txt/);
+  assert.match(await readOfferedHistory(migrated, offer.slice(offer.indexOf(record))), /REMEMBER-THE-RED-COAT/);
+  assert.equal(migrated.rec.contextHandoffPending, undefined, "given once: its insertion receipt settles it");
   const before = said.get(next)!.length;
   await prompt(next, "!echo");
-  assert.doesNotMatch(said.get(next)!.slice(before), /continues an earlier one/);
+  assert.doesNotMatch(said.get(next)!.slice(before), /switched from the conversation|xsb-handoff/, "not with the second");
 
-  // Older versions cleared pending after delivering the name of the former MCP tool.
-  migrated.save({ migratedFrom: { ...migrated.rec.migratedFrom!, pending: undefined } });
+  // A new backend process resumes the backend session, which has it already.
   hub.backends.stop(moved.id);
-  const beforeUpgrade = said.get(next)!.length;
+  const beforeRebind = said.get(next)!.length;
   await prompt(next, "!echo");
-  const upgraded = said.get(next)!.slice(beforeUpgrade);
-  assert.equal(migrated.rec.migratedFrom?.pending, false);
-  assert.match(await readOfferedHistory(migrated, upgraded), /REMEMBER-THE-RED-COAT/);
+  assert.doesNotMatch(said.get(next)!.slice(beforeRebind), /switched from the conversation|xsb-handoff/);
+  migratedId = next;
   assert.equal(hub.agent(talked.agentId).backend, "mock", "the old conversation stays as it was");
+
+  // Moved again, the record keeps the earliest conversation in front; a clear before the first message tells nothing.
+  await prompt(next, "!say SECOND-HOME");
+  await idle(moved.id);
+  const { agent: third } = await conn.request(Agents.migrate, { agentId: moved.id, backend: "mock" });
+  const again = hub.session(third.mainSessionId);
+  const whole = hub.state.blobs.get(again.rec.migratedFrom!.ref)!.toString("utf8");
+  assert.ok(whole.indexOf("REMEMBER-THE-RED-COAT") >= 0 && whole.indexOf("REMEMBER-THE-RED-COAT") < whole.indexOf("SECOND-HOME"), "the earliest first");
+  await conn.request(Boundaries.clear, { sessionId: again.id });
+  assert.equal(again.rec.contextHandoffPending, undefined);
+  await prompt(again.id, "!echo");
+  assert.doesNotMatch(said.get(again.id)!, /switched from the conversation|xsb-handoff|SECOND-HOME/, "a cleared context is told nothing");
   console.log("ok backend switch: in place without records, a new conversation with them");
 }
 // The desktop archive and ordinary ACP clients share identity, history and availability.
@@ -353,7 +368,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.equal(hub.agent(session.agentId).avatar, undefined, "invalid rename changes nothing else");
   assert.equal((await conn.request<{ agents: AgentInfo[] }>(Agents.list)).agents.find(a => a.id === session.agentId)?.name, agent.name);
   assert.equal((await conn.request<{ sessions: { sessionId: string; title: string }[] }>("session/list", {})).sessions.find(s => s.sessionId === session.id)?.title, agent.name);
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.equal(replay.sessions.get(session.id)?.title, agent.name);
   assert.equal(replay.sessions.get(session.id)?.titleEdited, true);
   const empty = await create("mock");
@@ -381,7 +396,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.ok(again >= second, "the latest message moves its conversation first");
   await conn.request(Agents.set, { agentId: newer.agentId, title: "Renamed later" });
   assert.equal(info(newer.agentId).promptedAt, second, "renaming is no message");
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.equal(replay.sessions.get(older.id)?.promptedAt, again);
   console.log("ok conversations ordered by the user's last message");
 }
@@ -443,7 +458,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
 {
   const session = await create("bare");
   await prompt(session.id,"hi");
-  assert.match(said.get(session.id)!,/Each conversation has one effective execution turn/);
+  assert.match(said.get(session.id)!,/A conversation runs at most one turn at a time/);
   said.set(session.id,"");
   await prompt(session.id,"again");
   assert.equal(said.get(session.id),"echo: again\n");
@@ -484,7 +499,8 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.deepEqual(seen.filter((l) => l.startsWith("out")).sort(), ["out ONE", "out TWO"]);
   // None of them was ever queued: the ledger has them seen, and never "queued".
   for (const id of ["mine-1", "mine-2", "mine-3"]) await until(`${id} inserted`, () => hub.state.ledger.get(id)?.state === "inserted");
-  const ledger = hub.state.store.read(F.ledger).map((r: any) => r.entry).filter((e: any) => e.messageId.startsWith("mine-"));
+  const ledger = [...hub.state.sessions.keys()].flatMap((id) => [...hub.state.events(sessionStream(id))])
+    .flatMap(({ event }) => event.type === "xsb.ledger.marked" ? [(event.data as any).entry] : []).filter((e: any) => e.messageId.startsWith("mine-"));
   assert.ok(!ledger.some((e: any) => e.state === "queued"), "the user's word is never queued");
   // An agent has one conversation: another client's new session of it is that one. A client that did not opt in is not
   // sent its own input, as in plain ACP.
@@ -507,17 +523,17 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await until("the image named", () => /echo: look \| \[An image \(image\/png\) was attached here; you cannot see images\.\] \| <resource_link/.test(said.get(blind)!));
   // What was sent is what the transcript keeps, whatever the backend could read.
   // b's one conversation has more before: the last input is this one.
-  const kept = hub.state.store.read(Paths.transcript(hub.session(blind).agentId, blind)).map((r: any) => r.update).filter((u: any) => u.sessionUpdate === "user_message_chunk").slice(-3);
+  const kept = records(hub.state, blind).map((r: any) => r.update).filter((u: any) => u.sessionUpdate === "user_message_chunk").slice(-3);
   assert.deepEqual(kept.map((u: any) => u.content.type), ["text", "image", "resource_link"]);
   assert.equal(new Set(kept.map((u: any) => u.messageId)).size, 1);
   console.log("ok 21 images and files in input");
 }
 
-const addr = (s: LiveSession) => ({ agentId: s.agentId, sessionId: s.id });
 /** Queues a user task behind whatever the conversation is doing, as a prompt from another client would. */
 const queueUser = (to: LiveSession, text: string): { task: Task; messageId: string } => {
   const messageId = randomUUID();
-  return { task: hub.kernel.dispatchUser(addr(to), [{ type: "text", text }], messageId), messageId };
+  void hub.delivery.fromUser(to, [{ type: "text", text }], { kind: "user", messageId }).catch(() => {});
+  return { task: hub.kernel.openTask(to.id)!, messageId };
 };
 // 37. User stop withdraws the accepted backlog on every backend; new work is a separate turn.
 {
@@ -568,7 +584,7 @@ const queueUser = (to: LiveSession, text: string): { task: Task; messageId: stri
   for (const backend of ["mock", "steerable"]) {
     const session = await create(backend), agentId=session.agentId, sessionId=session.id;
     const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
-    const boundaries = () => hub.state.store.read(Paths.transcript(agentId, sessionId))
+    const boundaries = () => records(hub.state, sessionId)
       .map((r: any) => r.update._meta?.[Boundaries.key]).filter(Boolean);
     const boundaryCount = boundaries().length;
     let backendId: string | undefined, bridgeToken: string | undefined;
@@ -693,8 +709,8 @@ let refusedId: string;
   const session = hub.session(refusedId);
   await prompt(session.id, "!say KEEP-THIS-DECISION");
   hub.backends.stop(session.agentId);
-  session.save({ backendSessionId: undefined, renew: true });
-  await session.ensureBackend();
+  session.note("xsb.backend.released", { reason: "renewed", renew: true });
+  await session.binding.ensure();
   assert.ok(session.rec.contextHandoffPending);
   const pending = session.rec.contextHandoffPending;
   await hub.shutdown(); conn.close();
@@ -712,6 +728,11 @@ let refusedId: string;
   assert.ok(history.turns.some((turn: { reply: string }) => turn.reply.includes("KEEP-THIS-DECISION")));
   assert.equal(hub.session(resumed).rec.contextHandoffPending, undefined);
   console.log("ok 43 pending handoffs and selected model survive restart");
+  // A migration handoff given before the restart is not given again after it.
+  await conn.request("session/resume", { sessionId: migratedId });
+  const beforeMigrated = said.get(migratedId)!.length;
+  await prompt(migratedId, "!echo");
+  assert.doesNotMatch(said.get(migratedId)!.slice(beforeMigrated), /switched from the conversation|xsb-handoff/, "nor after a restart");
 }
 // A long conversation is renewed only past 80% of the window its backend reported, and a restart renews nothing:
 // the window is kept with the usage, and one a record lacks is learned from the first response, not guessed.
@@ -722,7 +743,8 @@ for (const window of [true, false]) {
   assert.equal(session.rec.renew, undefined, "600K of a 1M window is no renewal");
   assert.equal(session.rec.contextSize, 1_000_000);
   const backendId = session.rec.backendSessionId;
-  if (!window) session.save({ contextSize: undefined });
+  // A window the backend never reported: what a model change leaves.
+  if (!window) session.note("xsb.config.selected", { selected: session.rec.selectedConfig ?? {}, model: { used: session.rec.used } });
   await hub.shutdown(); conn.close();
   hub = new Hub(project); await hub.start(); conn = await connect();
   await conn.request("session/resume", { sessionId: session.id });
@@ -730,15 +752,15 @@ for (const window of [true, false]) {
   const rec = hub.session(session.id).rec;
   assert.equal(rec.backendSessionId, backendId, "the first turn after a restart goes on in the same backend session");
   assert.equal(rec.renew, undefined);
-  const kinds = hub.state.store.read(Paths.transcript(session.agentId, session.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const kinds = records(hub.state, session.id).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
   assert.deepEqual(kinds, [], "no boundary");
 }
 console.log("ok renewal needs a reported window, and a restart renews nothing");
 // Past the limit, the backend compacts the conversation in its own session before the next input; a new backend
 // session with a handoff only when that fails. A refusal as too long is compacted the same way, then given again.
 {
-  const kinds = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
-  const shown = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).map((r: any) => JSON.stringify(r.update)).join("\n");
+  const kinds = (s: LiveSession) => records(hub.state, s.id).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const shown = (s: LiveSession) => records(hub.state, s.id).map((r: any) => JSON.stringify(r.update)).join("\n");
   for (const [backend, compacts] of [["compacting", true], ["compact-fails", false]] as const) {
     const session = await create(backend);
     await prompt(session.id, "!usage 850000\n!say LONG");
@@ -754,7 +776,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
     if (compacts) {
       assert.equal(rec.backendSessionId, backendId, "compaction keeps the backend session");
       assert.deepEqual(kinds(session), ["compacted"]);
-      assert.equal(hub.session(session.id).composerState().used !== undefined && hub.session(session.id).composerState().used! < 100000, true);
+      assert.equal(hub.session(session.id).feed.controls().used !== undefined && hub.session(session.id).feed.controls().used! < 100000, true);
     } else {
       assert.notEqual(rec.backendSessionId, backendId, "a failed compaction goes on in a new backend session");
       assert.deepEqual(kinds(session), ["renewed"]);
@@ -779,7 +801,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(hub.session(sessionId).rec.backendFresh, true);
   await conn.request("session/set_config_option", { sessionId, configId: "model", type: "id", value: "x" });
   assert.equal(hub.session(sessionId).rec.selectedConfig?.model, "x");
-  const boundaries = () => hub.state.store.read(Paths.transcript(agentId, sessionId))
+  const boundaries = () => records(hub.state, sessionId)
     .map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
   hub.backends.stop(agentId);
   await prompt(sessionId, "!say USED\n!model");
@@ -798,21 +820,21 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
 // 43c. A setting the backend no longer offers is dropped; it does not undo a resume that worked.
 {
   const s = hub.session(a);
-  s.save({ selectedConfig: { ...s.rec.selectedConfig, effort: "extreme" } });
+  s.note("xsb.config.selected", { selected: { ...s.rec.selectedConfig, effort: "extreme" } });
   const before = s.rec.backendSessionId;
-  const boundaries = hub.state.store.read(Paths.transcript(s.agentId, a)).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length;
+  const boundaries = records(hub.state, a).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length;
   hub.backends.stop(s.agentId);
   await prompt(a, "!say AFTER-UPDATE");
   assert.equal(hub.session(a).rec.backendSessionId, before);
   assert.equal(hub.session(a).rec.selectedConfig?.effort, undefined);
-  assert.equal(hub.state.store.read(Paths.transcript(s.agentId, a)).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length, boundaries);
+  assert.equal(records(hub.state, a).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length, boundaries);
   console.log("ok 43c a lost setting does not break the resume");
 }
 
 // 44. A stop keeps the backend process: tools attached in the stopped turn stay attached, the next turn runs on it.
 {
   const session = await create("mock"),sessionId=session.id;
-  await session.ensureBackend();
+  await session.binding.ensure();
   const originalId = session.rec.backendSessionId, oldToken = session.bridgeToken;
   const scoped = hub.withToolContext({ type: "stdio", name: "browser", command: "browser" }, session);
   assert.ok(scoped.type === "stdio");
@@ -841,7 +863,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   const running = prompt(session.id, "!sleep 2500\n!say USER-WORK");
   await until("running turn for queue controls", () => session.current?.inserted);
   const one = queueUser(session, "!say FIRST-QUEUE");
-  const queueView = (id: string) => hub.state.store.read(Paths.transcript(session.agentId, session.id))
+  const queueView = (id: string) => records(hub.state, session.id)
     .map(r => r.update?._meta?.[MessageDelivery.key]).filter(v => v?.messageId === id).at(-1);
   await until("first input being sent", () => queueView(one.messageId)?.state === "sending");
   const two = queueUser(session, "!say MUST-NOT-SEND");
@@ -850,7 +872,8 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(queueView(one.messageId)?.canCancel, false);
   await assert.rejects(conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: one.messageId }), /no longer queued/);
   await conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: two.messageId });
-  await until("queued cancellation committed", () => hub.state.tasks.get(two.task.id)?.status === "cancelled");
+  await until("queued cancellation committed", () => hub.state.ledger.get(two.messageId)?.state === "discarded_unseen");
+  assert.equal(hub.state.tasks.get(two.task.id)?.status, "running", "taking back more of the running task leaves the task alone");
   await running;
   await until("first queued input inserted", () => hub.state.ledger.get(one.messageId)?.state === "inserted");
   await idle(session.agentId);
@@ -880,7 +903,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.deepEqual(page.plans, [items("in_progress")], "an attaching client is given the current plans");
   assert.ok(!page.updates.some((u: any) => u.sessionUpdate.startsWith("plan_")), "replaced plans are not history");
   // They are saved: after a restart the resumed backend session still shows them.
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.deepEqual(replay.sessions.get(session.id)?.plans, session.rec.plans);
   live.length = 0;
   await conn.request(Boundaries.clear, { sessionId: session.id });

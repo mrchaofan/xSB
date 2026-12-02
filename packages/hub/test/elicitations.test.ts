@@ -8,8 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection, History, Question, RunExt, SessionControls, TurnExt } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
-import { Paths } from "../src/paths.ts";
-import { ops } from "../src/state.ts";
+import { records, tear } from "./fixtures.ts";
 
 const form = { message: "Choose storage", requestedSchema: {
   type: "object", properties: { question_0: { type: "string", oneOf: [{ const: "sqlite", title: "SQLite" }, { const: "pg", title: "Postgres" }] } }, required: ["question_0"],
@@ -36,64 +35,47 @@ async function setup(t: any, backend = "claude", extraArgs: string[] = []) {
   return { hub, client, session, updates, send: (prompt: string) => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] }) };
 }
 
-test("restart scans legacy form history once and closes only outstanding cards", async t => {
+test("restart closes only outstanding form cards, once", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-index-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const before = new Hub(dir);
-  const legacy = before.createConversation(), indexed = before.createConversation();
+  const session = before.createConversation();
   before.createConversation();
-  const archived = { ...legacy.rec, id: "historical", main: false, openForms: undefined };
-  before.state.commit([ops.putSession(archived)]);
-  const card = (q: Question) => ({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } });
   const outstanding: Question = { id: "pending", state: "open", source: "acp", turnId: "t", delivery: "async",
     questions: [{ question: "Which?", kind: "text" }] };
   const answered: Question = { ...outstanding, id: "answered" };
-  legacy.save({ openForms: undefined });
-  for (const session of [legacy, indexed]) before.state.atomic(() => {
-    session.emit(card(outstanding));
-    session.emit(card(answered));
-    session.emit(card({ ...answered, state: "answered", answers: ["A"] }));
-    session.save({ title: "A conversation" });
+  before.state.atomic(() => {
+    for (const q of [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }]) (before.requests as any).record(session, q);
+    session.note("xsb.title.set", { title: "A conversation" });
   });
-  assert.deepEqual(indexed.rec.openForms, [outstanding]);
-  before.state.compact();
+  assert.deepEqual(session.rec.openForms, [outstanding]);
   await before.shutdown();
 
   for (let start = 0; start < 2; start++) {
     const hub = new Hub(dir);
-    const store = hub.state.store;
-    const fullReads = t.mock.method(store, "read");
-    const scans = t.mock.method(store, "readBackwardEntries");
-    const snapshots = t.mock.method(store, "compact");
     try {
       await hub.start();
-      assert.deepEqual(fullReads.mock.calls.filter(call => call.arguments[0].includes("/sessions/")), []);
-      assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), start === 0 ? [Paths.transcript(legacy.agentId, legacy.id)] : []);
-      assert.equal(snapshots.mock.callCount(), start === 0 ? 1 : 0);
-      assert.equal(hub.state.sessions.get(archived.id)?.createdAt, archived.createdAt);
-      for (const session of [legacy, indexed]) {
-        assert.deepEqual(hub.session(session.id).rec.openForms, []);
-        const history = store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
-        assert.deepEqual(history, [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }, { ...outstanding, state: "cancelled" }]);
-      }
+      assert.deepEqual(hub.session(session.id).rec.openForms, []);
+      const history = records(hub.state, session.id).flatMap(row => row.update._meta?.[Question.key] ?? []);
+      assert.deepEqual(history, [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }, { ...outstanding, state: "cancelled" }]);
     } finally { await hub.shutdown(); }
   }
 });
 
-test("a crash between the form index and its cancellation record settles the card exactly once", async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-wal-"));
+test("a torn write of a form's cancellation settles the card exactly once", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-torn-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hub = new Hub(dir);
   const session = hub.createConversation();
   const q: Question = { id: "original", turnId: "ended", source: "acp", state: "open", questions: [] };
-  session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } });
-  hub.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted cancellation"); };
-  assert.throws(() => hub.elicitations.restart(), /interrupted cancellation/);
+  (hub.requests as any).record(session, q);
+  tear(hub.state, "interrupted cancellation");
+  assert.throws(() => hub.requests.restart(), /interrupted cancellation/);
   const restarted = new Hub(dir);
   try {
     await restarted.start();
     assert.deepEqual(restarted.session(session.id).rec.openForms, []);
-    const questions = restarted.state.store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
+    const questions = records(restarted.state, session.id).flatMap(row => row.update._meta?.[Question.key] ?? []);
     assert.deepEqual(questions, [q, { ...q, state: "cancelled" }]);
   } finally { await restarted.shutdown(); }
 });
@@ -124,6 +106,29 @@ test("an approval settled by another attached client withdraws the original card
   await until(() => signal!.aborted && !session.busy);
   // The client can receive the result after the Hub has settled the turn.
   await until(() => updates.some(u => u.content?.text?.includes("perm: selected yes")));
+});
+
+test("closing the session withdraws its permission request from that client; another attached client answers", async t => {
+  const { hub, client, session, send } = await setup(t);
+  const socket = net.connect(hub.paths.socket("acp"));
+  await new Promise(r => socket.once("connect", r));
+  const other = new Connection(socket, socket);
+  t.after(() => other.close());
+  const seen: any[] = [];
+  other.onNotification("session/update", p => seen.push(p.update));
+  await other.request("initialize", { protocolVersion: 2, info: { name: "approver", version: "0" } });
+  await other.request(History.page, { sessionId: session.id });
+  let signal: AbortSignal | undefined, choose: (() => void) | undefined;
+  client.onRequest("session/request_permission", (_, ctx) => { signal = ctx.signal; return new Promise(() => {}); });
+  other.onRequest("session/request_permission", p => new Promise<PermissionResponse>(resolve => {
+    choose = () => resolve({ outcome: { outcome: "selected", optionId: p.options[0].optionId } });
+  }));
+  await send("!perm");
+  await until(() => signal && choose);
+  await client.request("session/close", { sessionId: session.id });
+  await until(() => signal!.aborted);
+  choose!();
+  await until(() => seen.some(u => u.content?.text?.includes("perm: selected yes")));
 });
 
 for (const backend of ["claude", "codex"]) test(`${backend} questions return on their ACP request and keep the same turn`, async t => {
@@ -183,10 +188,6 @@ test("the backend receives no built-in ask server and retired answers expire", a
 
   const answer = { questionId: "retired", answers: ["Old answer"] };
   await assert.rejects(client.request("_dev.xsb/questions/answer", { sessionId: session.id, answer }), e => (e as { code: number }).code === -32601);
-  for (const stale of [answer, null]) {
-    await assert.rejects(client.request("session/prompt", { sessionId: session.id, prompt: [{ type: "text", text: "Old answer" }],
-      _meta: { "dev.xsb/answer": stale } }), /expired/);
-  }
   assert.equal(session.current, undefined);
 });
 
@@ -303,7 +304,7 @@ test("background work asks for permission after its turn ended, outside any turn
   answer({ outcome: { outcome: "selected", optionId: "yes" } });
   await until(() => toolText(updates, "bg perm:"));
   assert.equal(toolText(updates, "bg perm:"), "bg perm: selected yes");
-  await until(() => !session.composerState().background?.length);
+  await until(() => !session.feed.controls().background?.length);
   assert.equal(session.current, undefined, "answering does not start or claim a turn");
   assert.equal(session.toolContext().turns.length, 1);
 });
@@ -344,55 +345,55 @@ test("a background request ends with the backend binding that asked", async t =>
 test("the user stops one listed background item through the backend's tool_call/cancel", async t => {
   const { client, session, updates, send } = await setup(t);
   await send("!bgtool 100000 none\n!bgtool 100000 none");
-  await until(() => !session.busy && session.composerState().background?.length === 2);
-  const [first, second] = session.composerState().background!;
+  await until(() => !session.busy && session.feed.controls().background?.length === 2);
+  const [first, second] = session.feed.controls().background!;
   assert.equal(first.type, "tool_call");
   assert.equal(first.title, "Background build");
   assert.equal(first.cancellable, true);
   assert.ok(Date.parse(first.since!) <= Date.now());
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
-  await until(() => session.composerState().background?.length === 1);
-  assert.equal(session.composerState().background![0].id, second.id, "the rest of the list keeps running");
+  await until(() => session.feed.controls().background?.length === 1);
+  assert.equal(session.feed.controls().background![0].id, second.id, "the rest of the list keeps running");
   assert.ok(updates.some(u => u.sessionUpdate === "tool_call_update" && u.toolCallId === first.id && u.status === "cancelled"));
   // Stopping again what has ended is no error: there is nothing left to stop.
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: second.type, id: second.id });
-  await until(() => !session.composerState().background?.length);
+  await until(() => !session.feed.controls().background?.length);
 });
 
 test("background work that ended without the backend saying so leaves the list when the user stops it", async t => {
   const { client, session, send } = await setup(t);
   await send("!bgtool 50 silent");
-  await until(() => !session.busy && session.composerState().background?.length === 1);
-  const [item] = session.composerState().background!;
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
+  const [item] = session.feed.controls().background!;
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(session.composerState().background?.length, 1, "the backend never reported its end");
+  assert.equal(session.feed.controls().background?.length, 1, "the backend never reported its end");
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
-  assert.deepEqual(session.composerState().background, [], "the backend no longer runs it: it is over");
+  assert.deepEqual(session.feed.controls().background, [], "the backend no longer runs it: it is over");
 });
 
 test("a user stop leaves the backend's background work running and stoppable", async t => {
   const { client, session, send } = await setup(t);
   await send("!bgtool 100000 none");
-  await until(() => !session.busy && session.composerState().background?.length === 1);
-  const backend = (session as any).backend;
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
+  const backend = session.binding.backend;
   const stopped = send("!sleep 5000");
   await until(() => session.busy);
   client.notify("session/cancel", { sessionId: session.id });
   await stopped;
   await until(() => !session.busy);
-  assert.equal((session as any).backend, backend, "the stop kept the backend process");
-  const [item] = session.composerState().background!;
+  assert.equal(session.binding.backend, backend, "the stop kept the backend process");
+  const [item] = session.feed.controls().background!;
   assert.equal(item?.cancellable, true, "its background work goes on, and can still be stopped alone");
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
-  await until(() => !session.composerState().background?.length);
+  await until(() => !session.feed.controls().background?.length);
 });
 
 test("background work leaves the list when the Hub closes the backend that ran it", async t => {
   const { session, send } = await setup(t);
   await send("!bgtool 100000 none");
-  await until(() => !session.busy && session.composerState().background?.length === 1);
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
   session.clear();
-  assert.equal((session as any).backend, undefined, "clearing context closed the backend");
-  assert.deepEqual(session.composerState().background, [], "nothing unreachable stays listed as stoppable");
+  assert.equal(session.binding.backend, undefined, "clearing context closed the backend");
+  assert.deepEqual(session.feed.controls().background, [], "nothing unreachable stays listed as stoppable");
 });

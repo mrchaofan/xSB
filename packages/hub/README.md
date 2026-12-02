@@ -8,7 +8,7 @@
 | `history.ts` | 历史分页（不含已被替换的待办清单更新）与文件列表 |
 | `kernel.ts`、`delivery.ts` | 输入投递、因果图、停止和待办清理 |
 
-全局后端定义位于 `~/.xsb2_global/config.json`，可通过 `XSB_HOME` 指定目录。项目配置位于 `.xsb2/config.json`。新编排的索引写入 `.xsb2/conversations/`。桌面的文件列表由会话日志中成功的 ACP v2 文件变更生成。
+全局后端定义位于 `~/.xsb2_global/config.json`，可通过 `XSB_HOME` 指定目录。项目配置位于 `.xsb3/config.json`。状态是 `.xsb3/streams/` 下的事件流和由它们折叠出的投影（docs/STORAGE.md）。桌面的文件列表由会话流中成功的 ACP v2 文件变更折叠而来（`files` 投影）。
 
 运行 `npm test -w @xsb/hub` 可验证调度器、turn、停止、内核及真实 ACP/MCP 进程。会话约定见[会话与待办清单](../../docs/SESSIONS.md)。
 

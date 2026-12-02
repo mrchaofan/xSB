@@ -28,9 +28,8 @@ function setup(t: test.TestContext) {
 /** A conversation plus a workspace file produced during it. */
 function conversation(hub: Hub, paths: Paths, name: string) {
   const session = hub.createConversation("claude", name);
-  const transcript = path.join(paths.dir, Paths.transcript(session.agentId, session.id));
-  fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  fs.writeFileSync(transcript, "x".repeat(1000));
+  session.feed.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(1000) } });
+  const transcript = path.join(paths.streams, "sessions", `${session.id}.jsonl`);
   const file = path.join(paths.project, `${name}.png`);
   fs.writeFileSync(file, "y".repeat(500));
   return { session, transcript, file };
@@ -51,6 +50,7 @@ test("a deleted conversation leaves the list at once; cleaning up removes its fi
   assert.equal(freed.conversations, 1);
   assert.ok(freed.bytes >= 1000, `freed ${freed.bytes} bytes`);
   assert.ok(!fs.existsSync(paths.agentDir(gone.session.agentId)));
+  assert.ok(!fs.existsSync(gone.transcript), "its stream goes");
   assert.ok(fs.existsSync(gone.file), "the produced file belongs to the workspace");
   assert.ok(fs.existsSync(kept.transcript) && fs.existsSync(kept.file), "the other conversation is untouched");
   assert.deepEqual(hub.purgeDeleted(), { conversations: 0, bytes: 0 }, "a second cleanup has nothing left");
@@ -60,8 +60,9 @@ test("a deleted conversation leaves the list at once; cleaning up removes its fi
   assert.deepEqual([...again.state.agents.values()].map((a) => a.name), ["kept"]);
   assert.ok(!again.state.sessions.has(gone.session.id));
   assert.ok(fs.existsSync(gone.file));
-  const log = fs.readFileSync(again.state.store.filePath("conversations/agents.jsonl"), "utf8");
-  assert.ok(!log.includes(gone.session.agentId), "the log is compacted, not just appended to");
+  hub.state.close();
+  const snapshots = fs.readdirSync(paths.projections, { recursive: true }).map(String);
+  assert.ok(!snapshots.some((file) => file.includes(gone.session.id)), "and so do the snapshots of its views");
 });
 
 test("deleting a conversation that is working stops it first, then deletes it", async (t) => {

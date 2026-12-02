@@ -52,6 +52,8 @@ export class Connection {
   readonly closed: Promise<void>;
   isClosed = false;
   trace?: (direction: "in" | "out", message: unknown) => void;
+  /** Told the id of each request sent, as it is sent: in the sender's async context. */
+  onRequestSent?: (id: number) => void;
 
   private output: Writable;
   private nextId = 1;
@@ -92,10 +94,10 @@ export class Connection {
    * notification the protocol spoken has for that (`cancel.notify`). The request stays open: what the peer
    * answers to a cancelled request is still its answer.
    */
-  request<T = any>(method: string, params?: unknown, cancel?: { signal: AbortSignal; notify: string }, onId?: (id: number) => void): Promise<T> {
+  request<T = any>(method: string, params?: unknown, cancel?: { signal: AbortSignal; notify: string }): Promise<T> {
     if (this.isClosed) return Promise.reject(new RpcError(CONNECTION_CLOSED, `${this.name}: connection closed`));
     const id = this.nextId++;
-    onId?.(id);
+    this.onRequestSent?.(id);
     const answer = new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.send({ jsonrpc: "2.0", id, method, params });

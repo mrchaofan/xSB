@@ -1,12 +1,7 @@
 /**
- * A lock on a file that the kernel holds for a process: taken in one step, and
- * gone the moment its holder is, however that ends. Nothing is left behind to
- * be judged stale, so there is no process id to probe and no lock to take over.
- *
- * Node has no flock of its own. The one file lock its standard library
- * reaches is SQLite's: an exclusive transaction on a database locks its file
- * (fcntl locks on POSIX, LockFileEx on Windows). The database stays empty; it
- * is the lock, and nothing else.
+ * A file lock the OS holds for a process: gone the moment its holder is, so nothing is left to be judged stale. Node
+ * has no flock; the one file lock its standard library reaches is SQLite's exclusive transaction (fcntl on POSIX,
+ * LockFileEx on Windows) on an empty database that is the lock and nothing else.
  */
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -18,10 +13,7 @@ const sqlite = (): typeof import("node:sqlite") => require("node:sqlite");
 /** SQLite's "the file is locked by another connection". */
 const isBusy = (e: unknown): boolean => (e as { errcode?: number }).errcode === 5;
 
-/**
- * Take the lock, waiting up to `waitMs` for it: a look at it (`isLocked`) holds it off for a moment, a holder that
- * is on its way out for a little longer. Answers how to give it back, or null when another process still holds it.
- */
+/** Waits up to `waitMs`. Answers how to give it back, or null when another process still holds it. */
 export function lockFile(file: string, waitMs: number): (() => void) | null {
   const db = new (sqlite().DatabaseSync)(file, { timeout: waitMs });
   try {
@@ -34,7 +26,6 @@ export function lockFile(file: string, waitMs: number): (() => void) | null {
   }
 }
 
-/** Whether a process holds the lock right now. */
 export function isLocked(file: string): boolean {
   if (!fs.existsSync(file)) return false;
   const db = new (sqlite().DatabaseSync)(file, { timeout: 0, readOnly: true });

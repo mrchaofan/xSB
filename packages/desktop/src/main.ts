@@ -20,7 +20,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
 import { AppWindow } from "./app-window.ts";
-import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguageSetting, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
+import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguage, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
 import { explain, languageOf, reasonOf } from "@xsb/protocol";
 import type { Answer, Language } from "@xsb/protocol";
 import { BadAddress } from "./address.ts";
@@ -92,7 +92,6 @@ const TEXT: Record<Language, Words> = {
         cancelled: { title: `${name}’s task was cancelled`, body: detail },
         interrupted: { title: `${name}’s task was interrupted`, body: detail },
         failed: { title: `${name}: something failed`, body: detail },
-        confirm: { title: `${name} needs your decision`, body: detail },
         permission: { title: `${name} asks for permission`, body: detail },
         question: { title: `${name} has a question for you`, body: detail },
         background: { title: `${name}’s background work finished`, body: detail },
@@ -105,7 +104,7 @@ const TEXT: Record<Language, Words> = {
     }),
     menu: { settings: "Settings…", file: "File", newWindow: "New Workspace", openFolder: "Open Folder…", openRecent: "Open Recent", clearRecent: "Clear Recently Opened",
       noRecent: "No Recent Folders", closeTabOrWindow: "Close Tab or Window", edit: "Edit", view: "View", window: "Window", help: "Help", reload: "Reload", devTools: "Developer Tools" },
-    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations in a .xsb2 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
+    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations in a .xsb3 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
   },
   "zh-CN": {
     locate: (command) => `选择 ${command} 程序`,
@@ -119,7 +118,6 @@ const TEXT: Record<Language, Words> = {
         cancelled: { title: `${name}的任务已取消`, body: detail },
         interrupted: { title: `${name}的任务已中断`, body: detail },
         failed: { title: `${name}：有工作失败了`, body: detail },
-        confirm: { title: `${name}需要你确认`, body: detail },
         permission: { title: `${name}请求授权`, body: detail },
         question: { title: `${name}有问题想问你`, body: detail },
         background: { title: `${name}的后台任务已结束`, body: detail },
@@ -132,7 +130,7 @@ const TEXT: Record<Language, Words> = {
     }),
     menu: { settings: "设置…", file: "文件", newWindow: "新建工作区", openFolder: "打开文件夹…", openRecent: "打开最近的工作区", clearRecent: "清除最近打开记录",
       noRecent: "没有最近打开的工作区", closeTabOrWindow: "关闭标签页或窗口", edit: "编辑", view: "视图", window: "窗口", help: "帮助", reload: "重新加载", devTools: "开发者工具" },
-    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb2 目录，保存会话：\n${folder}`, create: "设为工作区", cancel: "取消" }),
+    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb3 目录，保存会话：\n${folder}`, create: "设为工作区", cancel: "取消" }),
   },
 };
 
@@ -569,7 +567,7 @@ function answerOf(given: unknown): Answer {
   if (!Array.isArray(a.answers) || !a.answers.every((v) => v === null || text(v) || (Array.isArray(v) && v.every(text)))) throw Error("Invalid form answers");
   return { questionId: a.questionId, answers: a.answers };
 }
-const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","history","send","resend","cancelMessage","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
+const WORKSPACE_CALLS = new Set(["composerState","setComposerOption","newSession","renameConversation","setAutoArchive","setConversationArchived","setAvatar","setBackend","conversationFiles","refreshArtifact","history","send","cancelMessage","migrate","deleteConversation","cleanUp","cancel","cancelBackground","clear","permit"]);
 
 ipcMain.on("xsb:language", (event) => {
   event.returnValue = language();
@@ -711,10 +709,10 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return limitSettings();
     case "setLimit":
       return setLimit(args[0] ?? null, args[1], args[2]);
-    // The workspace's working language (.xsb2/config.json).
+    // The workspace's working language (.xsb3/config.json).
     case "projectLanguage":
       if (!workspace) throw new Error("this window has no workspace open");
-      return projectLanguageSetting(workspace.paths) ?? null;
+      return projectLanguage(workspace.paths) ?? null;
     case "setProjectLanguage":
       if (!workspace) throw new Error("this window has no workspace open");
       return setProjectLanguage(workspace.paths, args[0]);
@@ -744,7 +742,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
   // A message's id is the workspace's to choose: the renderer sends content, or names an entry to send again.
   if (method === "answerQuestion" || method === "send" && args[4] !== undefined) return workspace.answerQuestion(args[0], answerOf(method === "send" ? args[4] : args[1]));
   if (method === "send") return workspace.send(args[0], args[1]);
-  if (["resend", "cancelMessage"].includes(method) && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("resend takes an agent and an entry");
+  if (method === "cancelMessage" && (typeof args[0] !== "string" || typeof args[1] !== "string")) throw new Error("cancelMessage takes an agent and an entry");
   if (method === "cancelBackground" && args.slice(0, 3).some(arg => typeof arg !== "string")) throw new Error("cancelBackground takes an agent, a type and an id");
   if (WORKSPACE_CALLS.has(method)) return (workspace as any)[method](...args);
   throw new Error(`unknown method ${method}`);

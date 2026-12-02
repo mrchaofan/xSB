@@ -16,7 +16,7 @@ import path from "node:path";
 import { findProject, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
-import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, Redelivered, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
@@ -36,7 +36,7 @@ type Emit = (event: Event) => void;
  * What the user is told of even when they are not looking (main.ts makes it a notification of the system):
  * the work they set going is over, or went wrong, or waits for them. `detail` is in the words it came in.
  */
-export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "confirm" | "permission" | "question" | "background"; detail: string; entryId?: string };
+export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "permission" | "question" | "background"; detail: string; entryId?: string };
 type Notify = (notice: Notice) => void;
 type Tool = Extract<Entry, { kind: "tool" }>;
 
@@ -152,9 +152,6 @@ export class Workspace {
     });
     conn.onNotification(Agents.removed, (p) => this.onAgentRemoved(p.id));
     conn.onNotification(Tasks.update, (p) => this.onTask(p.task));
-    conn.onNotification(Agents.asks, (p) => {
-      this.notify({ agentId: p.agentId, kind: "confirm", detail: p.question });
-    });
     conn.onRequest("session/request_permission", (p, ctx) => this.onPermission(p, ctx.signal));
     conn.onRequest("elicitation/create", (p: ElicitationRequest, ctx) => p.mode === "url"
       ? interactions.url?.(p, ctx.signal) ?? { action: "decline" }
@@ -710,18 +707,8 @@ export class Workspace {
       const id = `${sessionId}:${discarded.messageId}`;
       const prior = this.inputEntry(agentId, id);
       this.pending.delete(discarded.messageId);
-      if (discarded.resentAs) return prior && this.put(agentId, { ...prior, owed: false, resentAs: discarded.resentAs });
       return this.put(agentId, { id, kind: "input", origin: prior?.origin ?? discarded.origin, content: prior?.content?.length ? prior.content : discarded.content,
-        pending: false, unsent: false, discarded: true, reason: discarded.reason ?? prior?.reason ?? "stopped", detail: discarded.detail ?? prior?.detail, owed: !!discarded.owed });
-    }
-    const redelivered = info?.[Redelivered.key] as Redelivered | undefined;
-    if (redelivered) {
-      // Owed messages went to the model in front of a later one: the model has them now.
-      for (const messageId of redelivered.messageIds) {
-        const prior = this.inputEntry(agentId, `${sessionId}:${messageId}`);
-        if (prior) this.put(agentId, { ...prior, owed: false, redelivered: true });
-      }
-      return;
+        pending: false, unsent: false, discarded: true, reason: discarded.reason ?? prior?.reason ?? "stopped", detail: discarded.detail ?? prior?.detail });
     }
     const failed = info?.[TurnFailure.key] as { turnId?: string; message: string; data?: unknown } | undefined;
     if (failed) {
@@ -814,10 +801,9 @@ export class Workspace {
    * at once; the hub sends it back under the same id when it has become part
    * of a turn, and that entry takes the place of this one.
    */
-  async send(agentId: string, content: Content, again?: { messageId?: string; resendOf?: string }): Promise<void> {
+  async send(agentId: string, content: Content): Promise<void> {
     const agent = this.agents.get(agentId)!;
-    // One id for the message, kept until xsb has it: sent again under it, it is never a second copy (the hub knows it).
-    const messageId = again?.messageId ?? `m_${randomUUID()}`;
+    const messageId = `m_${randomUUID()}`;
     let sessionId: string;
     try {
       sessionId = await this.session(agent);
@@ -830,33 +816,16 @@ export class Workspace {
     const id = `${sessionId}:${messageId}`;
     this.drop(agentId, `unsent:${messageId}`);
     this.pending.add(messageId);
-    this.outbox(agentId, messageId, content, again?.resendOf);
+    this.outbox(agentId, messageId, content);
     this.put(agentId, { id, kind: "input", origin: { kind: "user" }, content, pending: true });
     // Answered once it is in the conversation. Once xsb has it (`Accepted`), the transcript says what becomes of it:
-    // in the conversation, or discarded and why (and whether it is owed to the model with the next message).
-    await this.conn.request("session/prompt", { sessionId, prompt: content, _meta: { [OriginExt.key]: { messageId, ...(again?.resendOf ? { resendOf: again.resendOf } : {}) } } }).catch((e) => {
+    // in the conversation, or discarded and why.
+    await this.conn.request("session/prompt", { sessionId, prompt: content, _meta: { [OriginExt.key]: { messageId } } }).catch((e) => {
       if (!this.pending.delete(messageId)) return;
-      // xsb did not take it, or its answer was lost: shown as not delivered, to be sent again under the same id.
+      // xsb did not take it, or its answer was lost: shown as not delivered.
       const prior = this.inputEntry(agentId, id);
       this.put(agentId, { id, kind: "input", origin: prior?.origin ?? { kind: "user" }, content: prior?.content ?? content, discarded: true, unsent: true, reason: "failed", detail: this.why(e) });
     });
-  }
-
-  /**
-   * Send again a message the model did not see. One xsb never had goes again under its own id; one it discarded goes
-   * as a message of its own that names it (`resendOf`), so that it is no longer owed and never reaches the model twice.
-   */
-  async resend(agentId: string, entryId: string): Promise<void> {
-    const entry = this.inputEntry(agentId, entryId);
-    if (!entry?.discarded || entry.origin.kind !== "user" || entry.redelivered || entry.resentAs) throw new Error("this message cannot be sent again");
-    const messageId = entryId.slice(entryId.indexOf(":") + 1);
-    if (entry.unsent) {
-      const replacement = randomUUID();
-      this.put(agentId, { ...entry, resentAs: replacement });
-      this.unsend(messageId);
-      return this.send(agentId, entry.content, { messageId: replacement });
-    }
-    return this.send(agentId, entry.content, { resendOf: messageId });
   }
 
   async cancelMessage(agentId: string, entryId: string): Promise<void> {
@@ -875,7 +844,7 @@ export class Workspace {
     return path.join(this.paths.dir, "desktop", "outbox.json");
   }
 
-  private readOutbox(): Record<string, { agentId: string; content: Content; resendOf?: string }> {
+  private readOutbox(): Record<string, { agentId: string; content: Content }> {
     try { return JSON.parse(fs.readFileSync(this.outboxFile, "utf8")) ?? {}; } catch { return {}; }
   }
 
@@ -887,8 +856,8 @@ export class Workspace {
   }
 
   /** Kept on disk until xsb has the message: a restart in between still shows it, as not delivered. */
-  private outbox(agentId: string, messageId: string, content: Content, resendOf?: string): void {
-    this.writeOutbox({ ...this.readOutbox(), [messageId]: { agentId, content, ...(resendOf ? { resendOf } : {}) } });
+  private outbox(agentId: string, messageId: string, content: Content): void {
+    this.writeOutbox({ ...this.readOutbox(), [messageId]: { agentId, content } });
   }
 
   private unsend(messageId: string): void {
@@ -1070,7 +1039,7 @@ export class Workspace {
     await this.conn.request(Agents.delete, { agentId });
   }
 
-  /** Remove for good what deleted conversations left in `.xsb2/` (`Agents.purge`). */
+  /** Remove for good what deleted conversations left in `.xsb3/` (`Agents.purge`). */
   cleanUp(): Promise<{ conversations: number; bytes: number }> {
     return this.conn.request(Agents.purge, {});
   }
@@ -1121,11 +1090,13 @@ export class Workspace {
 
   /** Successful edits share one catalog entry per path. */
   async conversationFiles(sessionId: string): Promise<Artifact[]> {
-    const { files } = await this.conn.request<{ files: { path: string; agentId: string }[] }>(History.files, { sessionId });
+    const agentId = [...this.agents.values()].find((agent) => agent.mainSessionId === sessionId)?.id;
+    if (!agentId) return [];
+    const { files } = await this.conn.request<{ files: { path: string }[] }>(History.files, { sessionId });
     const items = new Map<string, Artifact>();
     for (const file of files) {
-      const absolute = this.paths.resolveStored(path.resolve(this.agents.get(file.agentId)?.workspace ?? this.paths.project, file.path));
-      const preview = this.artifact(absolute, file.agentId, sessionId);
+      const absolute = this.paths.resolveStored(file.path);
+      const preview = this.artifact(absolute, agentId, sessionId);
       if (preview) items.set(absolute, preview);
     }
     return [...items.values()];

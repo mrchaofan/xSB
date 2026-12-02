@@ -1,46 +1,168 @@
 /**
- * What a session's transcript says, for a model that has to pick it up: the turns since the user last cleared the
- * context, read from the end of the transcript.
+ * A session's conversation as its stream records it. The backend's updates are kept as it sent them (`acp.update`);
+ * what the hub says in the conversation is its own events, shown as the update `updateOf` makes of each. Images and
+ * other inline media go to blobs before they are written (`stash`), and come back when read (`unstash`).
  *
- * A transcript (`agents/<id>/sessions/<sid>.jsonl`) is append-only and keeps everything that was said, also what the
- * model no longer sees. Where the model's view starts anew is a boundary record in it (`Boundaries` in
- * @xsb/protocol). So whatever decides what a model sees reads the transcript backward and stops at the first
- * boundary of the kind `cleared`: what lies before it is the user's to keep, not the model's to be given.
+ * What a model is told of the conversation (a handoff, a task's record) reads the `transcript` view: the records since
+ * the context was last cleared, kept small. What lies before a `cleared` boundary is the user's to keep, not the
+ * model's to be given.
  */
-import { Boundaries, ConversationEvent, InsertionTrace, OriginExt, RunExt } from "@xsb/protocol";
-import type { BackendRun, Boundary, ContentBlock, OriginMeta } from "@xsb/protocol";
-import type { Store } from "@xsb/store";
-import { Paths } from "./paths.ts";
+import { Accepted, Boundaries, ConversationEvent, DeliveredAs, Discarded, InsertionTrace, MessageDelivery, OriginExt, Question, RunExt, TurnFailure, userVisibleUpdate } from "@xsb/protocol";
+import type { BackendRun, Boundary, ContentBlock, OriginMeta, SessionUpdate } from "@xsb/protocol";
+import type { Blobs, Event, Projector } from "@xsb/store";
 
-/** One turn as a handoff tells it: what came in, the tools that ran, and what the agent said last. */
-export type PastTurn = {
-  at: string;
-  inputs: { origin: OriginMeta; text: string }[];
-  tools: string[];
-  reply: string;
-  /** Backend output without a turn owner remains a separate piece of history. */
-  run?: BackendRun;
-};
+/** Where a stashed block's content is, in its `_meta`. */
+const BLOB = "dev.xsb/blob";
+const MEDIA = new Set(["image", "audio"]);
 
-/** The boundary a transcript record is, if it is one. */
+/** `value` with the data of every image and audio block in blobs; the same object when it has none. */
+export function stash<T>(value: T, blobs: Blobs): T {
+  if (Array.isArray(value)) {
+    const out = value.map(item => stash(item, blobs));
+    return out.some((item, i) => item !== value[i]) ? out as T : value;
+  }
+  if (!value || typeof value !== "object") return value;
+  const block = value as Record<string, any>;
+  if (MEDIA.has(block.type) && typeof block.data === "string" && block.data) {
+    return { ...block, data: "", _meta: { ...block._meta, [BLOB]: blobs.put(block.data) } } as T;
+  }
+  let out: Record<string, any> | undefined;
+  for (const [key, item] of Object.entries(block)) {
+    const next = stash(item, blobs);
+    if (next !== item) (out ??= { ...block })[key] = next;
+  }
+  return (out ?? value) as T;
+}
+
+/** `value` with what `stash` put in blobs back in place. */
+export function unstash<T>(value: T, blobs: Blobs): T {
+  if (Array.isArray(value)) {
+    const out = value.map(item => unstash(item, blobs));
+    return out.some((item, i) => item !== value[i]) ? out as T : value;
+  }
+  if (!value || typeof value !== "object") return value;
+  const block = value as Record<string, any>;
+  const sha = block._meta?.[BLOB];
+  if (typeof sha === "string") {
+    const { [BLOB]: _, ...meta } = block._meta;
+    const { _meta: __, ...rest } = block;
+    return { ...rest, data: blobs.get(sha)?.toString("utf8") ?? "", ...(Object.keys(meta).length ? { _meta: meta } : {}) } as T;
+  }
+  let out: Record<string, any> | undefined;
+  for (const [key, item] of Object.entries(block)) {
+    const next = unstash(item, blobs);
+    if (next !== item) (out ??= { ...block })[key] = next;
+  }
+  return (out ?? value) as T;
+}
+
+const info = (meta: Record<string, unknown>): SessionUpdate => ({ sessionUpdate: "session_info_update", _meta: meta }) as SessionUpdate;
+
+/** What clients are shown of an event, if anything: the backend's update, or the hub's in the same form. */
+export function updateOf({ type, data }: Event): SessionUpdate | undefined {
+  const d = data as any;
+  if (!d || typeof d !== "object") return;
+  switch (type) {
+    case "acp.update": return d.update;
+    case "xsb.input.accepted": return info({ [Accepted.key]: { messageId: d.messageId, origin: d.origin, content: d.content } });
+    case "xsb.input.delivery": return info({ [MessageDelivery.key]: d });
+    case "xsb.input.inserted": return { sessionUpdate: "user_message_chunk", content: d.content, messageId: d.messageId, _meta: { [OriginExt.key]: d.origin,
+      ...(d.trace ? { [InsertionTrace.key]: { phase: "linked", ...d.trace } } : {}), ...(d.deliveredAs ? { [DeliveredAs.key]: d.deliveredAs } : {}) } } as SessionUpdate;
+    case "xsb.input.observed": return info({ [InsertionTrace.key]: { phase: "observed", backendSessionId: d.backendSessionId, nativeMessageId: d.nativeMessageId } });
+    case "xsb.input.discarded": return info({ [Discarded.key]: d });
+    case "xsb.form.opened":
+    case "xsb.form.closed": return info({ [Question.key]: d.question });
+    case "xsb.entry.published": return info({ [ConversationEvent.key]: d.entry });
+    case "xsb.context.boundary": return info({ [Boundaries.key]: d.boundary });
+    case "xsb.turn.failed": return info({ [TurnFailure.key]: d });
+    case "xsb.run.started":
+    case "xsb.run.ended": return info({ [RunExt.key]: d.run });
+    case "xsb.plan.dropped": return { sessionUpdate: "plan_removed", planId: d.planId } as SessionUpdate;
+  }
+}
+
 export const boundaryOf = (update: any): Boundary | undefined =>
   update?.sessionUpdate === "session_info_update" ? (update._meta?.[Boundaries.key] as Boundary | undefined) : undefined;
 
-/** Passive conversation entries are outside the model's turn history and its size budget. */
-const conversationEvent = (update: any): boolean =>
-  update?.sessionUpdate === "session_info_update" && update._meta?.[ConversationEvent.key] !== undefined;
+/** A message of the conversation, as the archive's clock counts them: renaming or changing settings is none. */
+export function isMessage(update: SessionUpdate): boolean {
+  const visible = userVisibleUpdate(update);
+  if (!visible) return false;
+  return ["user_message", "user_message_chunk", "agent_message", "agent_message_chunk"].includes(visible.sessionUpdate) ||
+    !!visible._meta?.[Accepted.key] || !!visible._meta?.[ConversationEvent.key] || !!visible._meta?.[Question.key];
+}
+
+type TranscriptRecord = { ts: string; update: any };
 
 const said = (content: ContentBlock | undefined): string =>
   !content ? "" : content.type === "text" ? (content.text ?? "") : `[${content.type}]`;
 
-type Record = { ts: string; update: any };
-/** Reconcile confirmed input with the native insertion evidence, preserving original stored records. */
+const pick = (meta: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> =>
+  Object.fromEntries(keys.flatMap(key => meta?.[key] !== undefined ? [[key, meta[key]]] : []));
+
+/** Of an update, what a handoff or a task record reads, as JSON keeps it: a view must read the same from a snapshot. */
+function slim(update: any): any {
+  const kept = keep(update);
+  return kept && JSON.parse(JSON.stringify(kept));
+}
+
+/** Who said what, tool titles, boundaries and insertion traces. */
+function keep(update: any): any {
+  switch (update?.sessionUpdate) {
+    case "user_message_chunk":
+      return { sessionUpdate: update.sessionUpdate, messageId: update.messageId, content: { type: update.content?.type, text: said(update.content) },
+        _meta: pick(update._meta, [OriginExt.key, InsertionTrace.key]) };
+    case "agent_message_chunk":
+    case "agent_message": {
+      const text = update.sessionUpdate === "agent_message" ? (update.content ?? []).map(said).join("") : update.content?.type === "text" ? update.content.text ?? "" : "";
+      return { sessionUpdate: "agent_message_chunk", messageId: update.messageId, content: { type: "text", text }, _meta: pick(update._meta, [RunExt.key]) };
+    }
+    case "tool_call":
+    case "tool_call_update":
+      return { sessionUpdate: update.sessionUpdate, toolCallId: update.toolCallId, title: update.title, status: update.status, _meta: pick(update._meta, [RunExt.key]) };
+    case "session_info_update": {
+      if (update._meta?.[ConversationEvent.key] !== undefined) return;
+      const meta = pick(update._meta, [Boundaries.key, InsertionTrace.key]);
+      return Object.keys(meta).length ? { sessionUpdate: update.sessionUpdate, _meta: meta } : undefined;
+    }
+  }
+}
+
+const sameRun = (a: any, b: any): boolean => JSON.stringify(a?._meta?.[RunExt.key] ?? null) === JSON.stringify(b?._meta?.[RunExt.key] ?? null);
+
+/**
+ * The records since the context was last cleared, as a handoff or a task record reads them. Consecutive pieces of one
+ * message are one record: they tell the same as they did apart.
+ */
+export const TRANSCRIPT: Projector<{ records: TranscriptRecord[] }> = {
+  name: "transcript",
+  version: 1,
+  types: ["acp.update", "xsb.input.inserted", "xsb.input.observed", "xsb.context.boundary"],
+  init: () => ({ records: [] }),
+  apply(state, event, at) {
+    const update = slim(updateOf(event));
+    if (!update) return;
+    if (boundaryOf(update)?.kind === "cleared") state.records = [];
+    const last = state.records.at(-1)?.update;
+    if (update.sessionUpdate === "agent_message_chunk" && last?.sessionUpdate === "agent_message_chunk" &&
+        String(last.messageId ?? "") === String(update.messageId ?? "") && sameRun(last, update)) {
+      last.content.text += update.content.text;
+      return;
+    }
+    state.records.push({ ts: at.ts, update });
+  },
+};
+
+/** One turn as a handoff tells it. `run`: output no turn owned. */
+export type PastTurn = { at: string; inputs: { text: string }[]; tools: string[]; reply: string; run?: BackendRun };
+
 function insertionKey(update: any): string | undefined {
   const trace = update?._meta?.[InsertionTrace.key];
   return trace?.backendSessionId && trace?.nativeMessageId ? JSON.stringify([trace.backendSessionId, trace.nativeMessageId]) : undefined;
 }
-function insertionOrder(records: Record[]): Record[] {
-  const inputs = new Map<string, Record[]>(), first = new Map<string, number>(), observed = new Map<string, number>();
+/** Inputs moved to where the backend observed their insertion, when it did so before they were recorded. */
+function insertionOrder(records: TranscriptRecord[]): TranscriptRecord[] {
+  const inputs = new Map<string, TranscriptRecord[]>(), first = new Map<string, number>(), observed = new Map<string, number>();
   records.forEach((record, index) => {
     const id = insertionKey(record.update); if (!id) return;
     if (record.update.sessionUpdate === "user_message_chunk") {
@@ -49,7 +171,7 @@ function insertionOrder(records: Record[]): Record[] {
     } else if (record.update._meta[InsertionTrace.key].phase === "observed" && !observed.has(id)) observed.set(id, index);
   });
   const move = new Set([...first].filter(([id, index]) => (observed.get(id) ?? Infinity) < index).map(([id]) => id));
-  const ordered: Record[] = [], emitted = new Set<string>();
+  const ordered: TranscriptRecord[] = [], emitted = new Set<string>();
   for (const record of records) {
     const id = insertionKey(record.update);
     if (id && move.has(id)) {
@@ -63,166 +185,51 @@ function insertionOrder(records: Record[]): Record[] {
   return ordered;
 }
 
-/**
- * The turns of a session since its context was last cleared, oldest first. A turn begins with input that is not
- * steered into a running one; the agent's reply is the text of its last message before the next turn.
- */
-export function turnsSinceCleared(store: Store, agentId: string, sessionId: string, bounds?: { maxChars: number; stopAtRenewal: boolean }): PastTurn[] {
-  const records: { ts: string; update: any }[] = [];
-  let chars = 0;
-  for (const rec of store.readBackward(Paths.transcript(agentId, sessionId))) {
-    const boundary = boundaryOf(rec.update);
-    if ((boundary?.kind === "cleared" || boundary?.kind === "not_restored") || (bounds?.stopAtRenewal && boundary?.handoff)) break;
-    if (conversationEvent(rec.update)) continue;
-    chars += JSON.stringify(rec).length;
-    if (bounds && chars > bounds.maxChars) break;
-    records.push(rec as { ts: string; update: any });
-  }
-  records.reverse();
-
-  const turns: PastTurn[] = [];
-  let input: { id: string; entry: PastTurn["inputs"][number] } | undefined;
-  let message: { id: string; text: string } | undefined;
-  // Backends may report a tool entirely through updates. Track it per turn so
-  // lifecycle updates refine one entry, while ids reused in later turns stay separate.
-  let tools = new Map<string, number>();
-  const turn = (): PastTurn | undefined => turns.at(-1);
-  for (const { ts, update } of insertionOrder(records)) {
-    const run = update?._meta?.[RunExt.key] as BackendRun | undefined;
-    if (run?.turnId === null && ["agent_message_chunk", "agent_message", "tool_call", "tool_call_update"].includes(update.sessionUpdate) && turn()?.run?.id !== run.id) {
-      turns.push({ at: ts, inputs: [], tools: [], reply: "", run: { id: run.id, turnId: null } });
-      tools = new Map();
-      message = undefined;
-    }
-    switch (update?.sessionUpdate) {
-      case "user_message_chunk": {
-        const origin: OriginMeta = update._meta?.[OriginExt.key] ?? { kind: "user" };
-        if (input && input.id === update.messageId) {
-          input.entry.text += `\n${said(update.content)}`;
-          break;
-        }
-        const entry = { origin, text: said(update.content) };
-        input = { id: update.messageId, entry };
-        if (origin.steered && turn() && !turn()!.run) turn()!.inputs.push(entry);
-        else {
-          turns.push({ at: ts, inputs: [entry], tools: [], reply: "" });
-          tools = new Map();
-        }
-        message = undefined;
-        break;
-      }
-      case "agent_message_chunk":
-      case "agent_message": {
-        const current = turn();
-        const piece = update.sessionUpdate === "agent_message"
-          ? (update.content ?? []).map(said).join("")
-          : update.content?.type === "text" ? update.content.text : "";
-        if (!current || !piece) break;
-        if (!message || message.id !== update.messageId) message = { id: update.messageId, text: "" };
-        message.text += piece;
-        current.reply = message.text;
-        break;
-      }
-      case "tool_call":
-      case "tool_call_update": {
-        const current = turn();
-        if (current && update.title) {
-          const id = String(update.toolCallId ?? "");
-          const index = tools.get(id);
-          if (index === undefined) {
-            tools.set(id, current.tools.length);
-            current.tools.push(String(update.title));
-          } else current.tools[index] = String(update.title);
-        }
-        message = undefined;
-        break;
-      }
-    }
-  }
-  return turns;
+/** The records from the end back to the first that `until` takes, oldest first, inputs where the backend took them in. */
+function readBack(records: TranscriptRecord[], until: (update: any) => boolean): TranscriptRecord[] {
+  let start = 0;
+  for (let i = records.length - 1; i >= 0; i--) if (until(records[i].update)) { start = i; break; }
+  return insertionOrder(records.slice(start));
 }
-
-/** How long the record of a task's work may be, in characters, before its messages are shortened. */
-export const RECORD_LIMIT = 12_000;
-/** How much is kept of a message that is shortened. */
-const SHORT = 300;
-/** How much is kept of an input other than the user's: its first line, at most this long. */
-const LINE = 160;
 
 type Entry =
+  | { kind: "input"; id: string; text: string }
   | { kind: "said"; id: string; text: string }
-  | { kind: "user"; id: string; text: string }
-  | { kind: "input"; id: string; source: string; text: string }
   | { kind: "tool"; id: string; title: string; status: string };
+type Turn = { at: string; entries: Entry[]; run?: BackendRun };
 
-/** Who an input other than the user's came from, as a record names it. */
-function sourceOf(origin: OriginMeta): string {
-  const who = origin.kind === "agent" ? origin.agentId : origin.kind === "system" ? "xsb" : origin.kind;
-  return origin.role === "task_result" ? `task results for ${who}` : origin.role === "task" ? `task from ${who}` : `message from ${who}`;
-}
-
-const firstLine = (s: string): string => {
-  const line = s.trim().split("\n")[0];
-  return line.length > LINE ? `${line.slice(0, LINE)}…` : line;
-};
+const OUTPUT = new Set(["agent_message_chunk", "agent_message", "tool_call", "tool_call_update"]);
 
 /**
- * The record of the work on a task (docs/DESIGN.md 3.1, 10): what happened in its executor's session from the moment
- * its input got into the conversation, in order. Everything the agent said, in full; what the user said in the
- * meantime, in full; every other input and every tool call, a line each. Thoughts and what the tools returned are
- * left out, and so is the task's own input. Past `limit`, the messages but the last are shortened, then the tool
- * calls left out, then only the end kept. A record that is one message and nothing else is that message.
+ * The turns of some records. A turn begins with input that is not steered into a running one, or with output of a run
+ * no turn owns; what comes before the first is a turn without input. A tool is one entry per turn however many updates
+ * report it, and the chunks of one message are one entry until something else comes between them.
  */
-export function taskRecord(store: Store, agentId: string, sessionId: string, taskId: string, limit = RECORD_LIMIT): string {
-  const records: Record[] = [];
-  const observed = new Set<string>();
-  let insertion: string | undefined;
-  for (const rec of store.readBackward(Paths.transcript(agentId, sessionId))) {
-    const record = rec as Record, update = record.update;
-    if (boundaryOf(update)?.kind === "cleared") break;
-    if (conversationEvent(update)) continue;
-    records.push(record);
-    const key = insertionKey(update);
-    if (key && update?._meta?.[InsertionTrace.key]?.phase === "observed") {
-      observed.add(key); if (key === insertion) break;
-    }
-    const origin = update?._meta?.[OriginExt.key] as OriginMeta | undefined;
-    if (update?.sessionUpdate === "user_message_chunk" && origin?.taskId === taskId && origin.role === "task") {
-      if (!key || observed.has(key)) break;
-      insertion ??= key;
-    }
-  }
-  records.reverse();
-  const updates: any[] = [];
-  for (const { update } of insertionOrder(records).reverse()) {
-    const origin: OriginMeta | undefined = update?._meta?.[OriginExt.key];
-    if (update?.sessionUpdate === "user_message_chunk" && origin?.taskId === taskId && origin.role === "task") break;
-    updates.push(update);
-  }
-  updates.reverse();
-
-  const entries: Entry[] = [];
-  const tools = new Map<string, Extract<Entry, { kind: "tool" }>>();
-  for (const update of updates) {
-    // Autonomous backend output is history, not the delivery of the task whose input precedes it.
-    if (update?._meta?.[RunExt.key]?.turnId === null) continue;
-    const last = entries.at(-1);
+function turnsOf(records: TranscriptRecord[]): Turn[] {
+  const turns: Turn[] = [];
+  let tools = new Map<string, Extract<Entry, { kind: "tool" }>>();
+  const open = (at: string, run?: BackendRun): Turn => {
+    turns.push({ at, entries: [], ...(run && { run }) });
+    tools = new Map();
+    return turns.at(-1)!;
+  };
+  for (const { ts, update } of records) {
+    const run = update?._meta?.[RunExt.key] as BackendRun | undefined;
+    if (run?.turnId === null && OUTPUT.has(update.sessionUpdate) && turns.at(-1)?.run?.id !== run.id) open(ts, { id: run.id, turnId: null });
+    const turn = turns.at(-1), last = turn?.entries.at(-1);
     switch (update?.sessionUpdate) {
       case "user_message_chunk": {
-        const origin: OriginMeta = update._meta?.[OriginExt.key] ?? { kind: "user" };
-        const id = String(update.messageId);
-        const piece = said(update.content);
-        if (last && last.kind !== "tool" && last.kind !== "said" && last.id === id) last.text += `\n${piece}`;
-        else if (origin.kind === "user") entries.push({ kind: "user", id, text: piece });
-        else entries.push({ kind: "input", id, source: sourceOf(origin), text: piece });
+        const origin: OriginMeta = update._meta[OriginExt.key] ?? { kind: "user" };
+        const id = String(update.messageId), piece = said(update.content);
+        if (last?.kind === "input" && last.id === id) last.text += `\n${piece}`;
+        else ((origin.steered && turn && !turn.run) ? turn : open(ts)).entries.push({ kind: "input", id, text: piece });
         break;
       }
-      case "agent_message_chunk":
-      case "agent_message": {
-        const piece = update.sessionUpdate === "agent_message" ? (update.content ?? []).map(said).join("") : update.content?.type === "text" ? update.content.text : "";
+      case "agent_message_chunk": {
+        const piece = update.content?.text ?? "";
         const id = String(update.messageId ?? "");
         if (last?.kind === "said" && last.id === id) last.text += piece;
-        else if (piece) entries.push({ kind: "said", id, text: piece });
+        else if (piece) (turn ?? open(ts)).entries.push({ kind: "said", id, text: piece });
         break;
       }
       case "tool_call":
@@ -231,8 +238,8 @@ export function taskRecord(store: Store, agentId: string, sessionId: string, tas
         let entry = tools.get(id);
         if (!entry) {
           entry = { kind: "tool", id, title: "", status: "" };
+          (turn ?? open(ts)).entries.push(entry);
           tools.set(id, entry);
-          entries.push(entry);
         }
         if (update.title) entry.title = String(update.title);
         if (update.status) entry.status = String(update.status);
@@ -240,6 +247,57 @@ export function taskRecord(store: Store, agentId: string, sessionId: string, tas
       }
     }
   }
+  return turns;
+}
+
+/** The turns since the context was last cleared (with `stopAtRenewal`, since the last handoff), oldest first. */
+export function turnsSinceCleared(records: TranscriptRecord[], stopAtRenewal = false): PastTurn[] {
+  const since = readBack(records, (update) => {
+    const boundary = boundaryOf(update);
+    return boundary?.kind === "cleared" || boundary?.kind === "not_restored" || (stopAtRenewal && !!boundary?.handoff);
+  });
+  return turnsOf(since).flatMap(({ at, entries, run }) => {
+    const inputs = entries.flatMap((e) => e.kind === "input" ? [{ text: e.text }] : []);
+    if (!inputs.length && !run) return [];
+    return [{
+      at, inputs,
+      tools: entries.flatMap((e) => e.kind === "tool" && e.title ? [e.title] : []),
+      reply: entries.findLast((e) => e.kind === "said")?.text ?? "",
+      ...(run && { run }),
+    }];
+  });
+}
+
+/** Characters: a task record before its messages are shortened, a shortened message. */
+const RECORD_LIMIT = 12_000, SHORT = 300;
+
+/**
+ * The record of a task's work since its input got into the conversation: what the agent and the user said in full,
+ * tool calls a line each; thoughts, tool results and unowned output are left out. Past `limit`, messages but the last
+ * are shortened, then tool calls left out, then only the end kept.
+ */
+export function taskRecord(records: TranscriptRecord[], taskId: string, limit = RECORD_LIMIT): string {
+  const isTaskInput = (update: any): boolean => {
+    const origin = update?._meta?.[OriginExt.key] as OriginMeta | undefined;
+    return update?.sessionUpdate === "user_message_chunk" && origin?.taskId === taskId && origin.role === "task";
+  };
+  // The task's input may be recorded after output it produced: read back to its insertion trace, not only its record.
+  const observed = new Set<string>();
+  let insertion: string | undefined;
+  const since = readBack(records, (update) => {
+    if (boundaryOf(update)?.kind === "cleared") return true;
+    const key = insertionKey(update);
+    if (key && update?._meta?.[InsertionTrace.key]?.phase === "observed") {
+      observed.add(key);
+      if (key === insertion) return true;
+    }
+    if (!isTaskInput(update)) return false;
+    if (!key || observed.has(key)) return true;
+    insertion ??= key;
+    return false;
+  });
+  const start = since.findLastIndex((record) => isTaskInput(record.update));
+  const entries = turnsOf(since.slice(start + 1)).flatMap((turn) => turn.run ? [] : turn.entries);
 
   const lastSaid = entries.findLast((e) => e.kind === "said");
   if (entries.length === 1 && lastSaid) return lastSaid.text.trim();
@@ -249,19 +307,13 @@ export function taskRecord(store: Store, agentId: string, sessionId: string, tas
         const text = e.text.trim();
         return shorten && e !== lastSaid && text.length > SHORT ? `${text.slice(0, SHORT)}…` : text;
       }
-      case "user":
-        return `[the user] ${e.text.trim()}`;
       case "input":
-        return `[${e.source}] ${firstLine(e.text)}`;
+        return `[the user] ${e.text.trim()}`;
       case "tool":
         return withTools ? `[tool] ${e.title || "(untitled)"}${e.status ? `: ${e.status}` : ""}` : undefined;
     }
   };
-  const render = (shorten: boolean, withTools: boolean): string =>
-    entries
-      .map((e) => line(e, shorten, withTools))
-      .filter((l) => l)
-      .join("\n");
+  const render = (shorten: boolean, withTools: boolean): string => entries.map((e) => line(e, shorten, withTools)).filter((l) => l).join("\n");
   for (const [shorten, withTools] of [[false, true], [true, true], [true, false]] as const) {
     const text = render(shorten, withTools);
     if (text.length <= limit) return text;

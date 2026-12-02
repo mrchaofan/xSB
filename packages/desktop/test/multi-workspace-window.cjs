@@ -8,7 +8,7 @@ windowTest(__filename, async ({ win, js, click, draft, until, untilJS, workspace
   const { app, BaseWindow, dialog, Menu } = require("electron");
   const second = path.join(path.dirname(workspace), "second");
   const third = path.join(path.dirname(workspace), "third");
-  for (const dir of [second, third]) fs.mkdirSync(path.join(dir, ".xsb2"), { recursive: true });
+  for (const dir of [second, third]) fs.mkdirSync(path.join(dir, ".xsb3"), { recursive: true });
   const all = () => BaseWindow.getAllWindows();
   const fileMenu = () => Menu.getApplicationMenu().items.find(item => item.label === "File").submenu;
   const openRecent = name => {

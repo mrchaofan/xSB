@@ -39,6 +39,7 @@
     "test:ask-ui": "npm run build && node test/ask-window.cjs",
     "test:notifications-ui": "npm run build && node test/notifications-window.cjs",
     "test:turn-ui": "npm run build && node test/turn-copy-window.cjs",
+    "test:drag-ui": "npm run build && node test/window-drag-window.cjs",
     "test:workspace-ui": "npm run build && node test/workspace-open-window.cjs && node test/multi-workspace-window.cjs",
     "test:browser-native": "node test/browser-native.mjs",
     "test:browser-tabs": "node test/browser-native.mjs --tabs-only"

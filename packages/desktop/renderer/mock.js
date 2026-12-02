@@ -128,7 +128,7 @@
     { name: "browser", scope: "builtin", dir: "<app>/plugins/browser", runs: "XSB_BROWSER_SOCKET=${XSB_BROWSER_SOCKET} node ./server.mjs" },
     { name: "search", scope: "global", dir: "~/.xsb2_global/plugins/search", runs: "npx -y search-mcp\nhttps://example.com/mcp" },
     { name: "broken", scope: "global", dir: "~/.xsb2_global/plugins/broken", problem: "bad_json" },
-    { name: "render", scope: "project", dir: ".xsb2/plugins/render", runs: "node ./dist/server.js", approved: false },
+    { name: "render", scope: "project", dir: ".xsb3/plugins/render", runs: "node ./dist/server.js", approved: false },
   ];
   const off = { global: new Set(), project: new Set() };
   function pluginViews() {
@@ -140,7 +140,7 @@
   }
   const row = (rows) => rows.map(([name, d, min, max]) => ({ name, default: d, min, max, value: undefined }));
   const backendRows = () => row([["sessionTokens", 2000000, 10000, 2000000], ["promptTokens", 32000, 4000, 2000000], ["contextReserveTokens", 8192, 1024, 200000],
-    ["toolOutputTokens", 4000, 500, 200000], ["contextRecoveryAttempts", 1, 0, 3]]);
+    ["contextRecoveryAttempts", 1, 0, 3]]);
   const limits = { backends: { claude: backendRows(), codex: backendRows() } };
   let projectLanguage = language;
   let consultation = { global: false, project: null, effective: false };
@@ -273,7 +273,6 @@
     revealPlugins: async () => true,
     setBackend: async (id, backend) => {
       const a = get(id);
-      if (data.transcripts[id].some((e) => e.kind === "input")) put(id, { id: "m" + ++sequence, kind: "boundary", boundary: { kind: "backend_changed", backend, handoff: true } });
       a.backend = backend;
       emit({ agent: a });
       return structuredClone(a);

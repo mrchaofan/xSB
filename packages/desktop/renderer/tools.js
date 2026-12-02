@@ -2,7 +2,7 @@
 // 插件在自己的 .mcp.json 里写明工具服务：
 //   应用自带  <应用>/plugins/<名称>/.mcp.json
 //   这台设备  ~/.xsb2_global/plugins/<名称>/.mcp.json
-//   本工作区  <工作区>/.xsb2/plugins/<名称>/.mcp.json
+//   本工作区  <工作区>/.xsb3/plugins/<名称>/.mcp.json
 // 添加插件 = 把文件夹放进去，重启桌面端或点"重新加载"。这里只看、启停、确认工作区插件，不编辑插件本身。
 import { ICON, fill, h } from "./dom.js";
 import { t } from "./i18n.js";

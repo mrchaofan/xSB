@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { Agents, Boundaries, Connection, PROTOCOL_VERSION } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { backends, findCommand } from "../src/config.ts";
-import { Paths } from "../src/paths.ts";
+import { records } from "./fixtures.ts";
 
 const backend = process.env.XSB_LIVE_BACKEND;
 if (backend !== "codex" && backend !== "claude") throw Error("Set XSB_LIVE_BACKEND=codex or claude. This invokes a real model.");
@@ -27,7 +27,7 @@ const launcher = path.join(os.homedir(), "Library", "Application Support", "@xsb
 const spec = fs.existsSync(launcher) ? { command: launcher } : findCommand(configured.command) ? configured : { command: process.execPath, args: [wrapper] };
 process.env.XSB_HOME = path.join(project, "home");
 fs.mkdirSync(process.env.XSB_HOME);
-fs.mkdirSync(path.join(project, ".xsb2"));
+fs.mkdirSync(path.join(project, ".xsb3"));
 fs.writeFileSync(path.join(process.env.XSB_HOME, "config.json"), JSON.stringify({
   version: 1, backends: { [backend]: spec }, backendLimits: { [backend]: { sessionTokens: 10_000, contextReserveTokens: 1_024 } },
 }));
@@ -57,15 +57,15 @@ try {
   };
 
   const first = await turn("请记住这个暗号：蓝鲸-4711。现在只回复“好的”。");
-  console.log(`turn 1: ${JSON.stringify(first.trim())}; used ${session.composerState().used} of ${session.composerState().size}`);
+  console.log(`turn 1: ${JSON.stringify(first.trim())}; used ${session.feed.controls().used} of ${session.feed.controls().size}`);
   assert.equal(session.rec.compact, true, "the first turn ends past the 10K limit: the next input is compacted first");
   const backendId = session.rec.backendSessionId;
 
   const second = await turn("我之前让你记住的暗号是什么？只回复暗号本身。");
   const rec = hub.session(sessionId).rec;
-  const updates = hub.state.store.read(Paths.transcript(session.agentId, sessionId)).map((r: any) => r.update);
+  const updates = records(hub.state, sessionId).map((r: any) => r.update);
   const kinds = updates.flatMap((u: any) => u._meta?.[Boundaries.key]?.kind ?? []);
-  console.log(`turn 2: ${JSON.stringify(second.trim())}; used ${hub.session(sessionId).composerState().used}; boundaries ${JSON.stringify(kinds)}`);
+  console.log(`turn 2: ${JSON.stringify(second.trim())}; used ${hub.session(sessionId).feed.controls().used}; boundaries ${JSON.stringify(kinds)}`);
   console.log(log.filter((l) => /compact|recover|renew/i.test(l)).join("\n"));
   assert.ok(kinds.includes("compacted"), "the backend compacted the conversation");
   assert.ok(!kinds.includes("renewed"), "no new backend session with a handoff");

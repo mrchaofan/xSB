@@ -1,0 +1,123 @@
+/**
+ * The backend work a session follows: tool calls and terminals with the run and turn each started in (its source),
+ * and the backend's background list (ACP v2 `state_update.background`). Listed work outlives turns and user stops;
+ * it ends with the backend process (docs/TURN-LIFECYCLE.md 6).
+ */
+import type { BackendRun, BackgroundItem, ExecutionSource, SessionUpdate } from "@xsb/protocol";
+import type { LiveSession } from "./session.ts";
+
+/** The tool call or terminal an update reports on. */
+export type Work = { source: ExecutionSource; run?: BackendRun; toolCallId?: string };
+
+const backgroundId = (item: Record<string, any>): string | undefined => {
+  const id = item.type === "terminal" ? item.terminalId : item.type === "tool_call" ? item.toolCallId : item.type === "subagent" ? item.sessionId : undefined;
+  return typeof id === "string" ? id : undefined;
+};
+
+export class BackgroundWork {
+  /** The ACP background list as the backend last reported it. */
+  list: Record<string, any>[] = [];
+  private tools = new Map<string, { source: ExecutionSource; run: BackendRun }>();
+  private terminals = new Map<string, Work>();
+  /** Tool calls the list holds, itself or through their terminals. */
+  private listed = new Set<string>();
+  /** What the backend said of entities that can be listed, by `type:id`. */
+  private info = new Map<string, { title?: string; since: string; cancellable: boolean }>();
+  private session: LiveSession;
+
+  constructor(session: LiveSession) {
+    this.session = session;
+  }
+
+  describe(update: SessionUpdate): void {
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") this.note("tool_call", update.toolCallId, update.title, update.capabilities);
+    else if (update.sessionUpdate === "terminal_update") this.note("terminal", update.terminalId, update.command, update.capabilities);
+    else if (update.sessionUpdate === "subagent_update") this.note("subagent", update.sessionId, update.title, update.capabilities);
+  }
+
+  /** A terminal first seen outside any tool call is the work of the run under way, or of no run. */
+  terminalSeen(update: SessionUpdate, running?: BackendRun): void {
+    if (update.sessionUpdate !== "terminal_update" || typeof update.terminalId !== "string" || this.terminals.has(update.terminalId)) return;
+    this.terminals.set(update.terminalId, { source: this.session.source(running?.turnId ?? null), ...(running ? { run: { ...running } } : {}) });
+  }
+
+  workOf(update: SessionUpdate): Work | undefined {
+    if (update.sessionUpdate === "tool_call_update") return this.tools.get(update.toolCallId);
+    if (update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk") return this.terminals.get(update.terminalId);
+  }
+
+  /** A tool call is the run's under way when first announced; its terminals are the tool call's. */
+  follow(update: SessionUpdate, running?: BackendRun): void {
+    const tool = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
+    if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string" && running && !this.tools.has(update.toolCallId)) {
+      this.tools.set(update.toolCallId, { source: this.session.source(running.turnId), run: { ...running } });
+      if (this.tools.size > 512) { const oldest = [...this.tools.keys()].find(key => !this.listed.has(key)); if (oldest) this.tools.delete(oldest); }
+    }
+    if (tool && Array.isArray(update.content)) {
+      const owner = this.tools.get(update.toolCallId);
+      if (owner) for (const ref of update.content) if (ref.type === "terminal" && typeof ref.terminalId === "string") this.terminals.set(ref.terminalId, { ...owner, toolCallId: update.toolCallId });
+    }
+  }
+
+  holds(toolCallId: string): boolean {
+    return this.listed.has(toolCallId);
+  }
+
+  /** The turn of the run a tool call was announced in: null for an unowned run, undefined if not followed. */
+  turnOf(toolCallId: string): string | null | undefined {
+    return this.tools.get(toolCallId)?.run.turnId;
+  }
+
+  /** The list as the user sees it; an item can be stopped alone only while the backend is `connected`. */
+  items(connected: boolean): BackgroundItem[] {
+    return this.list.flatMap(item => {
+      const id = backgroundId(item);
+      if (!id) return [];
+      const info = this.info.get(`${item.type}:${id}`);
+      const owner = item.type === "terminal" ? this.terminals.get(id)?.toolCallId : undefined;
+      const title = info?.title ?? (owner ? this.info.get(`tool_call:${owner}`)?.title : undefined);
+      return [{ type: String(item.type), id, ...(title ? { title } : {}), ...(info ? { since: info.since } : {}), cancellable: !!info?.cancellable && connected }];
+    });
+  }
+
+  /** The backend reported its background list; what left it is over. */
+  snapshot(items: Record<string, any>[]): void {
+    if (JSON.stringify(this.list) === JSON.stringify(items)) return;
+    this.list = structuredClone(items);
+    this.listed = new Set(items.map(i => i.toolCallId ?? this.terminals.get(i.terminalId)?.toolCallId ?? i.terminalId).filter((id): id is string => typeof id === "string"));
+    for (const item of items) { const id = backgroundId(item); if (id && !this.info.has(`${item.type}:${id}`)) this.note(item.type, id, undefined, undefined); }
+    // The list is the backend process's, not the conversation's: it is not recorded.
+    this.session.signal("live.background.changed", { items: this.list.map(item => ({ ...item,
+      source: (item.type === "terminal" ? this.terminals.get(item.terminalId)?.source : this.tools.get(item.toolCallId)?.source) ?? this.session.source(null) })) });
+    this.session.feed.controlsChanged();
+    this.session.hub.agentChanged(this.session.agentId);
+  }
+
+  /** A listed item is gone although the backend did not say so. */
+  unlist(type: string, id: string): void {
+    this.snapshot(this.list.filter(i => !(i.type === type && backgroundId(i) === id)));
+  }
+
+  /** The backend process is let go, or rebound: nothing it ran can be reached; the list empties. */
+  close(): void {
+    const wasListed = this.list.length > 0;
+    this.listed.clear(); this.list = []; this.tools.clear(); this.terminals.clear(); this.info.clear();
+    if (wasListed) this.session.hub.agentChanged(this.session.agentId);
+  }
+
+  /** A field the backend leaves out keeps its value. */
+  private note(type: string, id: unknown, title: unknown, capabilities: unknown): void {
+    if (typeof id !== "string") return;
+    const key = `${type}:${id}`, known = this.info.get(key);
+    const info = known ?? { since: new Date().toISOString(), cancellable: false };
+    if (typeof title === "string" && title.trim()) info.title = title.split(/\r?\n/)[0].trim();
+    if (capabilities !== undefined) info.cancellable = (capabilities as { cancel?: unknown } | null)?.cancel != null;
+    if (known) return;
+    this.info.set(key, info);
+    if (this.info.size > 512) {
+      const listed = new Set(this.list.map(item => `${item.type}:${backgroundId(item)}`));
+      const oldest = [...this.info.keys()].find(k => !listed.has(k));
+      if (oldest) this.info.delete(oldest);
+    }
+  }
+}

@@ -1,22 +1,35 @@
-/**
- * The hub as an ACP v2 agent: what an editor, the CLI or the desktop app talks to.
- *
- * Each new ACP session starts an independent main conversation. Extensions expose
- * the conversations, their history and tasks, and the installed backends.
- */
-import { ConversationArchive, SessionControls, ToolServers, Agents, Backends, History, Boundaries, LANGUAGES, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
+/** The hub as an ACP v2 agent to editors, the CLI and the desktop app. Each new ACP session starts a main conversation. */
+import { ConversationArchive, SessionControls, ToolServers, Agents, Backends, History, Boundaries, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
 import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
-import { describeBackends, loadProjectConfig, saveProjectConfig } from "./config.ts";
+import { describeBackends } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
-import { Paths } from "./paths.ts";
-import { conversed, ops } from "./state.ts";
 import type { LiveSession } from "./session.ts";
-import { historyPage, historyImage, historyFiles } from "./history.ts";
-import { newId, now, VERSION } from "./util.ts";
-import { conversationTitle } from "./prompts.ts";
+import { historyEnd, historyFiles, historyImage, historyPage, replay } from "./history.ts";
+import { newId, VERSION } from "./util.ts";
 
-/** One connected ACP client, as the hub sees it. */
+/**
+ * The requests that would change the project: a read-only hub refuses them here, before anything runs. A function
+ * decides by the params (a request that writes only sometimes).
+ */
+const WRITES: Record<string, true | ((params: any) => boolean)> = {
+  "session/new": true,
+  "session/prompt": true,
+  "session/set_config_option": true,
+  [MessageDelivery.cancel]: true,
+  [Boundaries.clear]: true,
+  [SessionControls.get]: (p) => p?.discover === true,
+  [SessionControls.cancelBackground]: true,
+  [ConversationArchive.set]: true,
+  [ConversationArchive.update]: true,
+  [ToolServers.apply]: true,
+  [Agents.set]: true,
+  [Agents.migrate]: true,
+  [Agents.delete]: true,
+  [Agents.purge]: true,
+  [Tasks.cancel]: true,
+};
+
 export class Client {
   readonly conn: Connection;
   /** Opted in to hub-wide events and to permission requests of unattended sessions. */
@@ -33,11 +46,16 @@ export class Client {
   constructor(hub: Hub, conn: Connection) {
     this.hub = hub;
     this.conn = conn;
+    const on: Connection["onRequest"] = (method, handler) => conn.onRequest(method, (p, ctx) => {
+      const writes = WRITES[method];
+      if (writes === true || writes?.(p)) hub.writable();
+      return handler(p, ctx);
+    });
     void conn.closed.then(() => {
       for (const session of this.attached) session.clients.delete(this);
     });
 
-    conn.onRequest("initialize", (p) => {
+    on("initialize", (p) => {
       if (p?.protocolVersion < PROTOCOL_VERSION) throw new RpcError(-32022, `xsb speaks ACP v${PROTOCOL_VERSION}`, { supported: [PROTOCOL_VERSION] });
       const meta = p.capabilities?._meta;
       this.observer = meta?.[Agents.capability] != null;
@@ -46,12 +64,8 @@ export class Client {
       this.controls = meta?.[SessionControls.capability] != null;
       this.forms = p.capabilities?.elicitation?.form != null;
       this.urls = p.capabilities?.elicitation?.url != null;
-      // The project works in the language of the first user who says which one they read.
-      const language = meta?.[LanguageExt.key];
-      const config = loadProjectConfig(hub.paths);
-      if (!config.language && LANGUAGES.includes(language)) saveProjectConfig(hub.paths, { ...config, language });
-      if (this.observer) queueMicrotask(() => hub.permissions.route());
-      if (this.forms) queueMicrotask(() => hub.elicitations.route());
+      hub.adoptLanguage(meta?.[LanguageExt.key]);
+      if (this.observer) queueMicrotask(() => hub.requests.route());
       return {
         protocolVersion: PROTOCOL_VERSION,
         info: { name: "xsb", title: "xsb hub", version: VERSION },
@@ -71,106 +85,90 @@ export class Client {
         authMethods: [],
       };
     });
-    conn.onRequest("authenticate", () => ({}));
+    on("authenticate", () => ({}));
 
-    // ---- sessions (standard) ----------------------------------------------
-
-    conn.onRequest("session/new", async (p) => {
-      if (p._meta?.[Agents.sessionKey]) throw RpcError.invalidParams("Use session/resume to open an existing conversation");
+    on("session/new", async (p) => {
       const session = hub.createConversation(p._meta?.[Agents.backendKey], p.title, Array.isArray(p.mcpServers) ? p.mcpServers : []);
       this.attach(session);
       return { sessionId: session.id, ...setup(session), _meta: sessionMeta(session) };
     });
 
     // Resuming with `replayFrom` replays the transcript first, then says where the session's work stands.
-    conn.onRequest("session/resume", (p) => {
+    on("session/resume", (p) => {
       const session = hub.session(p.sessionId);
       if (p.replayFrom && p.replayFrom.type !== "start") throw RpcError.invalidParams(`unsupported replayFrom "${p.replayFrom.type}"`);
       if (p.replayFrom) {
-        for (const { update } of hub.state.store.read(Paths.transcript(session.agentId, session.id))) {
+        for (const update of replay(hub.state, session.id)) {
           const view = userVisibleUpdate(update);
           if (view) conn.notify("session/update", { sessionId: session.id, update: view });
         }
       }
-      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.backgroundList } });
+      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.feed.state, background: session.background.list } });
       this.attach(session);
       return { ...setup(session), _meta: sessionMeta(session) };
     });
 
-    conn.onRequest(History.page, (p) => {
+    on(History.page, (p) => {
       const session = hub.session(p.sessionId);
       if (p.before !== undefined && (!Number.isSafeInteger(p.before) || p.before < 0)) throw RpcError.invalidParams("invalid history cursor");
-      // Subscribe at the end of the log without reading it. Later pages stop at this same
-      // offset, so records arriving after attachment appear exactly once as live updates.
+      // Subscribe at the end of the log without reading it: later pages stop at this offset, so later records arrive once, live.
       const page = p.attachOnly === true && p.before === undefined
-        ? { updates: [], cursor: hub.state.store.completeBytes(Paths.transcript(session.agentId, session.id)) || null, deferred: true }
-        : historyPage(hub.state.store, session.agentId, session.id, p.before, 10);
+        ? { updates: [], cursor: historyEnd(hub.state, session.id), deferred: true }
+        : historyPage(hub.state, session.id, p.before, 10);
       if (p.before === undefined) this.attach(session);
       const plans = Object.values(session.rec.plans ?? {});
       return { ...page, state: session.busy ? "running" : "idle", agent: hub.agentInfo(hub.agent(session.agentId)), ...(plans.length && { plans }) };
     });
-    conn.onRequest(History.files, (p) => {
+    on(History.files, (p) => {
       const session = hub.session(p.sessionId);
       if (hub.agent(session.agentId).deleted) throw RpcError.notFound("main conversation");
       return historyFiles(hub, session);
     });
-    conn.onRequest(History.image, (p: HistoryImage) => {
+    on(History.image, (p: HistoryImage) => {
       const session = hub.session(p.sessionId);
       if (!this.attached.has(session)) throw RpcError.notFound("unattached session");
-      return historyImage(hub.state.store, session.agentId, p);
+      return historyImage(hub.state, { ...p, sessionId: session.id });
     });
 
-    conn.onRequest("session/list", (p) => {
-      const agentId = p._meta?.[Agents.sessionKey];
-      const sessions = [...hub.live.values()]
-        .filter((s) => hub.state.agents.has(s.agentId) && (!agentId || s.agentId === agentId) && hub.agent(s.agentId).conversation)
-        .filter((s) => !hub.agent(s.agentId).deleted && !hub.agent(s.agentId).archivedAt)
-        .map((s) => ({
-          sessionId: s.id,
-          cwd: hub.agent(s.agentId).workspace,
-          title: s.rec.title ?? s.agentId,
-          updatedAt: s.rec.updatedAt,
-          _meta: sessionMeta(s),
-        }));
+    on("session/list", () => {
+      const sessions = [...hub.live.values()].flatMap((s) => {
+        const agent = hub.state.agent(s.agentId);
+        if (!agent?.conversation || agent.deleted || agent.archivedAt) return [];
+        return [{ sessionId: s.id, cwd: agent.workspace, title: s.rec.title ?? s.agentId, updatedAt: s.rec.updatedAt, _meta: sessionMeta(s) }];
+      });
       return { sessions };
     });
 
-    conn.onRequest("session/close", (p) => {
+    on("session/close", (p) => {
       const session = hub.session(p.sessionId);
-      // Closing detaches this client. The session belongs to the agent and lives on.
+      // Closing detaches this client; the session lives on.
       session.clients.delete(this);
       this.attached.delete(session);
-      hub.elicitations.detach(session, this);
+      hub.requests.detach(session, this);
       return {};
     });
 
-    conn.onRequest("session/prompt", (p, ctx) => {
+    on("session/prompt", (p, ctx) => {
       const session = this.own(p.sessionId);
       if (!Array.isArray(p.prompt)) throw RpcError.invalidParams("prompt must be an array of content blocks");
       if (!p.prompt.length) throw RpcError.invalidParams("prompt must not be empty");
-      // Older clients submitted targeted question replies in prompt metadata. Never deliver one as new input.
-      if (p._meta && Object.hasOwn(p._meta, "dev.xsb/answer")) throw RpcError.invalidParams("This question has expired");
-      // Answered once it is in the conversation; the user's word never waits behind work (kernel.ts, `deliveryPolicy`).
-      const origin = userOrigin(p);
-      origin.messageId ??= newId("m");
+      // Answered once it is in the conversation (delivery.ts, `fromUser`). A client may name the message to recognise its echo.
+      const named = p._meta?.[OriginExt.key]?.messageId;
+      const messageId: string = typeof named === "string" ? named : newId("m");
+      const origin: OriginMeta = { kind: "user", messageId };
       // The same message sent again (its answer was lost): no second copy.
-      if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
-      session.clearSuggestions();
-      hub.elicitations.cancel(session, "blocking");
-      const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
-      const title = typeof first === "string" ? conversationTitle(first) : "";
-      session.save({ promptedAt: now(), ...(title && { title }) });
-      hub.agentChanged(session.agentId);
-      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
+      if (hub.delivery.known(messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
+      session.prompted(p.prompt);
+      return hub.requests.forward(this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
     });
 
-    conn.onRequest(MessageDelivery.cancel, (p) => {
+    on(MessageDelivery.cancel, (p) => {
       if (typeof p.messageId !== "string") throw RpcError.invalidParams("messageId is required");
       this.own(p.sessionId).cancelQueued(p.messageId);
       return {};
     });
 
-    conn.onRequest(Ledger.status, (p) => {
+    on(Ledger.status, (p) => {
       if (!Array.isArray(p?.messageIds) || p.messageIds.length > 500 || !p.messageIds.every((id: unknown) => typeof id === "string")) throw RpcError.invalidParams("messageIds must be a list of ids");
       return { states: hub.delivery.status(p.messageIds) };
     });
@@ -178,109 +176,80 @@ export class Client {
     // The user's stop: the session's work, and the tasks it works on (delivery.ts, `userStop`).
     conn.onNotification("session/cancel", (p) => {
       const session = hub.live.get(p?.sessionId);
-      if (session) hub.delivery.userStop(session);
+      if (session && !hub.readOnly) hub.delivery.userStop(session);
     });
 
-    conn.onRequest(Boundaries.clear, (p) => {
+    on(Boundaries.clear, (p) => {
       this.own(p.sessionId).clear();
       return {};
     });
 
-    conn.onRequest(SessionControls.get, async (p, ctx) => {
+    on(SessionControls.get, async (p, ctx) => {
       const session = this.own(p.sessionId);
       // Its settings are the backend session's: a new conversation opens one here, given nothing yet (`backendFresh`).
-      if (p.discover === true) await hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => session.ensureBackend());
-      return session.composerState();
+      if (p.discover === true) await hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.ensure());
+      return session.feed.controls();
     });
 
     // The user stops one background item; the turn and the rest of the list are untouched.
-    conn.onRequest(SessionControls.cancelBackground, async (p: CancelBackground) => {
+    on(SessionControls.cancelBackground, async (p: CancelBackground) => {
       if (typeof p?.type !== "string" || typeof p.id !== "string") throw RpcError.invalidParams("type and id are required");
       await this.own(p.sessionId).cancelBackground(p.type, p.id);
       return {};
     });
 
-    conn.onRequest("session/set_config_option", (p, ctx) => {
+    on("session/set_config_option", (p, ctx) => {
       const session = this.own(p.sessionId);
-      return hub.urlElicitations.forward(session.agentId, this, ctx.id, ctx.signal, () => session.setConfig(p));
+      return hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.setConfig(p));
     });
 
-    // ---- agents ------------------------------------------------------------
-
-    conn.onRequest(Agents.list, (p) => {
+    on(Agents.list, (p) => {
       const blocked = hub.archive.blockedAgents();
       const agents = [...hub.state.agents.values()].filter(a => a.conversation && !a.deleted &&
         (p?.includeArchived === true || !a.archivedAt));
       return { agents: agents.map(a => hub.agentInfo(a, blocked)) };
     });
-    conn.onRequest(ConversationArchive.get, () => hub.archive.sweep());
-    conn.onRequest(ConversationArchive.set, p => {
+    on(ConversationArchive.get, () => hub.archive.sweep());
+    on(ConversationArchive.set, p => {
       if (typeof p?.autoArchive !== "boolean") throw RpcError.invalidParams("autoArchive must be a boolean");
       return hub.archive.setPreference(p.autoArchive);
     });
-    conn.onRequest(ConversationArchive.update, p => {
+    on(ConversationArchive.update, p => {
       if (typeof p?.agentId !== "string" || typeof p.archived !== "boolean") throw RpcError.invalidParams("Expected agentId and archived");
       return { agent: hub.agentInfo(hub.archive.update(p.agentId, p.archived)) };
     });
-    conn.onRequest(ToolServers.apply, () => ({ waiting: hub.applyTools() }));
+    on(ToolServers.apply, () => ({ waiting: hub.applyTools() }));
 
     // The user's choices for a main conversation: its title, icon and backend.
-    conn.onRequest(Agents.set, (p) => {
-      const agent = hub.state.agents.get(p?.agentId);
-      if (!agent || agent.deleted) throw RpcError.notFound(`agent ${p?.agentId}`);
-      if (p.title !== undefined && (typeof p.title !== "string" || !p.title.trim() || p.title.trim().length > 64))
+    on(Agents.set, (p) => {
+      const { agentId, title, avatar, backend } = p ?? {};
+      if (title !== undefined && (typeof title !== "string" || !title.trim() || title.trim().length > 64))
         throw RpcError.invalidParams("title must be a nonempty string of at most 64 characters");
-      let next = agent;
-      if (p.avatar !== undefined) {
-        if (typeof p.avatar !== "string" || p.avatar.length > 64 || !/^[a-z0-9-]*$/.test(p.avatar)) throw RpcError.invalidParams("avatar must be a bundled avatar id");
-        const { avatar: _, ...rest } = next;
-        next = p.avatar ? { ...rest, avatar: p.avatar } : rest;
-      }
-      if (p.backend !== undefined && p.backend !== agent.backend) {
-        if (typeof p.backend !== "string") throw RpcError.invalidParams("backend must be a name");
-        hub.backends.spec({ ...agent, backend: p.backend });
-        const session = hub.mainSession(agent.id);
-        if (session.busy) throw new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
-        // A conversation without records changes backend in place; one with records moves to a new conversation
-        // (`Agents.migrate`), whose model reads this one as history.
-        if (conversed(session.rec))
-          throw new RpcError(-32602, "This conversation has records; switching backends moves it to a new conversation.", { errorKind: "backend_started" });
-        next = { ...next, backend: p.backend };
-        // Its backend session held nothing: the new backend opens its own. It still has no records, said outright:
-        // without `conversed` a cleared `backendFresh` would read as records (`conversed`, for older records).
-        session.save({ conversed: false, ...(session.rec.backendSessionId ? { backendSessionId: undefined, backendFresh: undefined, backend: undefined, selectedConfig: undefined } : {}) });
-        hub.backends.stop(agent.id);
-      }
-      hub.state.commit([ops.putAgent(next)]);
-      if (p.title !== undefined) hub.mainSession(agent.id).save({ title: p.title.trim(), titleEdited: true });
-      hub.agentChanged(agent.id);
-      return { agent: hub.agentInfo(hub.agent(agent.id)) };
+      if (avatar !== undefined && (typeof avatar !== "string" || avatar.length > 64 || !/^[a-z0-9-]*$/.test(avatar)))
+        throw RpcError.invalidParams("avatar must be a bundled avatar id");
+      if (backend !== undefined && typeof backend !== "string") throw RpcError.invalidParams("backend must be a name");
+      hub.setAgent(agentId, { title: title?.trim(), avatar, backend });
+      return { agent: hub.agentInfo(hub.agent(agentId)) };
     });
-    conn.onRequest(Agents.migrate, (p) => {
-      const agent = hub.state.agents.get(p?.agentId);
+    on(Agents.migrate, (p) => {
+      const agent = hub.state.agent(p?.agentId);
       if (!agent) throw RpcError.notFound(`agent ${p?.agentId}`);
       if (typeof p.backend !== "string" || !p.backend) throw RpcError.invalidParams("backend must be a name");
       const created = hub.migrate(agent.id, p.backend);
       return { agent: hub.agentInfo(hub.agent(created.agentId)) };
     });
-    conn.onRequest(Agents.delete, async (p) => {
+    on(Agents.delete, async (p) => {
       await hub.deleteConversation(p?.agentId);
       return {};
     });
-    conn.onRequest(Agents.purge, () => hub.purgeDeleted());
+    on(Agents.purge, () => hub.purgeDeleted());
 
-    // ---- backends and tasks ---------------------------------------
-
-    conn.onRequest(Backends.list, () => ({ backends: describeBackends() }));
-    conn.onRequest(Tasks.list, (p) => ({
-      tasks: [...hub.state.tasks.values()].filter(
-        (t) =>
-          (!p.agentId || t.to.agentId === p.agentId) &&
-          (!p.status || t.status === p.status),
-      ),
+    on(Backends.list, () => ({ backends: describeBackends() }));
+    on(Tasks.list, (p) => ({
+      tasks: [...hub.state.tasks.values()].filter((t) => (!p.agentId || t.to.agentId === p.agentId) && (!p.status || t.status === p.status)),
     }));
     // Only a client reaches this, on the user's word: the user may stop any task.
-    conn.onRequest(Tasks.cancel, (p) => {
+    on(Tasks.cancel, (p) => {
       const task = hub.state.tasks.get(p?.taskId);
       if (!task) throw RpcError.notFound(`task ${p?.taskId}`);
       const stopped = hub.delivery.cancelTask(task);
@@ -290,29 +259,22 @@ export class Client {
   }
 
   private attach(session: LiveSession): void {
-    const alreadyAttached = this.attached.has(session);
     session.clients.add(this);
+    if (this.attached.has(session)) return;
     this.attached.add(session);
-    this.hub.permissions.route();
-    if (!alreadyAttached) this.hub.elicitations.attach(session, this);
+    this.hub.requests.attach(session, this);
   }
 
   /** A session this client may drive. Attaching is implicit: the hub is local and single-user. */
   private own(sessionId: string): LiveSession {
     const session = this.hub.session(sessionId);
-    if (!this.attached.has(session)) this.attach(session);
+    this.attach(session);
     return session;
   }
 }
 
-/** Input from a client is the user's; the client may name the message to recognise it when it is echoed. */
-function userOrigin(params: any): OriginMeta {
-  const { messageId, resendOf } = params._meta?.[OriginExt.key] ?? {};
-  return { kind: "user", ...(typeof messageId === "string" ? { messageId } : {}), ...(typeof resendOf === "string" ? { resendOf } : {}) };
-}
-
 function setup(session: LiveSession): Record<string, unknown> {
-  const { configOptions, availableCommands } = session.setup;
+  const { configOptions, availableCommands } = session.binding.setup;
   return { ...(configOptions ? { configOptions } : {}), ...(availableCommands ? { availableCommands } : {}) };
 }
 

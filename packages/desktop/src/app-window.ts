@@ -20,6 +20,9 @@ const windows = new Map<number, AppWindow>();
 /** Where a window and the pointer were when the user pressed on a draggable region of it. */
 const drags = new WeakMap<AppWindow, { x: number; y: number; pointer: [number, number] }>();
 
+/** Whole pixels for Electron. Just left of zero Math.round gives -0, which Electron refuses as an integer and throws. */
+const pixels = (value: number): number => Math.round(value) || 0;
+
 /** `x`, `y`: the pointer on the screen, in the document's CSS pixels (renderer/window-drag.js). */
 ipcMain.on("xsb:drag", (event, phase: unknown, x: unknown, y: unknown) => {
   const win = AppWindow.of(event.sender);
@@ -35,7 +38,7 @@ ipcMain.on("xsb:drag", (event, phase: unknown, x: unknown, y: unknown) => {
   const drag = drags.get(win);
   if (phase !== "move" || !drag) return;
   const zoom = event.sender.getZoomFactor();
-  win.setPosition(Math.round(drag.x + (x - drag.pointer[0]) * zoom), Math.round(drag.y + (y - drag.pointer[1]) * zoom));
+  win.setPosition(pixels(drag.x + (x - drag.pointer[0]) * zoom), pixels(drag.y + (y - drag.pointer[1]) * zoom));
 });
 
 export class AppWindow extends BaseWindow {

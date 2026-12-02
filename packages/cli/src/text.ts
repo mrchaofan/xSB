@@ -26,7 +26,7 @@ const en = {
 
 /cancel stops the current conversation's work.
 `,
-  noProject: (cwd: string) => `no .xsb2 found from ${cwd} upwards; run "xsb init"`,
+  noProject: (cwd: string) => `no .xsb3 found from ${cwd} upwards; run "xsb init"`,
   usage: (line: string) => `usage: ${line}`,
   noValue: (flag: string) => `${flag} needs a value`,
   created: (file: string) => `created ${file}`,
@@ -74,7 +74,7 @@ const zh: typeof en = {
 
 对话中输入 /cancel 停止当前工作。
 `,
-  noProject: (cwd) => `从 ${cwd} 向上没有找到 .xsb2；请先执行 "xsb init"`,
+  noProject: (cwd) => `从 ${cwd} 向上没有找到 .xsb3；请先执行 "xsb init"`,
   usage: (line) => `用法：${line}`,
   noValue: (flag) => `${flag} 后面要跟一个值`,
   created: (file) => `已创建 ${file}`,

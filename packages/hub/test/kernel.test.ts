@@ -1,66 +1,70 @@
 /**
- * The kernel alone: no hub, no sessions, no backend, no ACP. A scratch store, the hooks, and a stand-in for the
- * effectors that says how busy each session is. What is checked here holds for every backend.
+ * The kernel alone: no hub, no sessions, no backend, no ACP. A scratch store and the hooks; what a session would
+ * report is reported by hand. What is checked here holds for every backend.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Addr, Task } from "@xsb/protocol";
-import { Store } from "@xsb/store";
 import { Hooks, isVeto } from "../src/hooks.ts";
 import type { HookReports } from "../src/hooks.ts";
 import { Kernel, SYSTEM, USER } from "../src/kernel.ts";
-import type { KernelHooks, Route } from "../src/kernel.ts";
-import type { MailItem } from "../src/state.ts";
-import { State, ops } from "../src/state.ts";
+import type { KernelHooks, TurnReport } from "../src/kernel.ts";
+import { Paths } from "../src/paths.ts";
+import { PROJECT, State, sessionStream } from "../src/state.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-kernel-"));
-const state = new State(new Store(dir));
-state.load();
-for (const id of ["a", "b", "c"]) state.commit([ops.putAgent({ id, name: id, description: "", backend: "mock", workspace: dir, createdAt: "" })]);
+const paths = new Paths(dir);
+const logged: string[] = [];
+const state = new State(paths, line => logged.push(line));
+for (const id of ["a", "b", "c"]) state.commit(PROJECT, [{ type: "xsb.agent.created", data: { agent: { id, name: id, description: "", backend: "mock", workspace: dir, createdAt: "" } } }]);
+for (const [agentId, sessionId] of [["b", "sb"], ["b", "sx"], ["b", "s1"], ["b", "s2"], ["b", "s3"], ["a", "s4"], ["a", "s5"]]) {
+  state.commit(sessionStream(sessionId), [{ type: "xsb.session.started", data: { agentId, main: false } }]);
+  state.commit(PROJECT, [{ type: "xsb.session.created", data: { sessionId, agentId, main: false } }]);
+}
+/** What a hub start settles, session by session. */
+const restart = (k: Kernel, abandoned: boolean) => {
+  const all = { dropped: [] as ReturnType<Kernel["restart"]>["dropped"], taken: [] as ReturnType<Kernel["restart"]>["taken"] };
+  for (const sessionId of k.state.sessions.keys()) {
+    const { dropped, taken } = k.restart(sessionId, abandoned);
+    all.dropped.push(...dropped);
+    all.taken.push(...taken);
+  }
+  return all;
+};
 
 const vetoes: string[] = [];
-const dead: string[] = [];
-const reports: HookReports = { log: () => {}, vetoed: (point, _p, veto) => vetoes.push(`${point}: ${veto.veto}`), deadLetter: (point) => dead.push(point) };
+const reports: HookReports = { vetoed: (point, _p, veto) => vetoes.push(`${point}: ${veto.veto}`) };
 const hooks: KernelHooks = new Hooks(reports);
-/** Sessions that are busy. */
-const busy = new Set<string>();
-const kernel = new Kernel(state, hooks, (to) => ({ exists: state.agents.has(to.agentId), busy: busy.has(to.sessionId), ...(busy.has(to.sessionId) ? { turn: { id: `turn-${to.sessionId}`, taskIds: [...state.tasks.values()].filter((t) => t.to.sessionId === to.sessionId && t.status === "running").map((t) => t.id) } } : {}) }));
-const routed: { item: MailItem; route: Route }[] = [];
-hooks.on("message.routed", (r) => void routed.push(r));
+const kernel = new Kernel(state, hooks);
 
 const B: Addr = { agentId: "b", sessionId: "sb" };
 let n = 0;
-/** What the user asks of a session: a task, given as their own message. */
-const give = (to: Addr, title: string): Task => kernel.dispatchUser(to, [{ type: "text", text: title }], `msg-${++n}`);
-const mailOf = (task: Task) => [...state.mail.values()].find((m) => m.taskId === task.id)!;
+/** What the user says in a session: accepted, or refused. */
+const say = (to: Addr, text: string, k = kernel) => k.accept(to, [{ type: "text", text }], `msg-${++n}`);
+/** What the user asks of a session with no open task: a task, given as their own message. */
+const give = (to: Addr, title: string): Task => {
+  const accepted = say(to, title);
+  assert.ok(!isVeto(accepted) && accepted.item.kind === "task");
+  return state.tasks.get(accepted.item.taskId!)!;
+};
+const mailOf = (task: Task) => [...state.mail.values()].find((m) => m.taskId === task.id && m.kind === "task")!;
 /** The executor was given it. */
 const handed = (task: Task): Task => {
-  kernel.started(task.id);
+  const item = mailOf(task);
+  kernel.given([{ messageId: item.id, about: { agentId: task.to.agentId, sessionId: task.to.sessionId, from: item.from, taskId: task.id } }], "backend-1", item.id);
   return state.tasks.get(task.id)!;
 };
-const settle = () => hooks.settled();
-
-// Unowned backend execution is a policy hook; its default does not touch business state.
-{
-  const p = { ...B, run: { id: "background", turnId: null }, action: "show" as const };
-  const before = state.tasks.size;
-  assert.deepEqual(hooks.decide("acp.pre_unowned_run", p), p);
-  const customHooks: KernelHooks = new Hooks(reports);
-  new Kernel(state, customHooks, () => ({ exists: true, busy: false }));
-  customHooks.decider("acp.pre_unowned_run", p => ({ ...p, action: "stop" }));
-  assert.equal((customHooks.decide("acp.pre_unowned_run", p) as typeof p).action, "stop");
-  customHooks.decider("acp.pre_unowned_run", () => { throw new Error("policy failed"); });
-  assert.ok(isVeto(customHooks.decide("acp.pre_unowned_run", p)));
-  assert.equal(state.tasks.size, before);
-}
+const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { inserted?: string[] }, record = "", k = kernel) =>
+  k.turnEnded({ taskId: task.id, inserted: [], ...report }, () => record);
 
 // Done and stopped share one pipeline: the end says why and who.
 {
   const t = handed(give(B, "done"));
   assert.equal(t.initiator.kind, "user");
-  kernel.turnEnded("sb", "end_turn", () => "DONE");
+  assert.equal(t.status, "running");
+  ended(t, { stopReason: "end_turn" }, "DONE");
   assert.deepEqual([state.tasks.get(t.id)!.status, state.tasks.get(t.id)!.result], ["completed", "DONE"]);
   assert.deepEqual(state.tasks.get(t.id)!.ended, { reason: "completed", stopper: SYSTEM });
   const u = handed(give(B, "by the user"));
@@ -76,7 +80,7 @@ const settle = () => hooks.settled();
 {
   const t = give(B, "kept");
   const audit = new Hooks(reports) as KernelHooks;
-  const guarded = new Kernel(state, audit, () => ({ exists: true, busy: false }));
+  const guarded = new Kernel(state, audit);
   audit.decider("task.pre_stop", (p) => (p.stopper.kind === "system" ? { veto: "not the system's" } : p));
   const refused = guarded.stop(t, SYSTEM, { status: "cancelled", reason: "cancelled", result: "" });
   assert.ok(isVeto(refused));
@@ -86,7 +90,7 @@ const settle = () => hooks.settled();
   const thrown = guarded.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
   assert.deepEqual(thrown, { veto: "task.pre_stop: quota" });
   assert.equal(state.tasks.get(t.id)!.status, "queued");
-  const whole = guarded.stopSessions([{ to: B, pending: [], sent: [], inserted: [] }]);
+  const whole = guarded.stopSession(B);
   assert.ok(isVeto(whole), "a user stop of a session is vetoed as a whole");
   assert.equal(state.tasks.get(t.id)!.status, "queued");
   assert.ok(state.mail.has(mailOf(t).id), "nothing was taken back by the vetoed stop");
@@ -94,191 +98,214 @@ const settle = () => hooks.settled();
   console.log("ok 2 deciders veto, fail-closed");
 }
 
-// One pipeline, `message.pre_deliver`: the user's word goes into a busy session's running work, else is a turn.
+// One open task per session; `message.pre_deliver` and `message.pre_submit` decide what is delivered, and as what.
 {
-  const say = (from: MailItem["from"], text: string, to: Addr = B) => kernel.post({ to, from, kind: "message", prompt: [{ type: "text", text }] });
-  busy.add("sb");
-  const user = say({ kind: "user" }, "from the user");
-  assert.equal(user.route, "interject");
-  assert.equal(state.ledger.get(user.item.id)!.state, "submitted");
-  busy.clear();
-  const idle = say({ kind: "user" }, "now idle");
-  assert.equal(idle.route, "turn");
-  assert.equal(state.ledger.get(idle.item.id)!.state, "submitted");
-  const gone = say({ kind: "user" }, "nobody", { agentId: "ghost", sessionId: "sg" });
-  assert.equal(gone.route, "drop");
-  assert.equal(state.ledger.get(gone.item.id)!.state, "discarded_unseen");
-  assert.ok(!state.mail.has(gone.item.id));
-  const lost = give({ agentId: "ghost", sessionId: "sg" }, "a task for nobody");
-  await settle();
-  assert.equal(state.tasks.get(lost.id)!.status, "failed", "a task that cannot be delivered is an error");
-  assert.equal(state.tasks.get(lost.id)!.ended?.reason, "error");
-  hooks.decider("message.pre_deliver", (p) => { if (p.item.prompt?.[0]?.type === "text" && p.item.prompt[0].text === "boom") throw new Error("broken policy"); return p; });
-  const boom = say({ kind: "user" }, "boom");
-  assert.equal(boom.route, "drop", "a delivery policy that throws drops it (fail-closed)");
-  assert.equal(state.ledger.get(boom.item.id)!.state, "discarded_unseen");
-  kernel.ack([user.item.id, idle.item.id]);
-  console.log("ok 3 arbitration");
+  const first = say(B, "opens a task"), more = say(B, "more of it");
+  assert.ok(!isVeto(first) && !isVeto(more));
+  assert.equal(first.item.kind, "task");
+  assert.deepEqual([more.item.kind, more.item.taskId], ["message", first.item.taskId], "what the user says next is more of the open task");
+  assert.equal(kernel.openTask(B.sessionId)!.id, first.item.taskId);
+  assert.equal(state.ledger.get(first.item.id)!.state, "submitted");
+  assert.equal(state.ledger.get(more.item.id)!.state, "submitted");
+  let policy = true;
+  hooks.decider("message.pre_deliver", (p) => {
+    const said = p.item.prompt?.[0]?.type === "text" ? p.item.prompt[0].text : "";
+    if (policy && said === "boom") throw new Error("broken policy");
+    return policy && said === "nobody" ? { veto: "not deliverable" } : p;
+  });
+  hooks.decider("message.pre_submit", (p) => policy && p.prompt[0]?.type === "text" && p.prompt[0].text === "rewrite me" ? { ...p, prompt: [{ type: "text", text: "rewritten" }] } : p);
+  const boom = say(B, "boom");
+  assert.ok(isVeto(boom), "a delivery policy that throws refuses it (fail-closed)");
+  assert.equal(state.ledger.get(`msg-${n}`)!.state, "discarded_unseen");
+  assert.ok(!state.mail.has(`msg-${n}`));
+  assert.equal(state.tasks.get(first.item.taskId!)!.status, "queued", "a refused message of an open task leaves the task alone");
+  const rewritten = say(B, "rewrite me");
+  assert.ok(!isVeto(rewritten));
+  assert.deepEqual(rewritten.prompt, [{ type: "text", text: "rewritten" }]);
+  assert.deepEqual(rewritten.item.prompt, [{ type: "text", text: "rewrite me" }], "the mail keeps what the user said");
+  kernel.stop(state.tasks.get(first.item.taskId!)!, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  const lost = say(B, "nobody");
+  assert.ok(isVeto(lost));
+  const lostTask = [...state.tasks.values()].at(-1)!;
+  assert.equal(lostTask.status, "failed", "a task that cannot be delivered is an error");
+  assert.equal(lostTask.ended?.reason, "error");
+  assert.equal(kernel.openTask(B.sessionId), undefined);
+  policy = false;
+  console.log("ok 3 one open task; delivery decisions");
 }
 
-// Implicit completion: a turn's end ends the session's tasks with its last words, as task.pre_complete judges.
+// Implicit completion: a turn's end ends its task with the record of the work, as task.pre_complete judges.
 {
   const plain = handed(give(B, "implicit"));
-  kernel.turnEnded("sb", "end_turn", () => "THE ANSWER");
+  ended(plain, { stopReason: "end_turn" }, "THE ANSWER");
   assert.deepEqual([state.tasks.get(plain.id)!.status, state.tasks.get(plain.id)!.result], ["completed", "THE ANSWER"]);
 
   const limited = handed(give(B, "limited"));
-  kernel.turnEnded("sb", "max_tokens", () => "half");
+  ended(limited, { stopReason: "max_tokens" }, "half");
   assert.equal(state.tasks.get(limited.id)!.status, "failed");
   assert.match(state.tasks.get(limited.id)!.result!, /half\n\(The turn ended: max_tokens\.\)/);
 
   const cancelled = handed(give(B, "cancelled turn"));
-  kernel.turnEnded("sb", "cancelled", () => "cut");
-  assert.equal(state.tasks.get(cancelled.id)!.status, "running", "a cancelled turn's tasks end by their stop, not by it");
-  kernel.turnEnded("sb", "end_turn", () => "later", "backend crashed");
+  ended(cancelled, { stopReason: "cancelled" }, "cut");
+  assert.equal(state.tasks.get(cancelled.id)!.status, "running", "a cancelled turn's task ends by its stop, not by it");
+  ended(cancelled, { stopReason: "end_turn", continues: true }, "unfinished");
+  assert.equal(state.tasks.get(cancelled.id)!.status, "running", "input carried into the next turn carries the task");
+  ended(cancelled, { stopReason: "end_turn", failure: "backend crashed" }, "later");
   assert.equal(state.tasks.get(cancelled.id)!.status, "failed");
   assert.equal(state.tasks.get(cancelled.id)!.ended?.reason, "error");
 
+  const never = give(B, "never given");
+  ended(never, { stopReason: "end_turn", failure: "could not bind" });
+  assert.equal(state.tasks.get(never.id)!.status, "failed", "a failed turn fails its task even if it never reached the model");
+
   const judged = new Hooks(reports) as KernelHooks;
-  const judging = new Kernel(state, judged, () => ({ exists: true, busy: false }));
+  const judging = new Kernel(state, judged);
   judged.decider("task.pre_complete", (p) => (p.result === "BAD" ? { ...p, verdict: "fail", why: "rejected" } : p));
   const bad = handed(give(B, "judged"));
-  judging.turnEnded("sb", "end_turn", () => "BAD");
+  ended(bad, { stopReason: "end_turn" }, "BAD", judging);
   assert.deepEqual([state.tasks.get(bad.id)!.status, state.tasks.get(bad.id)!.result, state.tasks.get(bad.id)!.ended?.reason], ["failed", "BAD\nrejected", "error"]);
   judged.decider("task.pre_complete", () => { throw new Error("judge down"); });
   const vetoed = handed(give(B, "unjudged"));
-  judging.turnEnded("sb", "end_turn", () => "OK");
+  ended(vetoed, { stopReason: "end_turn" }, "OK", judging);
   assert.equal(state.tasks.get(vetoed.id)!.status, "running", "a throwing judge does not complete it (fail-closed)");
   kernel.stop(state.tasks.get(vetoed.id)!, USER, { status: "cancelled", reason: "cancelled", result: "" });
 
   const old = handed(give(B, "pre-upgrade task"));
   const oldRecord = { ...old, produces: "frame", inputs: ["character/lead"] };
-  state.commit([ops.putTask(oldRecord)]);
-  kernel.turnEnded("sb", "end_turn", () => "Frame saved to shot.png");
+  state.commit(sessionStream(old.to.sessionId), [{ type: "xsb.task.created", data: { task: oldRecord } }]);
+  ended(old, { stopReason: "end_turn" }, "Frame saved to shot.png");
   assert.equal(state.tasks.get(old.id)!.status, "completed");
   assert.equal(state.tasks.get(old.id)!.result, "Frame saved to shot.png");
   console.log("ok 4 implicit completion");
 }
 
-// The ledger only moves forward, from the receipts and what follows them; the stop of a turn decides the rest.
+// The ledger only moves forward, from the receipts and the end of their turn; the stop of a turn decides the rest.
 {
   const about = { agentId: "b", sessionId: "sx", from: { kind: "user" } as const };
-  const receipt = (messageId: string, inserted = true) => hooks.emit("message.insertion_receipt", { messageId, about, inserted });
-  receipt("m1");
-  receipt("m2", false);
-  hooks.emit("acp.turn_ended", { agentId: "b", sessionId: "sx", turnId: "turn-sx", stopReason: "cancelled", failed: false });
-  await settle();
+  kernel.receipt("m1", about, "inserted");
+  kernel.receipt("m2", about, "not_inserted");
+  kernel.turnEnded({ stopReason: "cancelled", inserted: ["m1"] }, () => "");
   assert.equal(state.ledger.get("m1")!.state, "inserted_unprocessed");
   assert.equal(state.ledger.get("m2")!.state, "discarded_unseen", "-32800: it never got in");
-  hooks.emit("acp.session_update", { agentId: "b", sessionId: "sx", source: { agentId: "b", sessionId: "sx", turnId: null }, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "on" } } as any });
-  await settle();
-  assert.equal(state.ledger.get("m1")!.state, "inserted_unprocessed", "output does not prove model receipt");
-  kernel.mark("m1", "queued");
+  kernel.mark("m1", "submitted");
   assert.equal(state.ledger.get("m1")!.state, "inserted_unprocessed", "never back");
-  receipt("m3");
-  hooks.emit("acp.turn_ended", { agentId: "b", sessionId: "sx", turnId: "turn-sx", stopReason: "cancelled", failed: false });
-  hooks.emit("acp.session_renewed", { agentId: "b", sessionId: "sx" });
-  await settle();
-  assert.equal(state.ledger.get("m3")!.state, "inserted_unprocessed", "renewal cannot revoke the original insertion");
-  receipt("m4");
-  await settle();
+  kernel.receipt("m3", about, "inserted");
+  kernel.turnEnded({ stopReason: "end_turn", failure: "backend gone", inserted: ["m3"] }, () => "");
+  assert.equal(state.ledger.get("m3")!.state, "inserted_unprocessed", "a failure cannot revoke the insertion");
+  kernel.receipt("m4", about, "inserted");
+  kernel.turnEnded({ stopReason: "end_turn", inserted: ["m4"] }, () => "");
   kernel.mark("m4", "discarded_unseen");
   assert.equal(state.ledger.get("m4")!.state, "inserted", "what got in is not said never to have");
+  kernel.receipt("m5", about, "unknown");
+  assert.equal(state.ledger.get("m5")!.state, "insertion_uncertain");
+  kernel.receipt("m5", about, "inserted");
+  assert.equal(state.ledger.get("m5")!.state, "inserted", "real evidence of insertion still upgrades it");
   console.log("ok 5 ledger");
 }
 
-// Observers: isolated, tried again, then a dead letter.
+// Observers get the kernel's events as they are committed, with the views already current; one that throws, or
+// rejects, is logged and keeps neither the commit nor the others from the event.
 {
   let tries = 0;
-  let others = 0;
-  hooks.on("task.created", () => {
-    tries++;
-    throw new Error("broken");
-  });
-  hooks.on("task.created", () => void others++);
+  const seen: string[] = [];
+  const offs = [
+    state.on("xsb.task.created", () => {
+      tries++;
+      throw new Error("broken");
+    }),
+    state.on("xsb.task.", async ({ event }) => { if (event.type === "xsb.task.ended") throw new Error("broken later"); }),
+    state.on("xsb.", ({ event, stream, seq }) => {
+      const data = event.data as any;
+      const id = data.taskId ?? data.task?.id ?? data.entry?.messageId ?? data.item?.id;
+      const status = data.task ? state.tasks.get(id)?.status : data.taskId ? state.tasks.get(id)?.status : data.entry?.state;
+      assert.equal(stream, sessionStream(B.sessionId));
+      assert.ok(seq > 0, "committed");
+      seen.push(`${event.type} ${status ?? ""}`.trim());
+    }),
+  ];
   const t = give(B, "observed");
-  await settle();
-  assert.deepEqual([tries, others, dead], [3, 1, ["task.created"]]);
+  assert.equal(state.tasks.get(t.id)!.status, "queued", "the commit stands");
   kernel.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  await new Promise(setImmediate);
+  for (const off of offs) off();
+  assert.equal(tries, 1);
+  assert.deepEqual(seen, [
+    "xsb.task.created queued", "xsb.inbox.added", "xsb.ledger.marked submitted",
+    "xsb.ledger.marked discarded_unseen", "xsb.inbox.removed", "xsb.task.ended cancelled",
+  ]);
+  assert.deepEqual(logged.map(line => line.replace(/ on .*/, "")), ["subscriber xsb.task.created failed", "observer xsb.task. failed"]);
   console.log("ok 6 observers");
 }
 
 // A stop ends its task when it is committed: a turn that ends afterwards does not complete it, a restart keeps it
 // stopped, and what got into the conversation is not said never to have.
 {
-  busy.add("sb");
   const t = handed(give(B, "stopped across a restart"));
   const mail = mailOf(t);
   kernel.mark(mail.id, "inserted");
-  assert.equal(kernel.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "no" }), undefined);
+  assert.equal(kernel.stopSession(B), undefined);
   assert.deepEqual([state.tasks.get(t.id)!.status, state.tasks.get(t.id)!.ended], ["cancelled", { reason: "cancelled", stopper: USER }]);
   assert.equal(kernel.stop(state.tasks.get(t.id)!, USER, { status: "cancelled", reason: "cancelled", result: "" }), undefined, "stopped once");
   assert.equal(state.ledger.get(mail.id)!.state, "inserted", "the ledger keeps what happened");
-  kernel.turnEnded("sb", "end_turn", () => "unrelated words");
+  ended(t, { stopReason: "end_turn" }, "unrelated words");
   assert.equal(state.tasks.get(t.id)!.status, "cancelled", "a turn's end does not complete a stopped task");
-  const again = new State(new Store(dir));
-  again.load();
-  new Kernel(again, new Hooks(reports), () => ({ exists: true, busy: false })).resume();
+  const again = new State(paths);
+  restart(new Kernel(again, new Hooks(reports)), false);
   assert.equal(again.tasks.get(t.id)!.status, "cancelled");
-  busy.delete("sb");
   console.log("ok 7 a stop survives a restart; the ledger is not rewritten");
 }
 
-// Resume never replays: unsent mail is discarded (its task fails), mail in doubt is uncertain, taken-in mail is settled.
+// A restart never replays: unsent mail is discarded, mail in doubt is uncertain, taken-in mail is settled; the tasks fail.
 {
-  const unsent = give(B, "never sent");
-  const offered = give(B, "offered, unanswered");
-  kernel.offered([{ messageId: mailOf(offered).id, about: { agentId: "b", sessionId: "sb", from: { kind: "user" } } }], "backend-1", "k1");
-  const inside = handed(give(B, "in the conversation"));
+  const [S1, S2, S3] = ["s1", "s2", "s3"].map((sessionId) => ({ agentId: "b", sessionId }));
+  const unsent = give(S1, "never sent");
+  const offered = handed(give(S2, "offered, unanswered"));
+  const inside = handed(give(S3, "in the conversation"));
   const insideMail = mailOf(inside);
   kernel.mark(insideMail.id, "inserted");
   const ids = [unsent, offered, inside].map((t) => mailOf(t).id);
-  await settle();
-  routed.length = 0;
-  const taken = kernel.resume();
-  await settle();
-  assert.equal(routed.length, 0, "nothing is routed again");
-  assert.ok(ids.every((id) => !state.mail.has(id)));
+  const { dropped, taken } = restart(kernel, false);
+  assert.equal(state.mail.size, 0, "nothing waits to be given again");
   assert.equal(state.ledger.get(ids[0])!.state, "discarded_unseen");
   assert.equal(state.ledger.get(ids[1])!.state, "insertion_uncertain");
   assert.equal(state.ledger.get(ids[2])!.state, "inserted");
-  assert.deepEqual(taken.get("sb")?.map((m) => m.id), [insideMail.id]);
+  assert.deepEqual(dropped.map((m) => m.id).sort(), ids.slice(0, 2).sort());
+  assert.deepEqual(taken.map((m) => m.id), [insideMail.id]);
   assert.ok([unsent, offered, inside].every((t) => state.tasks.get(t.id)!.status === "failed"));
-  console.log("ok 8 resume does not replay");
+  assert.match(state.tasks.get(inside.id)!.result!, /how far it got is unknown/);
+  console.log("ok 8 restart does not replay");
 }
 
-// Abandon: everything open ends as interrupted by the user; all mail leaves the inboxes unseen.
+// Abandoned: the same settlement, but what was open ends as interrupted by the user.
 {
-  give(B, "left open");
-  handed(give(B, "left running"));
-  const { tasks, mail } = kernel.abandon();
-  assert.equal(tasks, 2);
-  assert.equal(mail, 2);
+  const left = give({ agentId: "a", sessionId: "s4" }, "left open");
+  const running = handed(give({ agentId: "a", sessionId: "s5" }, "left running"));
+  const [leftId, offeredId] = [mailOf(left).id, mailOf(running).id];
+  restart(kernel, true);
   assert.equal(state.mail.size, 0);
-  assert.ok([...state.tasks.values()].every((t) => t.status !== "running" && t.status !== "queued"));
-  assert.ok([...state.tasks.values()].filter((t) => t.status === "interrupted").every((t) => t.ended!.stopper.kind === "user"));
-  console.log("ok 9 abandon");
+  assert.ok([left, running].every((t) => state.tasks.get(t.id)!.status === "interrupted" && state.tasks.get(t.id)!.ended!.stopper.kind === "user"));
+  assert.equal(state.ledger.get(offeredId)!.state, "insertion_uncertain", "what the backend was offered is in doubt, not unseen");
+  assert.equal(state.ledger.get(leftId)!.discardReason, "abandoned");
+  console.log("ok 9 abandoned");
 }
 
-// Durable terminal prompts/tasks cannot be routed into new work, at routing or when the hub resumes.
+// Durable terminal prompts/tasks cannot become work again, when a session would take them or when the hub restarts.
 {
-  const message = kernel.post({ to: B, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "discarded" }] }).item;
-  kernel.mark(message.id, "discarded_unseen");
-  const task = handed(give(B, "finished before mail acknowledgement"));
-  const taskMail = mailOf(task);
-  kernel.turnEnded("sb", "end_turn", () => "done");
-  assert.ok(state.mail.has(taskMail.id));
-  await settle();
-  routed.length = 0;
-  kernel.resume(); await settle();
-  assert.ok(!routed.some(r => r.item.id === message.id || r.item.id === taskMail.id));
-  assert.ok(!state.mail.has(message.id) && !state.mail.has(taskMail.id));
+  const message = say(B, "discarded");
+  assert.ok(!isVeto(message));
+  kernel.mark(message.item.id, "discarded_unseen");
+  const task = state.tasks.get(message.item.taskId!)!;
+  handed(task);
+  ended(task, { stopReason: "end_turn" }, "done");
+  assert.ok(state.mail.has(message.item.id), "its mail is still in the inbox");
+  restart(kernel, false);
+  assert.ok(!state.mail.has(message.item.id));
   assert.equal(state.tasks.get(task.id)!.status, "completed");
-  // A discarded input settles its open task as an error rather than delivering it.
+  // A discarded input settles its open task as an error rather than being given.
   const late = give(B, "discarded before delivery");
   const lateMail = mailOf(late);
   kernel.mark(lateMail.id, "discarded_unseen");
-  assert.equal(kernel.route(lateMail), "drop");
+  assert.equal(kernel.settled(lateMail), true);
   assert.equal(state.tasks.get(late.id)!.status, "failed");
   assert.ok(!state.mail.has(lateMail.id));
   console.log("ok 10 terminal input is not replayed");

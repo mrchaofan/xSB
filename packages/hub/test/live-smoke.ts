@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Agents, Connection, PROTOCOL_VERSION } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { backends, findCommand } from "../src/config.ts";
-import { Paths } from "../src/paths.ts";
+import { records } from "./fixtures.ts";
 
 const backend = process.env.XSB_LIVE_BACKEND;
 if (backend !== "codex" && backend !== "claude") throw Error("Set XSB_LIVE_BACKEND=codex or claude. This invokes a real model.");
@@ -19,7 +19,7 @@ const wrapper = fileURLToPath(new URL(`../../desktop/dist/bin/${backend === "cod
 const spec = findCommand(configured.command) ? configured : { command: process.execPath, args: [wrapper] };
 process.env.XSB_HOME = path.join(project, "home");
 fs.mkdirSync(process.env.XSB_HOME);
-fs.mkdirSync(path.join(project, ".xsb2"));
+fs.mkdirSync(path.join(project, ".xsb3"));
 fs.writeFileSync(path.join(process.env.XSB_HOME, "config.json"), JSON.stringify({ version: 1, backends: { [backend]: spec } }));
 
 const hub = new Hub(project);
@@ -39,7 +39,7 @@ async function run() {
   const session = hub.session(sessionId);
   await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "杭州属于哪个省？用省名回答。" }] });
   await session.current?.done.promise;
-  answer = hub.state.store.read(Paths.transcript(session.agentId, sessionId))
+  answer = records(hub.state, sessionId)
     .filter(r => r.update?.sessionUpdate === "agent_message_chunk")
     .map(r => r.update.content.text ?? "").join("");
   assert.match(answer, /浙江/);

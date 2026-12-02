@@ -21,7 +21,7 @@ if (!process.versions.electron) {
   } finally {
     for (const entry of fs.readdirSync(scratch, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const info = path.join(scratch, entry.name, ".xsb2", "run", "hub.json");
+      const info = path.join(scratch, entry.name, ".xsb3", "run", "hub.json");
       if (!fs.existsSync(info)) continue;
       try {
         process.kill(JSON.parse(fs.readFileSync(info, "utf8")).pid);
@@ -37,7 +37,7 @@ const root = path.resolve(__dirname, "../../.."),
   scratch = process.env.XSB_TEST_PROFILE;
 app.setPath("userData", path.join(scratch, "profile"));
 const workspace = path.join(scratch, "project");
-fs.mkdirSync(path.join(workspace, ".xsb2"), { recursive: true });
+fs.mkdirSync(path.join(workspace, ".xsb3"), { recursive: true });
 process.env.XSB_HOME = path.join(scratch, "home");
 fs.mkdirSync(process.env.XSB_HOME);
 fs.writeFileSync(

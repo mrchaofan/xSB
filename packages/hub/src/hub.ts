@@ -1,60 +1,58 @@
-import { UrlElicitations } from "./url-elicitation.ts";
-import { Lifecycle } from "./lifecycle.ts";
 /**
- * The hub: the one long-running process of a project.
+ * The hub, the one long-running process of a project, and its composition root:
  *
- *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> LiveSession --ACP--> Backend
- *   Kernel --hooks--> Delivery (into sessions), Audit, the clients
+ *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> Delivery --> Kernel, LiveSession --ACP--> Backend
  *
- * This class is the composition root. It owns the registries (agents,
- * sessions, connected clients) and the two sockets, and wires the rest:
- * `kernel` decides everything about tasks and mail without knowing ACP, and
- * says so on its hooks; the effectors registered there act on it (`delivery`
- * into sessions, the audit and the clients' feed). `backends` runs the agent processes, `permissions`
- * finds a human for a backend's question.
- * All durable state is in `state`.
+ * It owns the registries (agents, sessions, clients) and the two sockets. `kernel` keeps tasks, inboxes and the
+ * ledger without knowing ACP; `delivery` carries what the user does; `hooks` is where extensions decide, before a
+ * change is appended, and `on` where they and the clients' feed observe the streams; `requests` finds a human for what
+ * a backend asks. All durable state is in `state`.
+ *
+ * A project whose manifest requires what this build does not know is opened read-only (`readOnly`): what it holds
+ * can be read, and every command that would write is refused where it comes in (acp-server.ts).
  */
 import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { Agents, Connection, Ledger, PluginPublication, RpcError, Tasks, failure, errorMessage } from "@xsb/protocol";
-import type { AgentInfo, AgentSpec, McpServer } from "@xsb/protocol";
-import { Store, atomicWrite, syncDirectory } from "@xsb/store";
+import type { AgentInfo, AgentSpec, Boundary, Language, McpServer } from "@xsb/protocol";
 import { Client } from "./acp-server.ts";
-import { auditHook, auditReports } from "./audit.ts";
 import { BackendPool } from "./backends.ts";
-import { consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
-import { contextPolicy } from "./context.ts";
-
+import { adoptProjectLanguage, backendLimits, backendSpec, consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
+import type { BackendLimits } from "./config.ts";
 import { Delivery } from "./delivery.ts";
+import { Extension } from "./extensions.ts";
+import type { ExtensionSetup } from "./extensions.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
 import { Kernel } from "./kernel.ts";
-import type { KernelHooks } from "./kernel.ts";
+import type { KernelDecide } from "./kernel.ts";
 import { activePlugins, toolsKey } from "./plugins.ts";
 import { contextServer, serveToolContext } from "./tool-context.ts";
 import type { ContextOwner } from "./tool-context.ts";
 import { servePublications } from "./publications.ts";
 import type { Publisher } from "./publications.ts";
-import { randomBytes } from "node:crypto";
 import { Paths } from "./paths.ts";
-import { Permissions } from "./permissions.ts";
-import { Elicitations } from "./elicitations.ts";
-import { conversationPrompt, conversationRecord, isXsbText } from "./prompts.ts";
-import { contextFile, contextRef } from "./context.ts";
-import { turnsSinceCleared } from "./transcript.ts";
-import { Boundaries, Question } from "@xsb/protocol";
-import type { SessionUpdate } from "@xsb/protocol";
-import path from "node:path";
+import { Requests } from "./requests.ts";
+import { conversationPrompt, conversationRecord, migrationHandoff } from "./prompts.ts";
 import type { ToolOrigin } from "./prompts.ts";
+import { contextRef } from "./context.ts";
+import { historyFiles } from "./history.ts";
+import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
 import { LiveSession } from "./session.ts";
-import type { MailItem, SessionRec } from "./state.ts";
-import { State, conversed, ops } from "./state.ts";
+import type { SessionDecide } from "./session.ts";
+import type { Observer, SessionRec } from "./state.ts";
+import { PROJECT, State, sessionOf, sessionStream } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 /** How long deleting a conversation waits for its stopped turns to end: past a session's own 10 s stop timeout. */
 const DELETE_STOP_WAIT_MS = 15_000;
 
-type PublicationGrant = { publisher: Publisher; origin: LiveSession; toolKey: string; bound: () => boolean };
+export type HubHooks = Hooks<KernelDecide & SessionDecide>;
+
+/** A plugin's publication credential: valid while its backend binding is (`bound`) and the plugin is as it was. */
+type PublicationGrant = Publisher & { toolKey: string; bound: () => boolean };
 
 export class Hub {
   readonly paths: Paths;
@@ -62,14 +60,13 @@ export class Hub {
   readonly live = new Map<string, LiveSession>();
   readonly clients = new Set<Client>();
   readonly backends: BackendPool;
+  readonly hooks: HubHooks;
   readonly kernel: Kernel;
   readonly delivery: Delivery;
   readonly archive: Archive;
-  readonly permissions: Permissions;
-  readonly elicitations: Elicitations;
-  readonly lifecycle: Lifecycle;
-  readonly urlElicitations: UrlElicitations;
-  /** Set by `shutdown`: turns that die with it stay unacknowledged and run again on the next start. */
+  readonly requests: Requests;
+  readonly readOnly: boolean;
+  /** Nothing starts; turns cut short stay unacknowledged and the next start settles them without replaying (Kernel.restart). */
   stopping = false;
 
   private servers: net.Server[] = [];
@@ -77,74 +74,72 @@ export class Hub {
   private publicationTokens = new Map<string, PublicationGrant>();
   private mcpClients = new Set<Connection>();
   private failedStorage?: Promise<void>;
-  private maintenanceScheduled = false;
 
-  constructor(project: string, siblingRoots: string[] = []) {
+  /** `extensions` are set up before any stream is read; one whose setup throws is logged, and the hub goes on. */
+  constructor(project: string, options: { siblingRoots?: string[]; extensions?: ExtensionSetup[] } = {}) {
     this.paths = new Paths(project);
-    const store = new Store(this.paths.dir);
-    const legacy = fs.existsSync(path.join(this.paths.dir, "project.json")) ? undefined : store.read("conversations/agents.jsonl").map(r => r.agent).find(a => a?.conversation && typeof a.workspace === "string")?.workspace;
-    this.paths.prepare(legacy, siblingRoots);
-    this.state = new State(store, this.paths);
-    this.state.load();
-    this.resumeCleanup();
-    const movedBindings = [...this.state.sessions.values()].filter(rec => rec.backendSessionId &&
-      (rec.backendWorkspace ? rec.backendWorkspace !== this.state.agents.get(rec.agentId)?.workspace : this.paths.moved || this.paths.previousRoots.length > 0));
-    if (movedBindings.length) this.state.commit(movedBindings.map(rec => ops.putSession({ ...rec, backendSessionId: undefined, backendFresh: undefined, renew: "project_moved", used: undefined })));
+    this.paths.prepare(options.siblingRoots ?? []);
+    this.readOnly = this.paths.readOnly;
+    this.state = new State(this.paths, (line) => this.log(line));
+    this.state.onFailure = error => { void this.storageFailed(error); };
+    const named = new Set<string>();
+    for (const { name, setup } of options.extensions ?? []) {
+      try {
+        if (named.has(name)) throw new Error("another extension has this name");
+        named.add(name);
+        setup(new Extension(this, name));
+      } catch (error) { this.log(`extension ${name} left out: ${errorMessage(error)}`); }
+    }
+    if (!this.readOnly) {
+      this.state.prune();
+      // A binding made where the project was before cannot be resumed here: the next turn hands over instead.
+      for (const rec of this.state.sessions.values()) {
+        if (rec.backendSessionId && rec.backendWorkspace !== this.state.agent(rec.agentId)?.workspace)
+          this.state.commit(sessionStream(rec.id), [{ type: "xsb.backend.released", data: { reason: "project_moved", renew: "project_moved" } }]);
+      }
+    }
     this.backends = new BackendPool((line) => this.log(line), {
-      url: (backend, request, signal) => this.urlElicitations.request(backend, request, signal),
-      urlComplete: (backend, id) => this.urlElicitations.complete(backend, id),
+      url: (backend, request, signal) => this.requests.url(backend, request, signal),
+      urlComplete: (backend, id) => this.requests.complete(backend, id),
+      requestSent: (conn, id) => this.requests.sent(conn, id),
     });
-    const hooks: KernelHooks = new Hooks(auditReports(this.state.store, (line) => this.log(line)));
-    this.kernel = new Kernel(this.state, hooks, (to) => this.delivery.recipient(to));
-    this.lifecycle = new Lifecycle(hooks);
-    this.urlElicitations = new UrlElicitations(this);
+    // Vetoes go to the audit, a record for people, never read back: what happened is in the streams.
+    this.hooks = new Hooks({ vetoed: (point, payload, veto) => fs.appendFileSync(this.paths.audit, JSON.stringify({ ts: now(), point, veto: veto.veto, payload }) + "\n") });
+    this.kernel = new Kernel(this.state, this.hooks);
+    this.requests = new Requests(this);
     this.delivery = new Delivery(this);
     this.archive = new Archive(this);
-    auditHook(hooks, this.state.store);
-    // UserFeedHook: what the clients are shown of tasks and of the ledger.
-    hooks.on("task.changed", (task) => { this.broadcast(Tasks.update, { task }); this.archive.refreshSoon(); });
-    hooks.on("message.ledger", (entry) => this.broadcast(Ledger.update, { entry }));
-    // A conversation that was working when its tool servers changed takes them when that work is over.
-    hooks.on("acp.turn_ended", ({ agentId }) => {
-      if (this.toolsPending.has(agentId)) setImmediate(() => this.retool(agentId));
+    this.on("xsb.task.", ({ event }) => {
+      const data = event.data as { taskId?: string; task?: { id: string } };
+      const task = this.state.tasks.get(data.taskId ?? data.task?.id ?? "");
+      if (task) this.broadcast(Tasks.update, { task });
+      this.archive.refreshSoon();
     });
-    this.permissions = new Permissions(this);
-    this.elicitations = new Elicitations(this);
-    hooks.on("acp.turn_changed", () => this.archive.refreshSoon());
-    hooks.on("session.background_changed", () => this.archive.refreshSoon());
+    this.on("xsb.ledger.marked", ({ event }) => this.broadcast(Ledger.update, { entry: (event.data as { entry: unknown }).entry }));
+    // A conversation that was working when its tool servers changed takes them when that work is over.
+    this.on("xsb.turn.ended", ({ stream }) => {
+      const agentId = this.state.session(sessionOf(stream)!)?.agentId;
+      if (agentId && this.toolsPending.has(agentId)) setImmediate(() => this.retool(agentId));
+    });
+    this.on("live.turn.changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
-    for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, this.titled(rec)));
-    this.state.store.onFailure = error => { void this.storageFailed(error); };
-    this.state.onMaintenanceNeeded = () => {
-      if (this.maintenanceScheduled || this.stopping) return;
-      this.maintenanceScheduled = true;
-      setImmediate(() => {
-        this.maintenanceScheduled = false;
-        if (!this.stopping) {
-          try { this.state.compact(); } catch (error) { this.log(`storage maintenance failed: ${errorMessage(error)}`); }
-        }
-      });
-    };
+    for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, rec));
   }
 
   log(line: string): void {
     process.stderr.write(`${now()} ${line}\n`);
   }
 
-  // ---- lifecycle ----------------------------------------------------------
+  /** Observe the streams: the events whose type starts with `prefix`, as they are appended (State.on). */
+  on(prefix: string, observer: Observer): () => void {
+    return this.state.on(prefix, observer);
+  }
+
 
   async start(): Promise<void> {
     fs.mkdirSync(this.paths.run, { recursive: true });
-    fs.mkdirSync(this.paths.shared, { recursive: true });
-    // A saved question ID belongs to the retired MCP call. Close its historical card once.
-    for (const session of this.live.values()) {
-      const id = session.rec.question;
-      if (id) this.state.atomic(() => {
-        session.save({ question: undefined });
-        session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "cancelled" } } });
-      });
-    }
-    this.elicitations.restart();
+    if (!this.readOnly) fs.mkdirSync(this.paths.shared, { recursive: true });
+    if (!this.readOnly) this.requests.restart();
     await this.listen(this.paths.socket("acp"), (socket) => {
       const client = new Client(this, new Connection(socket, socket, "client"));
       this.clients.add(client);
@@ -157,17 +152,16 @@ export class Hub {
       serveToolContext(this, conn, (token) => this.contextTokens.get(token));
       servePublications(this, conn, (token) => this.publisher(token));
     });
-    // Whoever stopped the last hub may have said that its unfinished work is not to be taken up again.
-    if (fs.existsSync(this.paths.abandonMark)) {
-      const { mail, tasks } = this.kernel.abandon();
-      fs.rmSync(this.paths.abandonMark);
-      this.log(`gave up what the last stop left unfinished, as asked: ${mail} mail items, ${tasks} tasks`);
-    }
+    // What the last hub left unfinished is settled, not given again; its stopper may have abandoned it outright.
     const pending = this.state.mail.size;
-    // What a conversation had taken in when xsb stopped is not given again: its turn was cut short, and it says so.
-    for (const [sessionId, items] of this.kernel.resume()) this.live.get(sessionId)?.interrupted(items.length);
-    this.archive.start();
-    this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items pending`);
+    const abandoned = fs.existsSync(this.paths.abandonMark);
+    if (!this.readOnly) {
+      this.delivery.restart(abandoned);
+      if (abandoned) fs.rmSync(this.paths.abandonMark);
+      this.archive.start();
+    }
+    this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items settled${abandoned ? " (given up, as asked)" : ""}` +
+      (this.readOnly ? `; read-only, as the project requires ${this.paths.missing.join(", ")}` : ""));
   }
 
   private listen(path: string, onSocket: (socket: net.Socket) => void): Promise<void> {
@@ -183,20 +177,23 @@ export class Hub {
     });
   }
 
-  async shutdown(): Promise<void> {
-    // From here no turn starts and no backend is started (LiveSession.pump, BackendPool.for): what waits, waits for
-    // the next start.
+  /** From here no turn and no backend starts (LiveSession.pump, BackendPool.for): what waits, waits for the next start. */
+  private fence(): void {
     this.stopping = true;
-    this.archive.close();
-    this.urlElicitations.close();
-    for (const session of this.live.values()) { this.elicitations.cancel(session); this.permissions.cancel(session, "all"); }
     this.contextTokens.clear();
     this.publicationTokens.clear();
     for (const conn of this.mcpClients) conn.close();
     for (const server of this.servers) server.close();
     for (const client of this.clients) client.conn.close();
+  }
+
+  async shutdown(): Promise<void> {
+    this.stopping = true;
+    this.archive.close();
+    this.requests.close();
+    this.fence();
     await this.backends.close();
-    for (const session of this.live.values()) this.lifecycle.emit("session.closed", session.source(), { reason: "shutdown" });
+    if (!this.failedStorage) this.state.close();
     fs.rmSync(this.paths.socket("acp"), { force: true });
     fs.rmSync(this.paths.socket("mcp"), { force: true });
   }
@@ -204,20 +201,19 @@ export class Hub {
   /** Storage failure fences every execution without making further persistence calls. */
   storageFailed(error: unknown): Promise<void> {
     if (this.failedStorage) return this.failedStorage;
-    this.stopping = true;
-    this.contextTokens.clear();
-    this.publicationTokens.clear();
-    for (const conn of this.mcpClients) conn.close();
-    for (const server of this.servers) server.close();
-    for (const client of this.clients) client.conn.close();
+    this.fence();
     this.log(`storage failed; restart required: ${errorMessage(error)}`);
     return this.failedStorage = this.backends.close();
   }
 
-  // ---- agents -------------------------------------------------------------
+
+  /** The error for a command that would write to a read-only project. */
+  writable(): void {
+    if (this.readOnly) throw failure("read_only", { missing: this.paths.missing });
+  }
 
   agent(id: string): AgentSpec {
-    const agent = this.state.agents.get(id);
+    const agent = this.state.agent(id);
     if (!agent) throw failure("agent_unknown", { agent: id, known: [...this.state.agents.keys()] });
     return agent;
   }
@@ -225,41 +221,25 @@ export class Hub {
   agentInfo(agent: AgentSpec, blocked?: Set<string>): AgentInfo {
     const rec = this.state.mainSession(agent.id);
     const session = rec && this.live.get(rec.id);
+    const background = session?.background.list.length, turn = session?.current;
     // A request of background work waits on no turn: it is shown on its own and leaves the state to the turn's work.
-    const asking = this.elicitations.waitingOn(agent.id, "turn");
-    const state = this.permissions.waitingOn(agent.id, "turn") || asking ? "requires_action" : session?.busy ? "running" : "idle";
-    const background = session?.backgroundList.length ?? 0;
-    const backgroundAsking = this.permissions.waitingOn(agent.id, "background") || this.elicitations.waitingOn(agent.id, "background");
-    const turn = session?.current;
     return {
       ...agent,
       ...(!agent.archivedAt && (blocked?.has(agent.id) ?? this.archive.blockedHint(agent.id)) && { archiveBlocked: true }),
       ...(rec?.title && { name: rec.title }),
-      state,
+      state: this.requests.waitingOn(agent.id, "turn") ? "requires_action" : session?.busy ? "running" : "idle",
       mainSessionId: rec?.id,
-      ...(rec && conversed(rec) ? { conversed: true } : {}),
-      ...(rec?.promptedAt ? { promptedAt: rec.promptedAt } : {}),
-      ...(asking ? { asking: true } : {}),
-      ...(background ? { background } : {}),
-      ...(backgroundAsking ? { backgroundAsking: true } : {}),
-      ...(turn ? { currentTurnId: turn.id } : {}),
+      ...(rec?.conversed && { conversed: true }),
+      ...(rec?.promptedAt && { promptedAt: rec.promptedAt }),
+      ...(this.requests.waitingOn(agent.id, "question") && { asking: true }),
+      ...(background && { background }),
+      ...(this.requests.waitingOn(agent.id, "background") && { backgroundAsking: true }),
+      ...(turn && { currentTurnId: turn.id }),
     };
   }
 
-  /** The agent's own instructions, as its file says right now. */
-  instructions(agentId: string): string {
-    const file = this.paths.instructions(agentId);
-    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  }
-
-  /**
-   * The tool servers a conversation gets besides the hub's own: the plugins (plugins.ts, read from their folders on
-   * every use) and those of the client that made it. A name taken earlier is not repeated.
-   */
-  toolServers(
-    agent: AgentSpec,
-    clientMcp: McpServer[] = [],
-  ): { server: McpServer; from: ToolOrigin; pluginId?: string; revision?: string }[] {
+  /** The plugins' tool servers (read from their folders on every use), then the client's; a name taken earlier is not repeated. */
+  toolServers(clientMcp: McpServer[] = []): { server: McpServer; from: ToolOrigin; pluginId?: string; revision?: string }[] {
     const all = [
       ...activePlugins(this.paths).map((t) => ({ ...t, from: "plugin" as const })),
       ...clientMcp.map((server) => ({ server, from: "client" as const })),
@@ -268,26 +248,29 @@ export class Hub {
     return all.filter((t) => !seen.has(t.server.name) && seen.add(t.server.name));
   }
 
-  /** The context limits of an agent's backend (config.ts, `BACKEND_LIMITS`): set per backend on this machine. */
-  policy(agentId: string) {
-    return contextPolicy(this.agent(agentId).backend);
+  limits(agentId: string): BackendLimits {
+    return backendLimits(this.agent(agentId).backend);
+  }
+
+  get language(): Language {
+    return projectLanguage(this.paths) ?? "en";
+  }
+
+  /** A config file that cannot be written leaves the client's handshake be. */
+  adoptLanguage(language: unknown): void {
+    if (this.readOnly) return;
+    try { adoptProjectLanguage(this.paths, language); } catch (error) { this.log(`project language not saved: ${errorMessage(error)}`); }
   }
 
   /** What a conversation's backend session is started with that a plugin change can alter: its tools and prompt. */
   toolsKeyFor(session: LiveSession): string {
-    const agent = this.agent(session.agentId);
-    return toolsKey(this.toolServers(agent, session.clientMcp)) + this.systemPromptFor(agent, session.clientMcp);
+    return toolsKey(this.toolServers(session.clientMcp)) + this.systemPromptFor(this.agent(session.agentId), session.clientMcp);
   }
 
   /** Agents whose conversation was working when the tool servers changed (`applyTools`). */
   private toolsPending = new Set<string>();
 
-  /**
-   * The plugins may have changed: a conversation whose backend runs with other tools or another prompt than it would
-   * now takes them by resuming its backend session in a new process, which keeps what the model saw. An idle one
-   * now, a working one once its work is over; one with nothing changed is left alone (its prompt cache with it).
-   * Returns how many wait for their work to end.
-   */
+  /** Conversations whose tools or prompt changed resume in a new process, idle ones now; returns how many wait for their work. */
   applyTools(): number {
     if (this.publicationTokens.size) {
       const active = new Set(activePlugins(this.paths).map(t => toolsKey([t])));
@@ -295,8 +278,8 @@ export class Hub {
         if (!active.has(grant.toolKey)) this.publicationTokens.delete(token);
     }
     for (const session of this.live.values()) {
-      if (!session.rec.main || !this.state.agents.has(session.agentId) || !session.toolsKey) continue;
-      if (session.toolsKey === this.toolsKeyFor(session)) continue;
+      if (!session.rec.main || !this.state.agent(session.agentId) || !session.binding.toolsKey) continue;
+      if (session.binding.toolsKey === this.toolsKeyFor(session)) continue;
       this.toolsPending.add(session.agentId);
       this.retool(session.agentId);
     }
@@ -310,66 +293,56 @@ export class Hub {
     if (session.busy) return;
     this.toolsPending.delete(agentId);
     this.revokePublications(session.id);
-    this.elicitations.cancel(session);
+    this.requests.cancel(session, "binding");
     this.backends.stop(agentId);
   }
 
   systemPromptFor(agent: AgentSpec, clientMcp: McpServer[] = []): string {
-    const tools = this.toolServers(agent, clientMcp).map((t) => t.server.name).join("\n");
-    const instructions = [`Working directory: ${agent.workspace}.`, this.instructions(agent.id), tools].filter(Boolean).join("\n\n");
-    return conversationPrompt(agent.name, projectLanguage(this.paths), instructions, consultationSettings(this.paths).effective);
+    const file = this.paths.instructions(agent.id);
+    const tools = this.toolServers(clientMcp).map((t) => t.server.name).join("\n");
+    const instructions = [`Working directory: ${agent.workspace}.`, fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "", tools].filter(Boolean).join("\n\n");
+    return conversationPrompt(agent.name, this.language, instructions, consultationSettings(this.paths).effective);
   }
 
+  /**
+   * The hub is a conversation's only registry: it is made here, once, never by a delivery or a backend. Its session's
+   * stream is written before the project lists it (state.ts).
+   */
   createConversation(
     backend = DEFAULT_BACKEND,
     title?: string,
     clientMcp?: McpServer[],
-    initial?: { agentId: string; migratedFrom: SessionRec["migratedFrom"]; update: SessionUpdate },
+    initial?: { agentId: string; migratedFrom: SessionRec["migratedFrom"]; boundary: Boundary; handoff: string },
   ): LiveSession {
-    const id = initial?.agentId ?? newId("chat"),
-      sessionId = newId("ses");
-    const spec: AgentSpec = {
-      id,
-      conversation: true,
-      name: title?.trim() || (projectLanguage(this.paths) === "zh-CN" ? "新会话" : "New session"),
-      description: "",
-      backend,
-      workspace: this.paths.project,
-      createdAt: now(),
-    };
-    this.backends.spec(spec);
-    const rec: SessionRec = {
-      id: sessionId,
-      agentId: id,
-      main: true,
-      openForms: [],
-      clientMcp,
-      title: title?.trim() || undefined,
-      ...(initial && { migratedFrom: initial.migratedFrom }),
-      ...(title?.trim() ? { titleEdited: true } : {}),
-      conversed: false,
-      createdAt: now(),
-      updatedAt: now(),
-    };
-    this.state.commit([ops.putAgent(spec), ops.putSession(rec),
-      ...(initial ? [{ file: Paths.transcript(id, sessionId), rec: { ts: now(), update: initial.update } }] : [])]);
-    const session = this.track(new LiveSession(this, rec));
+    const id = initial?.agentId ?? newId("chat"), sessionId = newId("ses"), named = title?.trim();
+    backendSpec(backend, id);
+    const agent: AgentSpec = { id, conversation: true, name: named || (this.language === "zh-CN" ? "新会话" : "New session"),
+      description: "", backend, workspace: this.paths.project, createdAt: now() };
+    this.state.atomic(() => {
+      this.state.commit(sessionStream(sessionId), [
+        { type: "xsb.session.started", data: { agentId: id, main: true, ...(clientMcp?.length && { clientMcp }), ...(initial && { migratedFrom: initial.migratedFrom }) } },
+        ...(initial ? [{ type: "xsb.context.boundary", data: { boundary: initial.boundary } }, { type: "xsb.context.handoff", data: { ref: initial.handoff } }] : []),
+      ]);
+      this.state.commit(PROJECT, [
+        { type: "xsb.agent.created", data: { agent: { ...agent, workspace: this.paths.reference(agent.workspace) } } },
+        { type: "xsb.session.created", data: { sessionId, agentId: id, main: true, ...(named && { title: named }) } },
+      ]);
+    });
+    const session = this.track(new LiveSession(this, this.state.session(sessionId)!));
     this.agentChanged(id);
     return session;
   }
 
   agentChanged(agentId: string, blocked?: Set<string>): void {
-    const agent = this.state.agents.get(agentId);
+    const agent = this.state.agent(agentId);
     if (agent) this.broadcast(Agents.update, { agent: this.agentInfo(agent, blocked) });
     if (!blocked) this.archive.refreshSoon();
   }
 
-  /** Notify the clients that opted in to hub-wide events. */
   broadcast(method: string, params: unknown): void {
     for (const client of this.clients) if (client.observer) client.conn.notify(method, params);
   }
 
-  // ---- sessions -----------------------------------------------------------
 
   session(id: string): LiveSession {
     const session = this.live.get(id);
@@ -377,40 +350,62 @@ export class Hub {
     return session;
   }
 
+  /** `Agents.set`. The backend changes in place only while there are no records; then it moves (`migrate`). */
+  setAgent(agentId: string, change: { title?: string; avatar?: string; backend?: string }): void {
+    const agent = this.state.agent(agentId);
+    if (!agent || agent.deleted) throw RpcError.notFound(`agent ${agentId}`);
+    const changed: { agentId: string; avatar?: string | null; backend?: string } = { agentId };
+    if (change.avatar !== undefined) changed.avatar = change.avatar || null;
+    if (change.backend !== undefined && change.backend !== agent.backend) {
+      backendSpec(change.backend, agentId);
+      const session = this.mainSession(agentId);
+      if (session.busy) throw turnRunning();
+      if (session.rec.conversed)
+        throw new RpcError(-32602, "This conversation has records; switching backends moves it to a new conversation.", { errorKind: "backend_started" });
+      changed.backend = change.backend;
+      if (session.rec.backendSessionId) this.state.atomic(() => {
+        session.note("xsb.backend.released", { reason: "backend_changed" });
+        session.note("xsb.config.selected", { selected: {} });
+      });
+      this.backends.stop(agentId);
+    }
+    const events = [
+      ...(Object.keys(changed).length > 1 ? [{ type: "xsb.agent.changed", data: changed }] : []),
+      ...(change.title !== undefined ? [{ type: "xsb.session.renamed", data: { sessionId: this.mainSession(agentId).id, title: change.title } }] : []),
+    ];
+    if (events.length) this.state.commit(PROJECT, events);
+    this.agentChanged(agentId);
+  }
+
   /**
-   * The agent's one conversation: where the user and xsb reach it, and where it does all its work, one
-   * turn at a time. The hub is its only registry: it is made here, once, and never by a delivery or a backend.
-   * `clientMcp`: the MCP servers of the client that made it, passed on next to the hub's own.
-   */
-  /**
-   * Move a main conversation onto another backend (`Agents.migrate`): a new conversation on it, whose model reads the
-   * frozen workspace snapshot of the old one. Its first message names that file. Only the
-   * main conversation moves. The old conversation stays, as it was.
+   * `Agents.migrate`: a new conversation on `backend`, which the old one, staying as it was, hands over with the first
+   * prompt, once: its latest turns, its whole record (after the record of the one it continued), and the files it changed.
    */
   migrate(agentId: string, backend: string): LiveSession {
     const agent = this.agent(agentId);
     const old = this.mainSession(agentId);
-    if (old.busy) throw new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
-    this.backends.spec({ ...agent, backend });
+    if (old.busy) throw turnRunning();
+    backendSpec(backend, agentId);
     const title = old.rec.title ?? agent.name;
-    const prior = old.migrationSource();
-    const earlier = prior ? fs.readFileSync(path.join(this.paths.project, contextFile(agentId, prior.ref)), "utf8") : undefined;
-    const record = conversationRecord(title, agent.backend, turnsSinceCleared(this.state.store, agentId, old.id), earlier);
-    const nextId = newId("chat");
-    const { ref } = contextRef(this.paths, nextId, record);
+    const prior = old.rec.migratedFrom;
+    const earlier = prior ? this.state.blobs.get(prior.ref)?.toString("utf8") : undefined;
+    const turns = turnsSinceCleared(this.state.view(old.stream, TRANSCRIPT).records);
+    const record = contextRef(this.state.blobs, conversationRecord(title, agent.backend, turns, earlier));
+    // Paths as the new conversation's model, working in the project, names them.
+    const files = historyFiles(this, old).files.map(({ path: file }) => {
+      const relative = path.relative(this.paths.project, file);
+      return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file;
+    });
+    const handoff = migrationHandoff({ why: "migrated", title, from: agent.backend, to: backend }, turns, record.relativeFile, files);
     const created = this.createConversation(backend, title, undefined, {
-      agentId: nextId, migratedFrom: { agentId, sessionId: old.id, title, backend: agent.backend, ref, pending: true },
-      update: { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: { kind: "migrated", backend, from: title, handoff: false } } } as SessionUpdate,
+      agentId: newId("chat"), migratedFrom: { title, backend: agent.backend, ref: record.ref },
+      boundary: { kind: "migrated", backend, from: title, handoff: true }, handoff: contextRef(this.state.blobs, handoff).ref,
     });
     this.agentChanged(created.agentId);
     return created;
   }
 
-  /**
-   * Delete a main conversation (`Agents.delete`). Its work is stopped first, by the user's stop, and the deletion waits
-   * for its turn to end; work that will not end in time refuses the deletion. Input still queued for it goes with it.
-   * Its files stay until `purgeDeleted`.
-   */
+  /** `Agents.delete`: a user stop first, then its turn's end; work that will not end in time refuses it. Records stay until `purgeDeleted`. */
   async deleteConversation(agentId: string): Promise<void> {
     const agent = this.agent(agentId);
     if (agent.deleted) throw RpcError.notFound(`agent ${agentId}`);
@@ -423,12 +418,18 @@ export class Hub {
       await Promise.race([...working.flatMap((s) => s.current ? [s.current.done.promise] : []), new Promise((r) => setTimeout(r, 100))]);
       if (this.agent(agentId).deleted) return;
     }
-    const sessions = new Set([...this.state.sessions.values()].filter((s) => s.agentId === agentId).map((s) => s.id));
-    const queued = [...this.state.mail.values()].filter((m) => sessions.has(m.to.sessionId)).map((m) => ops.ack(m.id));
-    this.state.commit([...queued, ops.putAgent({ ...this.agent(agentId), deleted: now() })]);
+    const sessions = [...this.state.sessions.values()].filter((s) => s.agentId === agentId).map((s) => s.id);
+    // Its inboxes empty before the project marks it deleted: a crash between leaves a conversation with nothing waiting.
+    this.state.atomic(() => {
+      for (const id of sessions) {
+        const queued = [...this.state.mail.values()].filter((m) => m.to.sessionId === id).map((m) => m.id);
+        if (queued.length) this.state.commit(sessionStream(id), [{ type: "xsb.inbox.removed", data: { messageIds: queued } }]);
+      }
+      this.state.commit(PROJECT, [{ type: "xsb.agent.deleted", data: { agentId, at: now() } }]);
+    });
     for (const id of sessions) {
       const session = this.live.get(id);
-      if (session) this.elicitations.cancel(session);
+      if (session) this.requests.cancel(session, "binding");
       this.revokePublications(id);
     }
     this.backends.stop(agentId);
@@ -436,72 +437,51 @@ export class Hub {
   }
 
   /**
-   * Clean up the project (`Agents.purge`): what deleted conversations left goes for good — the agents' folders
-   * (transcripts, drafts, notes) and their records. The remaining logs are compacted.
+   * `Agents.purge`: deleted conversations go for good. The project forgets them first; their streams, views and
+   * folders go after, and what a crash leaves of those the next start removes (`State.prune`).
    */
   purgeDeleted(): { conversations: number; bytes: number } {
-    const deleted = [...this.state.agents.values()].filter((a) => a.deleted);
-    const gone = new Set(deleted.map((a) => a.id));
-    if (!gone.size) return { conversations: 0, bytes: 0 };
-    for (const session of [...this.live.values()]) {
-      if (!gone.has(session.agentId)) continue;
-      this.lifecycle.emit("session.closed", session.source(), { reason: "purged" });
-      this.live.delete(session.id);
-      this.revokePublications(session.id);
+    const deleted = [...this.state.agents.values()].filter((a) => a.deleted).map((a) => a.id);
+    if (!deleted.length) return { conversations: 0, bytes: 0 };
+    const gone = new Set(deleted);
+    const sessions = [...this.state.sessions.values()].filter((s) => gone.has(s.agentId)).map((s) => s.id);
+    for (const id of sessions) {
+      const session = this.live.get(id);
+      if (!session) continue;
+      this.live.delete(id);
+      this.revokePublications(id);
     }
-    const bytes = [...gone].reduce((sum, id) => sum + sizeOf(this.paths.agentDir(id)), 0);
-    atomicWrite(this.cleanupFile, JSON.stringify({ agents: [...gone] }) + "\n");
-    this.resumeCleanup();
+    const bytes = [...deleted.map((id) => this.paths.agentDir(id)), ...sessions.map((id) => path.join(this.paths.streams, `${sessionStream(id)}.jsonl`))]
+      .reduce((sum, file) => sum + sizeOf(file), 0);
+    this.state.commit(PROJECT, [...sessions.map((sessionId) => ({ type: "xsb.session.deleted", data: { sessionId } })),
+      ...deleted.map((agentId) => ({ type: "xsb.agent.purged", data: { agentId } }))]);
+    for (const id of sessions) this.state.remove(id);
+    for (const id of deleted) fs.rmSync(this.paths.agentDir(id), { recursive: true, force: true });
     return { conversations: deleted.length, bytes };
   }
 
-  private get cleanupFile(): string { return path.join(this.paths.dir, "conversations", "cleanup.json"); }
-  private resumeCleanup(): void {
-    if (!fs.existsSync(this.cleanupFile)) return;
-    const plan = JSON.parse(fs.readFileSync(this.cleanupFile, "utf8"));
-    if (!Array.isArray(plan.agents) || plan.agents.some((id: unknown) =>
-      typeof id !== "string" || !id || id === "." || id === ".." || /[\\/]/.test(id)
-    )) throw new Error("Invalid cleanup plan");
-    const agents = new Set<string>(plan.agents);
-    this.state.forget(agents);
-    // Older plans included registered workspace files. Only conversation directories belong to this cleanup.
-    for (const id of agents) fs.rmSync(this.paths.agentDir(id), { recursive: true, force: true });
-    fs.rmSync(this.cleanupFile);
-    syncDirectory(path.dirname(this.cleanupFile));
-  }
-
-  mainSession(agentId: string, clientMcp: McpServer[] = []): LiveSession {
+  mainSession(agentId: string): LiveSession {
     const rec = this.state.mainSession(agentId);
     if (rec) return this.live.get(rec.id)!;
     this.agent(agentId);
-    const made: SessionRec = { id: newId("ses"), agentId, main: true, openForms: [], conversed: false, createdAt: now(), updatedAt: now() };
-    this.state.commit([ops.putSession(made)]);
-    const session = this.track(new LiveSession(this, made));
-    session.clientMcp = clientMcp;
+    const sessionId = newId("ses");
+    this.state.atomic(() => {
+      this.state.commit(sessionStream(sessionId), [{ type: "xsb.session.started", data: { agentId, main: true } }]);
+      this.state.commit(PROJECT, [{ type: "xsb.session.created", data: { sessionId, agentId, main: true } }]);
+    });
+    const session = this.track(new LiveSession(this, this.state.session(sessionId)!));
     this.agentChanged(agentId);
     return session;
   }
 
-  /** A record an earlier version let be named after xsb's own words is named again, as it was first: after the user's. */
-  private titled(rec: SessionRec): SessionRec {
-    if (rec.titleEdited || !rec.title || !isXsbText(rec.title)) return rec;
-    const said = turnsSinceCleared(this.state.store, rec.agentId, rec.id).flatMap((turn) => turn.inputs);
-    const first = said.find((input) => input.origin.kind === "user" && input.text.trim() && !isXsbText(input.text));
-    const named = { ...rec, title: first?.text.trim().slice(0, 64) };
-    this.state.commit([ops.putSession(named)]);
-    return named;
-  }
-
   private track(session: LiveSession): LiveSession {
     this.live.set(session.id, session);
-    this.lifecycle.emit("session.opened", session.source(), { restored: !!session.rec.backendSessionId });
     return session;
   }
 
-  /** Revoke an unresponsive backend's existing tool bridges before accepting a new run. */
+  /** Revoke an unresponsive backend's tool bridges before accepting a new run. */
   rotateBridge(session: LiveSession): void {
-    this.elicitations.cancel(session);
-    this.permissions.cancel(session, "all");
+    this.requests.cancel(session, "binding");
     this.revokePublications(session.id);
     for (const [token, owner] of this.contextTokens)
       if (owner.session === session) this.contextTokens.delete(token);
@@ -520,39 +500,39 @@ export class Hub {
   }
 
   /** Each ACP new/resume attempt gets fresh plugin credentials, valid only on that binding. */
-  backendToolServers(origin: LiveSession, bound: () => boolean): McpServer[] {
-    this.revokePublications(origin.id);
-    const session = this.publicationDestination(origin);
-    return this.toolServers(this.agent(origin.agentId), origin.clientMcp).map(tool => {
-      const server = this.withToolContext(tool.server, origin);
-      if (server.type !== "stdio" || !tool.pluginId || !session) return server;
+  backendToolServers(session: LiveSession, bound: () => boolean): McpServer[] {
+    this.revokePublications(session.id);
+    const publishes = this.publishable(session);
+    return this.toolServers(session.clientMcp).map(tool => {
+      const server = this.withToolContext(tool.server, session);
+      if (server.type !== "stdio" || !tool.pluginId || !publishes) return server;
       const token = randomBytes(32).toString("hex");
-      this.publicationTokens.set(token, { publisher: { session, pluginId: tool.pluginId }, origin, bound, toolKey: toolsKey([tool]) });
+      this.publicationTokens.set(token, { session, pluginId: tool.pluginId, bound, toolKey: toolsKey([tool]) });
       return { ...server, env: [...(server.env ?? []), { name: PluginPublication.tokenEnv, value: token }] };
     });
   }
 
-  revokePublications(originId: string): void {
+  revokePublications(sessionId: string): void {
     for (const [token, grant] of this.publicationTokens)
-      if (grant.origin.id === originId) this.publicationTokens.delete(token);
+      if (grant.session.id === sessionId) this.publicationTokens.delete(token);
   }
 
   /** Publications go only to a current, live, undeleted main conversation. */
-  private publicationDestination(origin: LiveSession): LiveSession | undefined {
-    const agent = this.state.agents.get(origin.agentId);
-    if (agent && !agent.deleted && origin.rec.main && this.live.get(origin.id) === origin) return origin;
+  private publishable(session: LiveSession): boolean {
+    const agent = this.state.agent(session.agentId);
+    return !!agent && !agent.deleted && session.rec.main && this.live.get(session.id) === session;
   }
 
   private publisher(token: string): Publisher | undefined {
     const grant = this.publicationTokens.get(token);
     if (this.stopping || !grant || !grant.bound()) return;
-    if (this.publicationDestination(grant.origin) === grant.publisher.session &&
-        activePlugins(this.paths).some(t => toolsKey([t]) === grant.toolKey)) return grant.publisher;
+    if (this.publishable(grant.session) && activePlugins(this.paths).some(t => toolsKey([t]) === grant.toolKey)) return { session: grant.session, pluginId: grant.pluginId };
     this.publicationTokens.delete(token);
   }
 }
 
-/** Bytes a file or folder takes, 0 if it is not there. */
+const turnRunning = () => new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
+
 function sizeOf(file: string): number {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return 0;
