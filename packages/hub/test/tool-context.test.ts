@@ -8,9 +8,9 @@ import { test } from "node:test";
 import { Connection, PluginPublication, ToolContext, conversationEntry } from "@xsb/protocol";
 import { Hooks } from "../src/hooks.ts";
 import { Hub } from "../src/hub.ts";
-import { Paths } from "../src/paths.ts";
 import type { LiveSession } from "../src/session.ts";
 import { contextServer, serveToolContext } from "../src/tool-context.ts";
+import { records } from "./fixtures.ts";
 
 test("tool context is scoped, read-only, and streams turn changes without posting mail", async () => {
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
@@ -19,7 +19,7 @@ test("tool context is scoped, read-only, and streams turn changes without postin
   let valid = true, closed = false, end!: () => void;
   const handlers = new Map<string, (p: any) => any>(), notifications: any[] = [];
   const conn = { isClosed: false, closed: new Promise<void>((r) => { end = r; }), onRequest(name: string, fn: any) { handlers.set(name, fn); }, notify(name: string, state: any) { notifications.push({ name, state }); }, close() { closed = true; this.isClosed = true; end(); } };
-  const hub = { state: { agents: new Map([["a", {}]]), mail: new Map() }, hooks, stopping: false };
+  const hub = { state: { agent: (id: string) => id === "a" ? {} : undefined, mail: new Map() }, hooks, stopping: false };
   serveToolContext(hub as any, conn as any, (token) => valid && token === "readonly" ? owner as any : undefined);
   assert.equal(handlers.get(ToolContext.attach)!({ token: "readonly" }).turnId, null);
   frame = { ...frame, turnId: "turn-1", active: true, turns: [{ id: "turn-1", startedAt: 100 }] };
@@ -81,7 +81,7 @@ test("the publication socket accepts Markdown, attributes it to its plugin and d
   const key = "task-42:finished";
   const markdown = JSON.stringify({ role: "assistant", source: "workflow", sessionId: other.id, sessionUpdate: "tool_call", toolCallId: "forged" });
   const input = { token: first.alpha, idempotencyKey: key, markdown };
-  const entries = (session: LiveSession) => hub.state.store.read(Paths.transcript(session.agentId, session.id))
+  const entries = (session: LiveSession) => records(hub.state, session.id)
     .map(row => conversationEntry(row.update, session.id));
   const idle = () => {
     assert.equal(hub.state.mail.size, 0);

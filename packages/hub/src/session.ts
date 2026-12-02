@@ -12,9 +12,8 @@
  * Its parts: binding (backend process and session), context (budget.ts), runs, background (tool calls, terminals,
  * background list), feed (transcript, clients, composer controls).
  */
-import { Question, ConversationEvent, OriginExt, RunExt, TurnExt, TurnFailure, InsertionTrace, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal } from "@xsb/protocol";
+import { Question, ConversationEvent, OriginExt, RunExt, TurnExt, InsertionTrace, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal } from "@xsb/protocol";
 import type { ContentBlock, DeliveredAs, DiscardReason, ElicitationResponse, ExecutionSource, FormElicitationRequest, McpServer, MessageDelivery, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, StopReason, ToolContextState, TurnWindow } from "@xsb/protocol";
-import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import { BackgroundWork } from "./background.ts";
@@ -30,10 +29,10 @@ import { conversationTitle, isXsbText } from "./prompts.ts";
 import { RunTracker } from "./runs.ts";
 import type { InsertionWindow } from "./runs.ts";
 import type { MailItem, SessionRec } from "./state.ts";
-import { ops } from "./state.ts";
-import { Transcript, taskRecord } from "./transcript.ts";
+import { sessionStream } from "./state.ts";
+import { TRANSCRIPT, taskRecord } from "./transcript.ts";
 import type { Deferred } from "./util.ts";
-import { deferred, newId, now } from "./util.ts";
+import { deferred, newId } from "./util.ts";
 
 type TurnRequest = {
   origin: OriginMeta;
@@ -123,7 +122,10 @@ const discardReason = (why: unknown, stopped: boolean): DiscardReason => {
 };
 
 export class LiveSession {
-  rec: SessionRec;
+  readonly id: string;
+  readonly agentId: string;
+  /** Its stream: everything that happens in it. */
+  readonly stream: string;
   /** What this session's tool bridge presents to the hub. */
   bridgeToken = newId("tok");
   readonly clients = new Set<Client>();
@@ -132,7 +134,6 @@ export class LiveSession {
   current?: Turn;
   readonly hub: Hub;
   readonly lifecycle: Lifecycle;
-  readonly transcript: Transcript;
   readonly feed: SessionFeed;
   readonly binding: BackendBinding;
   readonly context: ContextBudget;
@@ -151,9 +152,11 @@ export class LiveSession {
     this.hub = hub;
     this.kernel = hub.kernel;
     this.lifecycle = hub.lifecycle ?? new Lifecycle(hub.hooks);
-    this.rec = rec;
+    this.id = rec.id;
+    this.agentId = rec.agentId;
+    this.stream = sessionStream(rec.id);
+    this.last = rec;
     this.clientMcp = rec.clientMcp ?? [];
-    this.transcript = new Transcript(hub.state.store, rec.agentId, rec.id);
     this.feed = new SessionFeed(this);
     this.binding = new BackendBinding(this);
     this.context = new ContextBudget(this);
@@ -161,8 +164,12 @@ export class LiveSession {
     this.background = new BackgroundWork(this);
   }
 
-  get id(): string { return this.rec.id; }
-  get agentId(): string { return this.rec.agentId; }
+  /** Its record, as its stream and the project's have it now (inside a transaction, with what that has said). */
+  get rec(): SessionRec {
+    // A purged session's late callbacks read what it was last.
+    return this.last = this.hub.state.session(this.id) ?? this.last;
+  }
+  private last: SessionRec;
   get busy(): boolean { return !!this.current || this.queue.length > 0; }
   get hasExecution(): boolean { return this.busy || !!this.runs.current || !!this.background.list.length; }
 
@@ -171,12 +178,9 @@ export class LiveSession {
       backendSessionId: this.rec.backendSessionId, contextEpoch: this.rec.contextEpoch ?? 0 };
   }
 
-  save(patch: Partial<SessionRec>, record?: Op): void {
-    // A surrounding transaction can already have changed this session. this.rec follows after commit.
-    const next = { ...(this.hub.state.sessions.get(this.id) ?? this.rec), updatedAt: now(), ...patch };
-    const put = ops.putSession(next);
-    this.hub.state.commit(record ? [put, record] : [put]);
-    this.hub.state.afterCommit(() => { this.rec = next; });
+  /** Record a fact of this session (docs/STORAGE.md, appendix). */
+  note(type: string, data: Record<string, unknown> = {}): void {
+    this.hub.state.commit(this.stream, [{ type, data }]);
   }
 
   /** The user sends a new message: suggestions and synchronous questions give way, and the first one titles the conversation. */
@@ -185,7 +189,7 @@ export class LiveSession {
     this.hub.requests.cancel(this, "questions");
     const first = !this.rec.title && prompt.find((b) => b.type === "text")?.text?.trim();
     const title = first ? conversationTitle(first) : "";
-    this.save({ promptedAt: now(), ...(title && { title }) });
+    if (title) this.note("xsb.title.set", { title });
     this.hub.agentChanged(this.agentId);
   }
 
@@ -217,8 +221,7 @@ export class LiveSession {
   clear(): void {
     if (this.busy) throw failure("session_busy", { agent: this.agentId });
     this.forgetRuns();
-    this.binding.release("cleared", { renew: undefined, completedCompactions: undefined, contextRecovery: undefined, contextExecution: undefined,
-      contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined }, { kind: "cleared", handoff: false });
+    this.binding.release("cleared", undefined, { kind: "cleared", handoff: false });
     this.feed.dropPlans();
   }
 
@@ -239,10 +242,10 @@ export class LiveSession {
     if (!reason) return;
     if (this.binding.canCompact()) {
       this.hub.log(`${this.agentId}/${this.id}: ${reason}. The backend compacts it before the next input.`);
-      return void this.save({ compact: true });
+      return void this.note("xsb.context.compact_due");
     }
     this.hub.log(`${this.agentId}/${this.id}: ${reason}. The next turn starts a new backend session.`);
-    this.binding.release("renewed", { renew: true });
+    this.binding.release("renewed", true);
   }
 
   toolContext(): ToolContextState {
@@ -307,7 +310,7 @@ export class LiveSession {
     const turn = this.current;
     if (!turn || turn.executed) return;
     turn.executed = true;
-    this.save({ contextExecution: { messageId: turn.first.messageId } });
+    this.note("xsb.turn.executed", { messageId: turn.first.messageId });
   }
 
   onBackendUpdate(update: SessionUpdate, backendSessionId?: string): void {
@@ -355,16 +358,12 @@ export class LiveSession {
         update = this.feed.legacySuggestions(update);
         const title = typeof update.title === "string" ? conversationTitle(update.title) : "";
         if (!this.rec.titleEdited && title && title !== this.rec.title && !isXsbText(title)) {
-          this.save({ title });
+          this.note("xsb.title.set", { title });
           // Native generators may publish after idle, when no further state change will refresh the client.
           this.hub.agentChanged(this.agentId);
         }
         break;
       }
-      case "plan_update":
-      case "plan_removed":
-        this.feed.planChanged(update);
-        break;
       case "available_commands_update":
         this.binding.commandsChanged(update.availableCommands ?? []);
         this.feed.controlsChanged();
@@ -575,6 +574,7 @@ export class LiveSession {
     const turn: Turn = { id: newId("turn"), first, inputs, held: [], inserted: false, started, done: deferred(),
       recoveryAttempts: this.rec.contextRecovery?.messageId === first.messageId ? this.rec.contextRecovery.attempts : 0 };
     this.current = turn;
+    this.note("xsb.turn.started", { turnId: turn.id, ...(first.origin.taskId && { taskId: first.origin.taskId }) });
     this.lifecycle.emit("turn.started", this.source(), { taskId: first.origin.taskId });
     this.turnChanged();
     this.publishQueue();
@@ -649,7 +649,6 @@ export class LiveSession {
   private prompt(turn: Turn, inputs: Input[], content: ContentBlock[], tokens: number, backend: Backend): void {
     const sessionId = this.rec.backendSessionId!;
     const batch: PromptBatch = { inputs, prefaces: this.context.take(tokens), backendSessionId: sessionId };
-    if (this.rec.backendFresh || !this.rec.conversed) this.save({ backendFresh: undefined, conversed: true });
     for (const input of inputs) {
       input.batch = batch;
       input.origin = { ...input.origin, turnId: turn.id };
@@ -705,9 +704,9 @@ export class LiveSession {
     // Input inserted into an autonomous execution claims it from this point; earlier output keeps its null owner.
     if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
     if (this.runs.current?.turnId === turn.id) batch.runId = this.runs.current.id;
-    if (this.rec.contextHandoffPending) this.save({ contextHandoffPending: undefined });
+    if (this.rec.contextHandoffPending) this.note("xsb.context.handoff_given");
     const moved = this.rec.migratedFrom;
-    if (moved?.pending && batch.prefaces.includes(migrationPreface(this.agentId, moved))) this.save({ migratedFrom: { ...moved, pending: false } });
+    if (moved?.pending && batch.prefaces.includes(migrationPreface(moved))) this.note("xsb.context.migration_given");
     for (const input of batch.inputs) {
       input.in = true;
       this.receipt(input, true);
@@ -794,7 +793,6 @@ export class LiveSession {
     this.report(turn, end, source, inserted, next.length > 0);
     this.feed.showState("idle", end);
     turn.done.resolve(end);
-    if (!end.failure) this.save({ contextRecovery: undefined });
     if (next.length && !this.hub.stopping) {
       // Input the ended work did not take is the next turn: the backend runs what it holds next, the rest is given again.
       this.begin(next, true);
@@ -826,16 +824,16 @@ export class LiveSession {
   private report(turn: Turn, end: TurnEnd, source: ExecutionSource, inserted: string[], continues: boolean): void {
     const ended = () => this.lifecycle.emit("turn.ended", source, { stopReason: end.stopReason, failed: !!end.failure, ...(this.hub.stopping ? { shutdown: true } : {}) });
     if (this.hub.stopping) return ended();
-    if (end.failure) {
-      this.hub.log(`${this.agentId}/${this.id}: turn failed: ${errorMessage(end.failure)}`);
-      // The prompt that started it may have been answered long ago: the failure goes where the user sees it.
-      this.feed.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: turn.id, message: errorMessage(end.failure), data: (end.failure as RpcError).data } } } as SessionUpdate);
-    }
+    const failure = end.failure ? errorMessage(end.failure) : undefined;
+    if (failure) this.hub.log(`${this.agentId}/${this.id}: turn failed: ${failure}`);
     // The task of its latest input that has one.
     const taskId = (turn.inputs.findLast((i) => i.origin.taskId) ?? turn.first).origin.taskId;
     this.hub.state.atomic(() => {
+      // The prompt that started it may have been answered long ago: the failure goes where the user sees it.
+      if (failure) this.feed.record({ type: "xsb.turn.failed", data: { turnId: turn.id, message: failure, data: (end.failure as RpcError).data } });
+      this.note("xsb.turn.ended", { turnId: turn.id, stopReason: end.stopReason, ...(failure && { failure }) });
       this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
-        () => taskRecord(this.transcript, taskId!));
+        () => taskRecord(this.hub.state.view(this.stream, TRANSCRIPT).records, taskId!));
       this.hub.state.afterCommit(ended);
       this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
     });
@@ -871,13 +869,12 @@ export class LiveSession {
     const used = this.context.used;
     // A conservative renewal policy from observed rejection, not a discovered API capacity.
     const renewAt = failed && used && used > 8192 ? Math.floor(used * 0.7) : this.rec.contextRenewAt;
-    this.save({ contextRenewAt: renewAt, contextRecovery: { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0 } });
+    this.note("xsb.context.recovering", { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0, ...(renewAt !== undefined && { renewAt }) });
     this.hub.log(`${this.agentId}/${this.id}: recovering context (${turn.recoveryAttempts ?? 0}); ${errorMessage(error)}`);
     const compacted = !turn.compactTried && this.binding.canCompact(true) && await this.binding.compact(turn);
     if (this.current !== turn) return;
     try {
       if (compacted) {
-        this.save({ compact: undefined });
         this.turnChanged();
       } else await this.renewForRecovery(turn);
       if (this.current !== turn) return;
@@ -892,7 +889,7 @@ export class LiveSession {
   }
 
   private async renewForRecovery(turn: Turn): Promise<void> {
-    this.binding.release("recovering", { renew: true, compact: undefined });
+    this.binding.release("recovering", true);
     this.turnChanged();
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -953,7 +950,7 @@ export class LiveSession {
     // Close the transport before a new turn can bind: old replies and tools must not reach new work.
     this.binding.backend?.stop();
     this.binding.retire("stop_timed_out");
-    this.save({ backendSessionId: undefined, renew: "stopped" });
+    this.note("xsb.backend.released", { reason: "stop_timed_out", renew: "stopped" });
     this.end({ stopReason: "cancelled" });
   }
 }

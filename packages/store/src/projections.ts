@@ -22,7 +22,7 @@ import path from "node:path";
 import { atomicWrite } from "./files.ts";
 import type { Commit, Event, Streams } from "./streams.ts";
 
-export type At = { stream: string; seq: number };
+export type At = { stream: string; seq: number; ts: string };
 
 export interface Projector<S> {
   /** Also the snapshot directory name; extensions prefix theirs. */
@@ -38,7 +38,7 @@ export interface Projector<S> {
 
 export type Upcaster = (data: any) => unknown;
 export type Handler = (event: Event, at: At) => void;
-export type ProjectionError = { consumer: string; stream: string; seq: number };
+export type ProjectionError = { consumer: string; stream: string; seq: number; ts: string };
 export type ProjectionOptions = {
   snapshotEvery?: number;
   onError?: (error: unknown, where: ProjectionError) => void;
@@ -107,9 +107,9 @@ export class Projections {
 
   view<S>(stream: string, projector: Projector<S>): S { return this.load(stream).states.get(projector.name) as S; }
 
-  append(stream: string, events: Event[]): Commit {
-    const commit = this.streams.append(stream, events);
-    const at = { stream, seq: commit.seq };
+  append(stream: string, events: Event[], options?: { sync?: boolean }): Commit {
+    const commit = this.streams.append(stream, events, options);
+    const at = { stream, seq: commit.seq, ts: commit.ts };
     const current = commit.events.map(event => this.current(event, at));
     const view = this.views.get(stream);
     if (view) {
@@ -132,6 +132,13 @@ export class Projections {
     }
   }
 
+  /** Drop a stream for good: its views, its snapshots and the stream itself. */
+  remove(stream: string): void {
+    this.streams.remove(stream);
+    this.views.delete(stream);
+    for (const projector of this.projectors.values()) fs.rmSync(this.file(projector, stream), { force: true });
+  }
+
   private load(stream: string): View {
     const loaded = this.views.get(stream);
     if (loaded) return loaded;
@@ -146,7 +153,7 @@ export class Projections {
     }
     const start = Math.min(last, ...from.values());
     for (const commit of this.streams.read(stream, start)) {
-      const at = { stream, seq: commit.seq };
+      const at = { stream, seq: commit.seq, ts: commit.ts };
       const current = commit.events.map(event => this.current(event, at));
       for (const projector of this.projectors.values()) {
         if (commit.seq > from.get(projector.name)!) this.fold(projector, states, current, at);
@@ -182,7 +189,7 @@ export class Projections {
     const ts = this.streams.get(stream, view.seq)?.ts;
     for (const projector of this.projectors.values()) {
       try { atomicWrite(this.file(projector, stream), JSON.stringify({ seq: view.seq, ts, state: view.states.get(projector.name) })); }
-      catch (error) { this.report(error, `snapshot ${projector.name}`, { stream, seq: view.seq }); }
+      catch (error) { this.report(error, `snapshot ${projector.name}`, { stream, seq: view.seq, ts: ts ?? "" }); }
     }
   }
 

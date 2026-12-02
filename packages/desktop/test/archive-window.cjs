@@ -88,21 +88,22 @@ windowTest(__filename, async ({ win, js, q, click, draft, send, has, until, unti
   await send(lane, "!say AFTER RESTORE");
   await untilJS("[...document.querySelectorAll('#lanes .output')].some(e => e.textContent.includes('AFTER RESTORE'))", "original conversation accepts new messages");
 
-  // Open an existing workspace from before the archive preference or membership fields existed.
+  // Open a workspace whose conversation last spoke over a week ago, from before the archive preference existed.
   const legacy = path.join(path.dirname(workspace), "legacy");
   const old = new Date(Date.now() - 8 * 86400_000).toISOString();
   const record = (file, value) => {
-    const target = path.join(legacy, ".xsb2", file);
+    const target = path.join(legacy, ".xsb3", file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, JSON.stringify(value) + "\n");
   };
   record("config.json", { version: 2 });
-  record("conversations/agents.jsonl", { op: "put", agent: { id: "legacy", name: "Archived on open", conversation: true,
-    workspace: legacy, backend: "mock", description: "", createdAt: old } });
-  record("conversations/sessions.jsonl", { op: "put", session: { id: "s", agentId: "legacy", main: true, conversed: true,
-    createdAt: old, updatedAt: new Date().toISOString() } });
-  record("agents/legacy/sessions/s.jsonl", { ts: old, update: { sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Legacy history" } } });
+  record("streams/project.jsonl", { seq: 1, ts: old, events: [
+    { type: "xsb.agent.created", data: { agent: { id: "legacy", name: "Archived on open", conversation: true,
+      workspace: { base: "project", path: "." }, backend: "mock", description: "", createdAt: old } } },
+    { type: "xsb.session.created", data: { sessionId: "s", agentId: "legacy", main: true } }] });
+  record("streams/sessions/s.jsonl", { seq: 1, ts: old, events: [
+    { type: "xsb.session.started", data: { agentId: "legacy", main: true } },
+    { type: "acp.update", data: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Legacy history" } } } }] });
   await js("xsb.open(" + JSON.stringify(legacy) + ")");
   const legacyWindow = await until(() => BaseWindow.getAllWindows().find(w => w !== win), "separate legacy workspace window");
   ({ js, click, has, untilJS } = inWindow(legacyWindow));

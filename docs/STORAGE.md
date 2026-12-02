@@ -1,6 +1,6 @@
 # 存储设计：事件日志与投影
 
-2026-12-02。状态：设计稿，待确认后实施。
+2026-12-02。状态：已实施到第 3 步（中枢迁到事件流与投影）；事件类型清单见附录 A。
 
 不保留历史兼容：新格式放在新目录，旧数据不读、不迁、不删。设计目标是**扩展性**和**面向未来的兼容**：以后加功能只加事件和投影，不改已有数据；以后的新版本写下的数据，老一些的版本仍能打开。
 
@@ -71,7 +71,7 @@
 | 流 | 内容 |
 |---|---|
 | `project` | 智能体的增删改、会话的创建与删除、项目设置的变更 |
-| `session/<sid>` | 这个会话里发生的一切：输入的接受、插入与丢弃，turn、run、任务、台账，后端绑定，用量，计划，标题，以及 `acp.*` 原样记录 |
+| `sessions/<sid>` | 这个会话里发生的一切：输入的接受、插入与丢弃，turn、run、任务、台账，后端绑定，用量，计划，标题，以及 `acp.*` 原样记录 |
 
 现在的收件箱、台账、任务三个文件都并入会话流：会话至多一个用户任务，它们本来就只属于一个会话。
 
@@ -83,13 +83,13 @@ interface Projector<S> {
   version: number;        // 折叠逻辑变了就加一，旧快照自动作废
   types: string[];        // 订阅的事件类型前缀，例如 ["xsb.input.", "xsb.turn."]
   init(): S;
-  apply(state: S, event: Event, at: { stream: string; seq: number }): void;
+  apply(state: S, event: Event, at: { stream: string; seq: number; ts: string }): void;  // ts：提交时间
 }
 ```
 
 - 中枢启动时按注册表重放流，构建内存视图。
 - **投影快照**：`projections/<name>@<version>/<stream>.json`，内容为 `{ seq, state }`，只为加速启动。版本不符、缺失或损坏时，从流重建；`seq` 之后的新事件增量折叠。
-- 核心投影：`agents`、`sessions`（列表）、`session`（每会话：后端绑定、用量、标题、待答表单、计划、队列、当前 turn）、`tasks`、`ledger`、`conversation`（界面条目，供 `History.page`）、`handoff`（交接摘要）。
+- 核心投影见附录 B。
 - 现在 `SessionRec` 的每个字段，要么成为某个事件，要么由投影算出，不再有单独写入的实体快照。
 
 ## 5. 扩展点
@@ -161,16 +161,16 @@ interface Projector<S> {
 
 ## 8. 对现有代码的影响
 
-| 现在 | 之后 |
+| 之前 | 现在 |
 |---|---|
 | `@xsb/store`：多文件 JSONL 加 WAL | 流：单行原子追加、按段读取、倒序读取；WAL 删除 |
-| `state.ts`：实体快照折叠 | 投影注册表与内置投影 |
-| `transcript.ts` 的 `Transcript.fold` | 投影机制的一部分 |
-| `kernel.ts` 的收件箱、台账、任务 | 会话流里的事件加 `tasks`/`ledger` 投影 |
-| `lifecycle.ts` 的观察事件 | 订阅事件流；裁决点保留 |
+| `state.ts`：实体快照折叠，`state.atomic` 跨文件事务 | `State`：流与投影；`atomic` 攒下事件，每个流一次提交 |
+| `SessionRec` 整体 `put` | 每个字段由会话流的事件给出或由 `session` 投影算出（附录 B） |
+| `transcript.ts` 的 `Transcript.fold` | `transcript`（交接摘要、任务记录）、`files`（文件列表）、`publications`（发布记录）投影；归档时钟是 `session` 投影的 `lastMessageAt` |
+| `kernel.ts` 的收件箱、台账、任务 | 会话流里的事件加 `inbox`/`ledger`/`tasks` 投影 |
 | `migrate.ts` | 删除 |
-| `context/<sha>.txt` | `blobs/` |
-| `History.page` | 读 `conversation` 投影，以 `seq` 为游标 |
+| `context/<sha>.txt`、事件里的图片数据 | `blobs/`；事件里的媒体块留 `data: ""` 和 `_meta["dev.xsb/blob"]` |
+| `History.page` 的字节偏移游标 | 事件位置 `seq × 2^20 + 事件序号`，仍是一个数；按 `seq` 的游标在第 6 步 |
 
 ## 9. 实施步骤
 
@@ -182,3 +182,115 @@ interface Projector<S> {
 6. **桌面端**：历史分页用 `seq` 游标；清理按旧格式读取的代码。
 
 每一步单独提交，跑全量测试；另加“未知事件类型和字段不影响打开与投影”的兼容测试。
+
+## 附录 A：事件类型
+
+`data` 里不认识的字段一律忽略；可选字段缺省即“没有”。图片、音频块的数据在 blob 里（`data: ""`，`_meta["dev.xsb/blob"]` 是哈希），读出给客户端时放回。
+
+### `project` 流
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.agent.created` | `agent`：AgentSpec，`workspace` 是路径引用（相对项目、相对数据目录或外部绝对） | 新建会话的智能体；同 id 再写一次即替换 |
+| `xsb.agent.changed` | `agentId`；可选 `avatar`（`null` 为去掉）、`backend` | 用户改了图标或后端 |
+| `xsb.agent.archived` | `agentId`、`at` | 归档（手动或自动） |
+| `xsb.agent.restored` | `agentId`、`at` | 取消归档，或有了新输入 |
+| `xsb.agent.deleted` | `agentId`、`at` | 用户删除对话；记录留到清理 |
+| `xsb.agent.purged` | `agentId` | 清理：智能体从投影中消失 |
+| `xsb.session.created` | `sessionId`、`agentId`、`main`；可选 `title`（用户起的名字） | 项目登记一个会话；没登记的会话流不算数 |
+| `xsb.session.renamed` | `sessionId`、`title` | 用户改名；此后后端起的标题不再覆盖 |
+| `xsb.session.deleted` | `sessionId` | 会话不再登记，它的流、视图和快照随后删除 |
+
+### `sessions/<sid>` 流
+
+会话与标题：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.session.started` | `agentId`、`main`；可选 `clientMcp`、`migratedFrom` | 流的第一个事件，`createdAt` 是它的提交时间 |
+| `xsb.title.set` | `title` | 第一句话或后端（`session_info_update.title`）给的标题 |
+
+输入（显示为 ACP 更新的，括号里是显示成什么）：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.input.accepted` | `messageId`、`origin`、`content` | 中枢接收了用户的话（`dev.xsb/accepted`）；`promptedAt` 是它的时间 |
+| `xsb.input.delivery` | `messageId`、`state`（`waiting`/`sending`）、`canCancel` | 待送达输入的状态变了（`dev.xsb/input_delivery`） |
+| `xsb.input.inserted` | `messageId`、`content`（一个块）、`origin`；可选 `trace`（`backendSessionId`、`nativeMessageId`）、`deliveredAs` | 插入回执之后，每个块一个事件（`user_message_chunk`） |
+| `xsb.input.observed` | `backendSessionId`、`nativeMessageId` | 后端回显了一条输入的插入位置（`dev.xsb/insertion` observed） |
+| `xsb.input.discarded` | `messageId`、`origin`、`content`、`reason`；可选 `detail` | 输入终结，不会再交给模型（`dev.xsb/discarded`） |
+
+内核（任务、收件箱、台账）：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.inbox.added` | `item`：MailItem | 用户的话进了收件箱 |
+| `xsb.inbox.removed` | `messageIds` | 用完、撤回或确定进不了对话 |
+| `xsb.ledger.marked` | `entry`：LedgerEntry | 台账推进到 `entry.state`；带 `offered` 表示已交给后端（此后 `conversed`） |
+| `xsb.task.created` | `task`：Task | 用户的话开了任务 |
+| `xsb.task.started` | `taskId`、`at` | 任务的输入交给了后端 |
+| `xsb.task.ended` | `taskId`、`status`、`reason`、`stopper`、`result`、`at` | 任务结束 |
+
+turn 与 run：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.turn.started` | `turnId`；可选 `taskId` | 开始一个 turn |
+| `xsb.turn.ended` | `turnId`、`stopReason`；可选 `failure` | turn 结束；无失败时清掉 `contextRecovery`。中枢停止中被切断的 turn 不记 |
+| `xsb.turn.failed` | `message`；可选 `turnId`、`data` | 给用户看的失败说明（`dev.xsb/turn_failed`），也用于重启后告知工作被打断 |
+| `xsb.turn.executed` | `messageId` | 这条输入已有执行证据，重启后不再重放（`contextExecution`） |
+| `xsb.run.started` | `run`：`{id, turnId, state: "running"}` | 后端开始一段执行，或被插入的输入认领（`dev.xsb/run`） |
+| `xsb.run.ended` | `run`：`{id, turnId, state: "idle", stopReason, origin?}` | 后端这段执行结束（`dev.xsb/run`） |
+
+后端绑定与上下文：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.backend.bound` | `backendSessionId`、`backend`、`workspace`、`resumed`；可选 `renewal` | 绑定后端会话。新建的：`backendFresh`、`contextEpoch + 1`，清掉续接、压缩、用量；`renewal: "backend_changed"` 另清掉学到的上限、恢复记录和设置 |
+| `xsb.backend.released` | `reason`；可选 `renew`（`true`、`stopped`、`project_moved`） | 放开后端会话；`renew` 说下一 turn 怎样续接 |
+| `xsb.usage.reported` | 可选 `used`、`size` | 后端报告的上下文用量与窗口 |
+| `xsb.context.boundary` | `boundary`；可选 `compactionId` | 模型所见从这里重新开始（`dev.xsb/boundary`）。`compacted` 清掉用量并记下压缩 id；`cleared` 清掉续接、恢复、执行证据、检查点和迁移；`not_restored` 清掉检查点和迁移 |
+| `xsb.context.handoff` | `ref`（blob） | 交接检查点，等首个输入插入时送达 |
+| `xsb.context.handoff_given` | — | 交接已随一次插入送达 |
+| `xsb.context.migration_given` | — | 迁移来源的说明已随一次插入送达（`migratedFrom.pending = false`） |
+| `xsb.context.compact_due` | — | 下一次输入前先让后端原生压缩 |
+| `xsb.context.recovering` | `messageId`、`attempts`；可选 `renewAt` | 上下文恢复的尝试，与拒绝后学到的续接上限 |
+| `xsb.config.selected` | `selected`（configId → 值）；可选 `model`（`used`、`size`） | 用户的设置；带 `model` 表示换了模型，窗口和上限重新算 |
+
+只为显示：
+
+| 类型 | data | 含义 |
+|---|---|---|
+| `xsb.form.opened` / `xsb.form.closed` | `question` | 原生表单的卡片，`openForms` 由它们算出（`dev.xsb/question`） |
+| `xsb.plan.dropped` | `planId` | 换了后端会话，旧计划不再显示（`plan_removed`） |
+| `xsb.entry.published` | `entry`：ConversationEntry | 插件发布到对话的 Markdown（`dev.xsb/conversation-event`） |
+| `acp.update` | `update`：SessionUpdate | 后端的 `session/update`，附上中枢归属的 `dev.xsb/run`；`plan_update`/`plan_removed` 也是会话计划的来源 |
+
+## 附录 B：投影
+
+都能 JSON 往返（不用 Map、Set、Date），快照在 `projections/<name>@1/`。
+
+| 投影 | 流 | 状态 | 用途 |
+|---|---|---|---|
+| `agents` | project | 智能体，按 id | 智能体列表；工作目录读时按项目现在的位置解析 |
+| `sessions` | project | 登记的会话：`agentId`、`main`、用户的 `title` | 会话列表、主会话、用户改的名字 |
+| `session` | 会话 | `SessionRec`（除 `titleEdited`，它由 `sessions` 的 `title` 算出） | 绑定、用量、续接、恢复、计划、待答表单、标题、`promptedAt`、`lastMessageAt`（归档时钟）、`updatedAt` |
+| `tasks` | 会话 | 任务，按 id | 一个会话一个任务、任务列表 |
+| `inbox` | 会话 | 未用完的输入，按到达顺序 | 投递、停止、重启结算 |
+| `ledger` | 会话 | 每条消息的最后去向 | 去重、回执、状态查询 |
+| `transcript` | 会话 | 上次清空以来的对话要点（谁说了什么、工具标题、边界、插入痕迹），相邻的同一消息片段合并 | 交接摘要、任务记录、迁移记录 |
+| `files` | 会话 | 每个工具调用的文件元数据 | 桌面的文件列表 |
+| `publications` | 会话 | 插件发布的摘要，按发布 id | 发布的幂等 |
+
+`State.tasks`、`mail`、`ledger` 把各登记会话的投影当一张表读。`atomic` 里，`agents`、`sessions`、`session`、`tasks`、`inbox`、`ledger` 已经反映本事务说过的事件；对话类投影只看已提交的。历史分页不是投影：它从流尾倒着读一页（`readBackward`），不必把整个对话放进快照。
+
+## 附录 C：写两个流的命令
+
+每个命令只写一个流；下面这些例外先写会话流、再写 project 流，或反过来，并说明怎样容错。
+
+| 命令 | 顺序 | 中间崩溃时 |
+|---|---|---|
+| 新建会话（`createConversation`、`mainSession`、迁移到新后端） | 会话流（`xsb.session.started` 等）→ project（`xsb.agent.created`、`xsb.session.created`） | 会话流存在但没登记：投影忽略它，下次启动删除（`State.prune`）；客户端从未得到这个会话 |
+| 删除对话（`deleteConversation`） | 各会话流（`xsb.inbox.removed`）→ project（`xsb.agent.deleted`） | 收件箱空了但对话还在：重启结算本来就不重放，用户可再删一次 |
+| 换后端（`Agents.set` 的 `backend`） | 会话流（`xsb.backend.released`、`xsb.config.selected`）→ project（`xsb.agent.changed`） | 后端会话已放开、仍是旧后端：下一 turn 在旧后端新开会话，没有丢东西 |
+| 清理已删除的对话（`purgeDeleted`） | project（`xsb.session.deleted`、`xsb.agent.purged`）→ 删会话流、快照、`agents/<id>/` | project 已忘掉它，残留的流和目录下次启动删除 |

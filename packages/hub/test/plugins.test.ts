@@ -67,7 +67,7 @@ test("a plugin's .mcp.json names its servers; nothing in it says where the plugi
 test("the places have one layout and differ in their folder only; a later place replaces a plugin of the same name", (t) => {
   const { paths, put } = setup(t);
   assert.equal(path.basename(pluginRoot("builtin")!), "plugins", "the app's own are beside its code");
-  assert.equal(path.relative(paths.project, pluginRoot("project", paths)!), path.join(".xsb2", "plugins"));
+  assert.equal(path.relative(paths.project, pluginRoot("project", paths)!), path.join(".xsb3", "plugins"));
   put("global", "browser");
   put("global", "search");
   put("project", "search", { search: { command: "node", args: ["./local.js"] }, extra: { command: "node", args: ["./local.js"] } }, { "local.js": "" });
@@ -202,7 +202,7 @@ test("only installed stdio plugins receive a publication credential, fenced at e
     },
   } };
   // Exercise the actual resume fallback and capture what the backend would give each stdio process.
-  session.save({ backendSessionId: "prior" });
+  session.note("xsb.backend.bound", { backendSessionId: "prior", backend: hub.agent(session.agentId).backend, workspace: hub.agent(session.agentId).workspace, resumed: true });
   hub.backends.for = async () => backend as unknown as Backend;
   await session.binding.ensure();
   assert.equal(granted.length, 2);

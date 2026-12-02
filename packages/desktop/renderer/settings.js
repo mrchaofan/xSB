@@ -70,7 +70,7 @@ function bytesText(bytes) {
   return `${unit ? value.toFixed(1) : value} ${units[unit]}`;
 }
 
-/** 工作区的工作语言（.xsb2/config.json）。 */
+/** 工作区的工作语言（.xsb3/config.json）。 */
 function languageSection() {
   const body = h("div", { class: "settings-card-body" });
   const failure = h("p", { class: "error", role: "alert" });

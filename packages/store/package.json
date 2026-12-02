@@ -1,7 +1,7 @@
 {
   "name": "@xsb/store",
   "version": "1.0.42",
-  "description": "Event streams, blobs, manifest and projections; plus the legacy JSONL store with a write-ahead log",
+  "description": "Event streams, blobs, manifest and projections",
   "type": "module",
   "private": true,
   "exports": {
@@ -11,7 +11,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node test/store.test.ts && node test/streams.test.ts && node test/projections.test.ts",
+    "test": "node test/streams.test.ts && node test/projections.test.ts",
     "typecheck": "tsc --noEmit"
   }
 }

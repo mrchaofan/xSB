@@ -159,8 +159,8 @@ function open(root: string, options: { version?: number; calls?: { n: number }; 
     "a xsb.turn.observed 2", "c xsb.turn.observed 2",
   ]);
   assert.deepEqual(errors.map(([e, where]) => [(e as Error).message, where]), [
-    ["observer bug", { consumer: "subscriber xsb.turn.", stream: "s", seq: 1 }],
-    ["observer bug", { consumer: "subscriber xsb.turn.", stream: "s", seq: 2 }],
+    ["observer bug", { consumer: "subscriber xsb.turn.", stream: "s", seq: 1, ts: commit.ts }],
+    ["observer bug", { consumer: "subscriber xsb.turn.", stream: "s", seq: 2, ts: (where => where.ts)(errors[1][1]) }],
   ]);
   off();
   log.length = 0;
@@ -175,6 +175,25 @@ function open(root: string, options: { version?: number; calls?: { n: number }; 
   assert.equal(other.view("s", bad).n, 4, "every event but the one that threw");
   assert.equal(other.view("s", titles).title, "still folded");
   assert.equal((errors.at(-1)![0] as Error).message, "projector bug");
+}
+
+// Removing a stream drops its views, its snapshots and its commits; the projector sees each commit's time.
+{
+  const root = path.join(dir, "remove");
+  const { streams, projections } = open(root);
+  const stamps: Projector<{ ts: string[] }> = { name: "stamps", version: 1, types: [""], init: () => ({ ts: [] }), apply: (state, _e, at) => { state.ts.push(at.ts); } };
+  const other = new Projections(streams, path.join(root, "projections"));
+  other.register(stamps);
+  const commit = other.append("gone", [add(1)]);
+  assert.deepEqual(other.view("gone", stamps).ts, [commit.ts]);
+  projections.append("gone", [add(2)]);
+  assert.equal(projections.view("gone", counter()).total, 3);
+  projections.close();
+  assert.ok(fs.readdirSync(path.join(root, "projections")).length);
+  projections.remove("gone");
+  assert.equal(streams.seq("gone"), 0);
+  assert.deepEqual(fs.readdirSync(path.join(root, "projections", "count@1")), []);
+  assert.equal(projections.view("gone", counter()).total, 0);
 }
 
 fs.rmSync(dir, { recursive: true, force: true });

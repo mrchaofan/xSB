@@ -90,13 +90,13 @@ export class BackendBinding {
     // Settings the backend no longer offers are dropped; they do not undo the resume.
     await this.restoreConfig(backend, prior);
     this.backend = backend;
+    session.note("xsb.backend.bound", { backendSessionId: prior, backend: agent.backend, workspace: agent.workspace, resumed: true });
     session.context.bound(true);
     session.lifecycle.emit("session.bound", session.source(), { resumed: true });
     session.feed.controlsChanged();
     // A resumed adapter without systemPrompt must also receive updated lifecycle/role instructions.
     if (!backend.caps.systemPrompt) session.context.instruct(instructions);
     session.context.pendingHandoff();
-    if (!session.rec.backend || !session.rec.backendWorkspace) session.save({ backend: agent.backend, backendWorkspace: agent.workspace });
   }
 
   /** A new backend session, told what came before, as far as there was a conversation and it was not lost. */
@@ -112,11 +112,13 @@ export class BackendBinding {
     const lostContext = renewal === "not_restored" && !fresh;
     if (lostContext) context.dropHandoff();
     const checkpoint = renewal && !fresh && !lostContext ? context.handoff(renewal) : undefined;
-    const checkpointRef = checkpoint === undefined ? undefined : contextRef(hub.paths, session.agentId, checkpoint).ref;
-    session.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, compact: undefined, used: undefined, contextSize: undefined,
-      contextEpoch: (session.rec.contextEpoch ?? 0) + 1, completedCompactions: undefined,
-      ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
-      ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
+    const checkpointRef = checkpoint === undefined ? undefined : contextRef(hub.state.blobs, checkpoint).ref;
+    hub.state.atomic(() => {
+      session.note("xsb.backend.bound", { backendSessionId: created.sessionId, backend: agent.backend, workspace: agent.workspace, resumed: false, ...(renewal && { renewal }) });
+      if (checkpointRef) session.note("xsb.context.handoff", { ref: checkpointRef });
+      // What the lost context held, a handoff or a migrated record, is told no more from here.
+      if (lostContext) session.feed.boundary({ kind: "not_restored", backend: agent.backend, handoff: false });
+    });
     backend.open(created.sessionId, session);
     this.backend = backend;
     session.feed.dropPlans();
@@ -129,10 +131,7 @@ export class BackendBinding {
       session.feed.boundary({ kind: renewal, backend: agent.backend, handoff: true });
       hub.log(`${session.id}: ${renewal === "backend_changed" ? `now on backend "${agent.backend}"` : renewal === "renewed" ? "renewed, its conversation having grown long" : renewal === "stopped" ? "continued after stopping" : "backend session renewed"}, with a handoff of the conversation`);
     } else {
-      if (lostContext) {
-        context.invalidate();
-        session.feed.boundary({ kind: "not_restored", backend: agent.backend, handoff: false });
-      }
+      if (lostContext) context.invalidate();
       if (renewal) hub.log(`${session.id}: backend session replaced; no old input was replayed`);
       context.pendingHandoff();
     }
@@ -157,9 +156,9 @@ export class BackendBinding {
       }
     }
     if (dropped.length) {
-      const selectedConfig = { ...session.rec.selectedConfig };
-      for (const id of dropped) delete selectedConfig[id];
-      session.save({ selectedConfig });
+      const selected = { ...session.rec.selectedConfig };
+      for (const id of dropped) delete selected[id];
+      session.note("xsb.config.selected", { selected });
     }
   }
 
@@ -184,7 +183,7 @@ export class BackendBinding {
       const model = configId === "model" || (Array.isArray(options) && options.some(o => optionId(o) === configId && o.category === "model"));
       const changedModel = model && previous !== value;
       if (changedModel && context.revision === revision) context.invalidate();
-      session.save({ selectedConfig, ...(changedModel ? { contextRenewAt: undefined, contextSize: context.size, used: context.used } : {}) });
+      session.note("xsb.config.selected", { selected: selectedConfig, ...(changedModel && { model: { used: context.used, size: context.size } }) });
     }
     session.feed.controlsChanged();
     return result;
@@ -255,14 +254,15 @@ export class BackendBinding {
     this.detach(reason, "backend_closed");
   }
 
-  /** Let go of the backend session too: the model's context goes with it; `patch` says how the next turn continues. */
-  release(reason: string, patch: Partial<SessionRec>, boundary?: Boundary): void {
+  /** Let go of the backend session too: the model's context goes with it; `renew` says how the next turn continues. */
+  release(reason: string, renew?: SessionRec["renew"], boundary?: Boundary): void {
     const { session } = this;
     this.retire(reason, session.rec.backendSessionId);
     session.context.forget();
     session.feed.controlsChanged();
-    const record = { backendSessionId: undefined, used: undefined, contextSize: undefined, ...patch };
-    if (boundary) session.feed.boundary(boundary, record);
-    else session.save(record);
+    session.hub.state.atomic(() => {
+      session.note("xsb.backend.released", { reason, ...(renew && { renew }) });
+      if (boundary) session.feed.boundary(boundary);
+    });
   }
 }

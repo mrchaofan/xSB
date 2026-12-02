@@ -822,7 +822,7 @@ const inputs = (snap: any) => snap.transcripts.a.filter((e: any) => e.kind === "
 
 test("opening deferred history preserves unsent inputs and settles those with saved receipts", async t => {
   const { dir, peer, open } = sending(t);
-  const outbox = path.join(dir, ".xsb2", "desktop");
+  const outbox = path.join(dir, ".xsb3", "desktop");
   fs.mkdirSync(outbox, { recursive: true });
   const item = { agentId: "a", content: [{ type: "text", text: "outbox" }] };
   fs.writeFileSync(path.join(outbox, "outbox.json"), JSON.stringify({ local: item, received: item }));

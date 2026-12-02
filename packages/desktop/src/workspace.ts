@@ -1039,7 +1039,7 @@ export class Workspace {
     await this.conn.request(Agents.delete, { agentId });
   }
 
-  /** Remove for good what deleted conversations left in `.xsb2/` (`Agents.purge`). */
+  /** Remove for good what deleted conversations left in `.xsb3/` (`Agents.purge`). */
   cleanUp(): Promise<{ conversations: number; bytes: number }> {
     return this.conn.request(Agents.purge, {});
   }

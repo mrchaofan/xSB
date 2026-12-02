@@ -6,16 +6,16 @@
  *   stops  (`userStop`)  the kernel commits the stop, then the session cancels the backend
  *   quits  (`restart`)   the next start settles what was left, and says so in the conversations
  */
-import { Discarded, errorMessage, RpcError } from "@xsb/protocol";
-import type { ContentBlock, DiscardReason, OriginMeta, SessionUpdate, Task } from "@xsb/protocol";
+import { errorMessage, isTerminal, RpcError } from "@xsb/protocol";
+import type { ContentBlock, DiscardReason, OriginMeta, Task } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
 import type { Veto } from "./hooks.ts";
 import { TAKEN_IN, USER } from "./kernel.ts";
-import { Paths } from "./paths.ts";
 import type { Input, LiveSession } from "./session.ts";
-import { newId, now } from "./util.ts";
+import { sessionStream } from "./state.ts";
+import { newId } from "./util.ts";
 
 export class Delivery {
   private hub: Hub;
@@ -36,16 +36,16 @@ export class Delivery {
     let input: Input;
     try {
       const accepted = state.atomic(() => {
-        this.hub.archive.newInput(session);
         session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
         return kernel.accept(to, prompt, messageId);
       });
       if (isVeto(accepted)) throw new Error(`the message was refused: ${accepted.veto}`);
+      this.hub.archive.newInput(session);
       const { item } = accepted;
       const request = { origin: { ...item.from, messageId, taskId: item.taskId, role: item.kind }, prompt: accepted.prompt, item, from: client };
       input = session.steer(request) ?? session.enqueue(request);
     } catch (e) {
-      if (state.store.healthy) state.atomic(() => {
+      if (state.healthy) state.atomic(() => {
         if (!state.ledger.has(messageId)) {
           session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
           kernel.mark(messageId, "discarded_unseen", { ...to, from: { kind: "user" } });
@@ -101,25 +101,26 @@ export class Delivery {
   }
 
   /**
-   * Settle what the last hub left unfinished (`Kernel.restart`); nothing is given again. `abandoned`: the user quit and
-   * chose not to have the work continued.
+   * Settle what the last hub left unfinished (`Kernel.restart`), a session at a time; nothing is given again.
+   * `abandoned`: the user quit and chose not to have the work continued.
    */
   restart(abandoned: boolean): void {
     const { state } = this.hub;
-    const { taken } = state.atomic(() => {
-      const settled = this.hub.kernel.restart(abandoned);
-      for (const item of settled.dropped) {
-        const content = item.prompt ?? [{ type: "text" as const, text: state.tasks.get(item.taskId!)?.instructions ?? "" }];
-        const update = { sessionUpdate: "session_info_update", _meta: { [Discarded.key]: {
-          messageId: item.id, origin: { ...item.from, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) }, content,
-          reason: abandoned ? "abandoned" : "interrupted" } } } as SessionUpdate;
-        state.commit([{ file: Paths.transcript(item.to.agentId, item.to.sessionId), rec: { ts: now(), update } }]);
-      }
-      return settled;
-    });
-    const cut = new Map<string, number>();
-    for (const item of taken) cut.set(item.to.sessionId, (cut.get(item.to.sessionId) ?? 0) + 1);
-    for (const [sessionId, count] of cut) this.hub.live.get(sessionId)?.feed.interrupted(count);
+    const unfinished = new Set([...state.mail.values()].map((m) => m.to.sessionId));
+    for (const task of state.tasks.values()) if (!isTerminal(task.status)) unfinished.add(task.to.sessionId);
+    for (const sessionId of unfinished) {
+      const { taken } = state.atomic(() => {
+        const settled = this.hub.kernel.restart(sessionId, abandoned);
+        for (const item of settled.dropped) {
+          const content = item.prompt ?? [{ type: "text" as const, text: state.tasks.get(item.taskId!)?.instructions ?? "" }];
+          state.commit(sessionStream(sessionId), [{ type: "xsb.input.discarded", data: {
+            messageId: item.id, origin: { ...item.from, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) }, content,
+            reason: abandoned ? "abandoned" : "interrupted" } }]);
+        }
+        return settled;
+      });
+      if (taken.length) this.hub.live.get(sessionId)?.feed.interrupted(taken.length);
+    }
   }
 }
 

@@ -230,11 +230,9 @@ export class Requests {
     }
   }
 
-  /** A native form's card in the transcript, with the session's index of open forms. */
+  /** A native form's card in the conversation; the session's open forms follow from it. */
   private record(session: LiveSession, question: Question): void {
-    const indexed = this.hub.state.sessions.get(session.id) ?? session.rec;
-    const openForms = [...indexed.openForms.filter(form => form.id !== question.id), ...(question.state === "open" ? [question] : [])];
-    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: question } }, undefined, { openForms, updatedAt: indexed.updatedAt });
+    session.feed.record({ type: question.state === "open" ? "xsb.form.opened" : "xsb.form.closed", data: { question } });
   }
 
   private ask<A>(spec: Ask<A>, signal = new AbortController().signal): Promise<A> {

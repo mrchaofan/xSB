@@ -30,6 +30,6 @@ Hub 把每个表单绑定到发起问题的 turn 和后端连接（`LiveSession.
 
 可选问题被跳过时，Agent 可以采用合理默认并说明。需要明确答复或授权的步骤继续等待。操作审批和身份验证各用自己的流程。
 
-全局值保存在 `~/.xsb2_global/config.json` 的 `consultUser` 字段，工作区覆盖保存在 `.xsb2/config.json` 的同名字段。选择继承会移除工作区覆盖。主会话在空闲时刷新设置。
+全局值保存在 `~/.xsb2_global/config.json` 的 `consultUser` 字段，工作区覆盖保存在 `.xsb3/config.json` 的同名字段。选择继承会移除工作区覆盖。主会话在空闲时刷新设置。
 
 [ACP 客户端能力](ACP-CLIENT-CAPABILITIES.md) · [ACP v2 表单规范](https://github.com/agentclientprotocol/agent-client-protocol/blob/927e31867b31b1e3c961c7edee7e3680b90be718/docs/protocol/v2/draft/elicitation.mdx#foreground-state) · [Codex 异步提问](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.0/docs/async-questions.md)

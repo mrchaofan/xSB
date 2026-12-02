@@ -3,7 +3,7 @@
  *
  *   ~/.xsb2_global/config.json   this machine: backends and their limits, plugins turned off, consultation default
  *   ~/.xsb2_global/trust.json    project plugins this machine approved (plugins.ts)
- *   <project>/.xsb2/config.json  this project: language, auto-archive, plugins turned off, consultation override
+ *   <project>/.xsb3/config.json  this project: language, auto-archive, plugins turned off, consultation override
  *
  * xsb starts backends; it does not install them, sign them in, or decide what they may do.
  */
@@ -82,7 +82,7 @@ type Trust = { version: 1; approvals: PluginApproval[] };
 
 // ---- files -------------------------------------------------------------------
 
-/** Not the project folder's name (`.xsb2`): a workspace may be the home folder itself. */
+/** Not the project folder's name (`.xsb3`): a workspace may be the home folder itself. */
 export const GLOBAL_DIR = ".xsb2_global";
 export const globalDir = (): string => {
   const override = process.env.XSB_HOME;
@@ -243,7 +243,7 @@ export function initProject(paths: Paths): boolean {
   fs.mkdirSync(paths.shared, { recursive: true });
   fs.mkdirSync(paths.run, { recursive: true });
   if (!fs.existsSync(paths.config)) updateProjectConfig(paths, (config) => config);
-  fs.writeFileSync(path.join(paths.dir, ".gitignore"), "run/\n");
+  fs.writeFileSync(path.join(paths.dir, ".gitignore"), "run/\nprojections/\n");
   if (fs.existsSync(globalConfigPath())) return false;
   let created = false;
   updateGlobalConfig((config) => {

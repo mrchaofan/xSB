@@ -8,9 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection, History, Question, RunExt, SessionControls, TurnExt } from "@xsb/protocol";
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
-import { Paths } from "../src/paths.ts";
-import { F } from "../src/state.ts";
-import { Store } from "@xsb/store";
+import { records, tear } from "./fixtures.ts";
 
 const form = { message: "Choose storage", requestedSchema: {
   type: "object", properties: { question_0: { type: "string", oneOf: [{ const: "sqlite", title: "SQLite" }, { const: "pg", title: "Postgres" }] } }, required: ["question_0"],
@@ -37,69 +35,47 @@ async function setup(t: any, backend = "claude", extraArgs: string[] = []) {
   return { hub, client, session, updates, send: (prompt: string) => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] }) };
 }
 
-test("restart scans legacy form history once and closes only outstanding cards", async t => {
+test("restart closes only outstanding form cards, once", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-index-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const before = new Hub(dir);
-  const legacy = before.createConversation(), indexed = before.createConversation();
+  const session = before.createConversation();
   before.createConversation();
-  const archived = { ...legacy.rec, id: "historical", main: false, openForms: undefined };
-  before.state.commit([{ file: F.sessions, rec: { op: "put", session: archived } }]);
-  // A native form's card goes into the transcript with the session's index of open forms (Requests); a release from
-  // before the index recorded the card alone.
-  const card = (session: typeof legacy, q: Question) => session === legacy
-    ? session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } })
-    : (before.requests as any).record(session, q);
   const outstanding: Question = { id: "pending", state: "open", source: "acp", turnId: "t", delivery: "async",
     questions: [{ question: "Which?", kind: "text" }] };
   const answered: Question = { ...outstanding, id: "answered" };
-  legacy.save({ openForms: undefined });
-  for (const session of [legacy, indexed]) before.state.atomic(() => {
-    card(session, outstanding);
-    card(session, answered);
-    card(session, { ...answered, state: "answered", answers: ["A"] });
-    session.save({ title: "A conversation" });
+  before.state.atomic(() => {
+    for (const q of [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }]) (before.requests as any).record(session, q);
+    session.note("xsb.title.set", { title: "A conversation" });
   });
-  assert.deepEqual(indexed.rec.openForms, [outstanding]);
-  before.state.compact();
+  assert.deepEqual(session.rec.openForms, [outstanding]);
   await before.shutdown();
 
-  const fullReads = t.mock.method(Store.prototype, "read");
-  const scans = t.mock.method(Store.prototype, "readBackwardEntries");
-  const snapshots = t.mock.method(Store.prototype, "compact");
   for (let start = 0; start < 2; start++) {
-    for (const mock of [fullReads, scans, snapshots]) mock.mock.resetCalls();
     const hub = new Hub(dir);
-    const store = hub.state.store;
     try {
       await hub.start();
-      assert.deepEqual(fullReads.mock.calls.filter(call => call.arguments[0].includes("/sessions/")), []);
-      assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), start === 0 ? [Paths.transcript(legacy.agentId, legacy.id)] : []);
-      assert.equal(snapshots.mock.callCount(), start === 0 ? 1 : 0);
-      assert.equal(hub.state.sessions.get(archived.id)?.createdAt, archived.createdAt);
-      for (const session of [legacy, indexed]) {
-        assert.deepEqual(hub.session(session.id).rec.openForms, []);
-        const history = store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
-        assert.deepEqual(history, [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }, { ...outstanding, state: "cancelled" }]);
-      }
+      assert.deepEqual(hub.session(session.id).rec.openForms, []);
+      const history = records(hub.state, session.id).flatMap(row => row.update._meta?.[Question.key] ?? []);
+      assert.deepEqual(history, [outstanding, answered, { ...answered, state: "answered", answers: ["A"] }, { ...outstanding, state: "cancelled" }]);
     } finally { await hub.shutdown(); }
   }
 });
 
-test("a crash between the form index and its cancellation record settles the card exactly once", async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-wal-"));
+test("a torn write of a form's cancellation settles the card exactly once", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-form-torn-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hub = new Hub(dir);
   const session = hub.createConversation();
   const q: Question = { id: "original", turnId: "ended", source: "acp", state: "open", questions: [] };
   (hub.requests as any).record(session, q);
-  hub.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted cancellation"); };
+  tear(hub.state, "interrupted cancellation");
   assert.throws(() => hub.requests.restart(), /interrupted cancellation/);
   const restarted = new Hub(dir);
   try {
     await restarted.start();
     assert.deepEqual(restarted.session(session.id).rec.openForms, []);
-    const questions = restarted.state.store.read(Paths.transcript(session.agentId, session.id)).map(row => row.update._meta[Question.key]);
+    const questions = records(restarted.state, session.id).flatMap(row => row.update._meta?.[Question.key] ?? []);
     assert.deepEqual(questions, [q, { ...q, state: "cancelled" }]);
   } finally { await restarted.shutdown(); }
 });

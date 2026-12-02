@@ -104,7 +104,7 @@ const TEXT: Record<Language, Words> = {
     }),
     menu: { settings: "Settings…", file: "File", newWindow: "New Workspace", openFolder: "Open Folder…", openRecent: "Open Recent", clearRecent: "Clear Recently Opened",
       noRecent: "No Recent Folders", closeTabOrWindow: "Close Tab or Window", edit: "Edit", view: "View", window: "Window", help: "Help", reload: "Reload", devTools: "Developer Tools" },
-    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations in a .xsb2 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
+    makeWorkspace: (folder) => ({ message: `Make ${path.basename(folder)} a workspace?`, detail: `xsb keeps its conversations in a .xsb3 folder inside:\n${folder}`, create: "Make Workspace", cancel: "Cancel" }),
   },
   "zh-CN": {
     locate: (command) => `选择 ${command} 程序`,
@@ -130,7 +130,7 @@ const TEXT: Record<Language, Words> = {
     }),
     menu: { settings: "设置…", file: "文件", newWindow: "新建工作区", openFolder: "打开文件夹…", openRecent: "打开最近的工作区", clearRecent: "清除最近打开记录",
       noRecent: "没有最近打开的工作区", closeTabOrWindow: "关闭标签页或窗口", edit: "编辑", view: "视图", window: "窗口", help: "帮助", reload: "重新加载", devTools: "开发者工具" },
-    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb2 目录，保存会话：\n${folder}`, create: "设为工作区", cancel: "取消" }),
+    makeWorkspace: (folder) => ({ message: `把“${path.basename(folder)}”设为工作区？`, detail: `xsb 会在这个文件夹里新建 .xsb3 目录，保存会话：\n${folder}`, create: "设为工作区", cancel: "取消" }),
   },
 };
 
@@ -709,7 +709,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return limitSettings();
     case "setLimit":
       return setLimit(args[0] ?? null, args[1], args[2]);
-    // The workspace's working language (.xsb2/config.json).
+    // The workspace's working language (.xsb3/config.json).
     case "projectLanguage":
       if (!workspace) throw new Error("this window has no workspace open");
       return projectLanguage(workspace.paths) ?? null;

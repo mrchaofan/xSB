@@ -145,6 +145,23 @@ const ns = (commits: Iterable<{ events: any[] }>) => [...commits].map(c => c.eve
   assert.throws(() => blobs.get("../x"), /Invalid blob/);
 }
 
+// Listing and removing streams; an unsynced commit is as readable as a synced one.
+{
+  const root = path.join(dir, "listing");
+  const streams = new Streams(root, { segmentBytes: 64 });
+  streams.append("project", [ev(1)]);
+  streams.append("sessions/a", [ev(1)], { sync: false });
+  for (let n = 1; n <= 5; n++) streams.append("sessions/b", [ev(n)]);
+  assert.deepEqual(streams.list(), ["project"]);
+  assert.deepEqual(streams.list("sessions"), ["sessions/a", "sessions/b"]);
+  assert.deepEqual(ns(new Streams(root).read("sessions/a")), [1]);
+  streams.remove("sessions/b");
+  assert.deepEqual(streams.list("sessions"), ["sessions/a"]);
+  assert.equal(new Streams(root).seq("sessions/b"), 0);
+  assert.equal(fs.existsSync(path.join(root, "sessions", "b")), false);
+  assert.throws(() => new Streams(root, { readOnly: true }).remove("sessions/a"), /read-only/);
+}
+
 // The manifest: created on first open, read-only when it requires what this build does not know, and keeps the
 // fields it does not know.
 {

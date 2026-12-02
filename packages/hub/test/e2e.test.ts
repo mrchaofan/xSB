@@ -10,7 +10,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { F, State } from "../src/state.ts";
+import { State, sessionStream } from "../src/state.ts";
+import { records } from "./fixtures.ts";
 import { Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
 import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
@@ -125,7 +126,7 @@ async function connect(): Promise<Client> {
 const received = (agentId: string): { text: string; origin: any }[] => {
   const messages = new Map<string, { text: string; origin: any }>();
   for (const session of hub.state.sessions.values()) if (session.agentId === agentId) {
-    for (const { update } of hub.state.store.read(Paths.transcript(agentId, session.id))) {
+    for (const { update } of records(hub.state, session.id)) {
       if (update?.sessionUpdate !== "user_message_chunk") continue;
       const id = update.messageId, block = update.content.text ?? "";
       const message = messages.get(id);
@@ -140,7 +141,7 @@ const received = (agentId: string): { text: string; origin: any }[] => {
 const answered = (agentId: string): string =>
   [...hub.state.sessions.values()]
     .filter((s) => s.agentId === agentId)
-    .flatMap((s) => hub.state.store.read(Paths.transcript(agentId, s.id)))
+    .flatMap((s) => records(hub.state, s.id))
     .map((r: any) => r.update)
     .filter((u: any) => u?.sessionUpdate === "agent_message_chunk")
     .map((u: any) => u.content.text)
@@ -180,9 +181,8 @@ const idle = (agentId: string) => until("agent idle",() => !hub.mainSession(agen
 
 /** Read the history file exactly as the backend was told to find it. */
 async function readOfferedHistory(session: LiveSession, offer: string): Promise<string> {
-  const file = offer.match(/(?<![\w.\/\\-])\.xsb2[/\\]agents[/\\]([\w-]+)[/\\]context[/\\][\da-f]{64}\.txt/);
+  const file = offer.match(/(?<![\w.\/\\-])\.xsb3[/\\]blobs[/\\][\da-f]{64}/);
   assert.ok(file, "the backend receives a workspace-relative path to its historical record");
-  assert.equal(file[1], session.agentId);
   const before = said.get(session.id)?.length ?? 0;
   await prompt(session.id, `!readFile ${file[0]}`);
   return said.get(session.id)!.slice(before);
@@ -246,7 +246,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   }
   await prompt(empty.id, "!say ON-STEERABLE");
   assert.match(said.get(empty.id)!, /ON-STEERABLE/);
-  const marks = (sid: string, agentId: string) => hub.state.store.read(Paths.transcript(agentId, sid)).map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
+  const marks = (sid: string, agentId: string) => records(hub.state, sid).map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
   assert.deepEqual(marks(empty.id, empty.agentId), [], "nothing to hand over: no boundary");
 
   const talked = await create("mock");
@@ -348,7 +348,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.equal(hub.agent(session.agentId).avatar, undefined, "invalid rename changes nothing else");
   assert.equal((await conn.request<{ agents: AgentInfo[] }>(Agents.list)).agents.find(a => a.id === session.agentId)?.name, agent.name);
   assert.equal((await conn.request<{ sessions: { sessionId: string; title: string }[] }>("session/list", {})).sessions.find(s => s.sessionId === session.id)?.title, agent.name);
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.equal(replay.sessions.get(session.id)?.title, agent.name);
   assert.equal(replay.sessions.get(session.id)?.titleEdited, true);
   const empty = await create("mock");
@@ -376,7 +376,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.ok(again >= second, "the latest message moves its conversation first");
   await conn.request(Agents.set, { agentId: newer.agentId, title: "Renamed later" });
   assert.equal(info(newer.agentId).promptedAt, second, "renaming is no message");
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.equal(replay.sessions.get(older.id)?.promptedAt, again);
   console.log("ok conversations ordered by the user's last message");
 }
@@ -479,7 +479,8 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   assert.deepEqual(seen.filter((l) => l.startsWith("out")).sort(), ["out ONE", "out TWO"]);
   // None of them was ever queued: the ledger has them seen, and never "queued".
   for (const id of ["mine-1", "mine-2", "mine-3"]) await until(`${id} inserted`, () => hub.state.ledger.get(id)?.state === "inserted");
-  const ledger = hub.state.store.read(F.ledger).map((r: any) => r.entry).filter((e: any) => e.messageId.startsWith("mine-"));
+  const ledger = [...hub.state.sessions.keys()].flatMap((id) => [...hub.state.events(sessionStream(id))])
+    .flatMap(({ event }) => event.type === "xsb.ledger.marked" ? [(event.data as any).entry] : []).filter((e: any) => e.messageId.startsWith("mine-"));
   assert.ok(!ledger.some((e: any) => e.state === "queued"), "the user's word is never queued");
   // An agent has one conversation: another client's new session of it is that one. A client that did not opt in is not
   // sent its own input, as in plain ACP.
@@ -502,7 +503,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await until("the image named", () => /echo: look \| \[An image \(image\/png\) was attached here; you cannot see images\.\] \| <resource_link/.test(said.get(blind)!));
   // What was sent is what the transcript keeps, whatever the backend could read.
   // b's one conversation has more before: the last input is this one.
-  const kept = hub.state.store.read(Paths.transcript(hub.session(blind).agentId, blind)).map((r: any) => r.update).filter((u: any) => u.sessionUpdate === "user_message_chunk").slice(-3);
+  const kept = records(hub.state, blind).map((r: any) => r.update).filter((u: any) => u.sessionUpdate === "user_message_chunk").slice(-3);
   assert.deepEqual(kept.map((u: any) => u.content.type), ["text", "image", "resource_link"]);
   assert.equal(new Set(kept.map((u: any) => u.messageId)).size, 1);
   console.log("ok 21 images and files in input");
@@ -563,7 +564,7 @@ const queueUser = (to: LiveSession, text: string): { task: Task; messageId: stri
   for (const backend of ["mock", "steerable"]) {
     const session = await create(backend), agentId=session.agentId, sessionId=session.id;
     const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
-    const boundaries = () => hub.state.store.read(Paths.transcript(agentId, sessionId))
+    const boundaries = () => records(hub.state, sessionId)
       .map((r: any) => r.update._meta?.[Boundaries.key]).filter(Boolean);
     const boundaryCount = boundaries().length;
     let backendId: string | undefined, bridgeToken: string | undefined;
@@ -688,7 +689,7 @@ let refusedId: string;
   const session = hub.session(refusedId);
   await prompt(session.id, "!say KEEP-THIS-DECISION");
   hub.backends.stop(session.agentId);
-  session.save({ backendSessionId: undefined, renew: true });
+  session.note("xsb.backend.released", { reason: "renewed", renew: true });
   await session.binding.ensure();
   assert.ok(session.rec.contextHandoffPending);
   const pending = session.rec.contextHandoffPending;
@@ -717,7 +718,8 @@ for (const window of [true, false]) {
   assert.equal(session.rec.renew, undefined, "600K of a 1M window is no renewal");
   assert.equal(session.rec.contextSize, 1_000_000);
   const backendId = session.rec.backendSessionId;
-  if (!window) session.save({ contextSize: undefined });
+  // A window the backend never reported: what a model change leaves.
+  if (!window) session.note("xsb.config.selected", { selected: session.rec.selectedConfig ?? {}, model: { used: session.rec.used } });
   await hub.shutdown(); conn.close();
   hub = new Hub(project); await hub.start(); conn = await connect();
   await conn.request("session/resume", { sessionId: session.id });
@@ -725,15 +727,15 @@ for (const window of [true, false]) {
   const rec = hub.session(session.id).rec;
   assert.equal(rec.backendSessionId, backendId, "the first turn after a restart goes on in the same backend session");
   assert.equal(rec.renew, undefined);
-  const kinds = hub.state.store.read(Paths.transcript(session.agentId, session.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const kinds = records(hub.state, session.id).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
   assert.deepEqual(kinds, [], "no boundary");
 }
 console.log("ok renewal needs a reported window, and a restart renews nothing");
 // Past the limit, the backend compacts the conversation in its own session before the next input; a new backend
 // session with a handoff only when that fails. A refusal as too long is compacted the same way, then given again.
 {
-  const kinds = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
-  const shown = (s: LiveSession) => hub.state.store.read(Paths.transcript(s.agentId, s.id)).map((r: any) => JSON.stringify(r.update)).join("\n");
+  const kinds = (s: LiveSession) => records(hub.state, s.id).flatMap((r: any) => r.update?._meta?.[Boundaries.key]?.kind ?? []);
+  const shown = (s: LiveSession) => records(hub.state, s.id).map((r: any) => JSON.stringify(r.update)).join("\n");
   for (const [backend, compacts] of [["compacting", true], ["compact-fails", false]] as const) {
     const session = await create(backend);
     await prompt(session.id, "!usage 850000\n!say LONG");
@@ -774,7 +776,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(hub.session(sessionId).rec.backendFresh, true);
   await conn.request("session/set_config_option", { sessionId, configId: "model", type: "id", value: "x" });
   assert.equal(hub.session(sessionId).rec.selectedConfig?.model, "x");
-  const boundaries = () => hub.state.store.read(Paths.transcript(agentId, sessionId))
+  const boundaries = () => records(hub.state, sessionId)
     .map((r: any) => r.update?._meta?.["dev.xsb/boundary"]?.kind).filter(Boolean);
   hub.backends.stop(agentId);
   await prompt(sessionId, "!say USED\n!model");
@@ -793,14 +795,14 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
 // 43c. A setting the backend no longer offers is dropped; it does not undo a resume that worked.
 {
   const s = hub.session(a);
-  s.save({ selectedConfig: { ...s.rec.selectedConfig, effort: "extreme" } });
+  s.note("xsb.config.selected", { selected: { ...s.rec.selectedConfig, effort: "extreme" } });
   const before = s.rec.backendSessionId;
-  const boundaries = hub.state.store.read(Paths.transcript(s.agentId, a)).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length;
+  const boundaries = records(hub.state, a).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length;
   hub.backends.stop(s.agentId);
   await prompt(a, "!say AFTER-UPDATE");
   assert.equal(hub.session(a).rec.backendSessionId, before);
   assert.equal(hub.session(a).rec.selectedConfig?.effort, undefined);
-  assert.equal(hub.state.store.read(Paths.transcript(s.agentId, a)).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length, boundaries);
+  assert.equal(records(hub.state, a).filter((r: any) => r.update?._meta?.["dev.xsb/boundary"]).length, boundaries);
   console.log("ok 43c a lost setting does not break the resume");
 }
 
@@ -836,7 +838,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   const running = prompt(session.id, "!sleep 2500\n!say USER-WORK");
   await until("running turn for queue controls", () => session.current?.inserted);
   const one = queueUser(session, "!say FIRST-QUEUE");
-  const queueView = (id: string) => hub.state.store.read(Paths.transcript(session.agentId, session.id))
+  const queueView = (id: string) => records(hub.state, session.id)
     .map(r => r.update?._meta?.[MessageDelivery.key]).filter(v => v?.messageId === id).at(-1);
   await until("first input being sent", () => queueView(one.messageId)?.state === "sending");
   const two = queueUser(session, "!say MUST-NOT-SEND");
@@ -876,7 +878,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.deepEqual(page.plans, [items("in_progress")], "an attaching client is given the current plans");
   assert.ok(!page.updates.some((u: any) => u.sessionUpdate.startsWith("plan_")), "replaced plans are not history");
   // They are saved: after a restart the resumed backend session still shows them.
-  const replay = new State(hub.state.store); replay.load();
+  const replay = new State(hub.paths);
   assert.deepEqual(replay.sessions.get(session.id)?.plans, session.rec.plans);
   live.length = 0;
   await conn.request(Boundaries.clear, { sessionId: session.id });

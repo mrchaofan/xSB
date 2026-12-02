@@ -5,22 +5,26 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { Store } from "@xsb/store";
 import { Accepted, Connection, Discarded, History, OriginExt, PROTOCOL_VERSION, Question, RunExt, TurnFailure, assistantOnly, text } from "@xsb/protocol";
 import type { HistoryPage, SessionUpdate } from "@xsb/protocol";
 import { Paths } from "../src/paths.ts";
 import { Workspace } from "../../desktop/src/workspace.ts";
 import { Hub } from "../src/hub.ts";
 import { initProject } from "../src/config.ts";
-import { ops } from "../src/state.ts";
+import { PROJECT, State, sessionStream } from "../src/state.ts";
 import { historyPage, historyImage, historyFiles, historyUpdate } from "../src/history.ts";
-import { Transcript } from "../src/transcript.ts";
-import { currentRecord } from "../src/migrate.ts";
+import { bind } from "./fixtures.ts";
+
+/** A session `s` whose backend reported `updates`, one commit each. */
+function conversation(dir: string, updates: object[]): State {
+  const state = new State(new Paths(dir));
+  for (const update of updates) state.commit(sessionStream("s"), [{ type: "acp.update", data: { update } }]);
+  return state;
+}
 
 test("history pages keep multi-block messages intact and fetch normal and discarded images on demand", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-"));
   try {
-    const store = new Store(dir), file = Paths.transcript("a", "s");
     const updates: any[] = [];
     const image = { type: "image", mimeType: "image/png", data: Buffer.from("large image ".repeat(10000)).toString("base64") };
     for (let i = 0; i < 25; i++) {
@@ -30,12 +34,14 @@ test("history pages keep multi-block messages intact and fetch normal and discar
     }
     const privateImage = assistantOnly({ ...image, data: Buffer.from("private image").toString("base64") });
     updates.push({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId: "d", origin: { kind: "user" }, content: [privateImage, image] } } });
-    updates.forEach((update) => store.append(file, { update }, false));
-    fs.appendFileSync(path.join(dir, file), '{"torn":');
+    const state = conversation(dir, updates);
+    const file = path.join(new Paths(dir).streams, "sessions", "s.jsonl");
+    assert.ok(!fs.readFileSync(file, "utf8").includes(image.data.slice(0, 200)), "images are kept in blobs, not in the stream");
+    fs.appendFileSync(file, '{"torn":');
     const all: any[] = [];
     let before: number | undefined;
     do {
-      const page = historyPage(new Transcript(store, "a", "s"), "s", before);
+      const page = historyPage(state, "s", before);
       assert.ok(JSON.stringify(page).length < 15000);
       all.unshift(...page.updates);
       if (page.cursor === null) break;
@@ -45,37 +51,36 @@ test("history pages keep multi-block messages intact and fetch normal and discar
     assert.equal(all.length, updates.length);
     assert.deepEqual(all.filter(u => u.sessionUpdate === "user_message_chunk" && u.content.type === "text").map(u => u.content.text), updates.filter(u => u.sessionUpdate === "user_message_chunk" && u.content.type === "text").map(u => u.content.text));
     const ref = all.find(u => u.content?.type === "image").content._meta[History.imageKey];
-    assert.deepEqual(historyImage(new Transcript(store, "a", "s"), ref), image);
+    const reopened = new State(new Paths(dir));
+    assert.deepEqual(historyImage(reopened, ref), image);
     const visibleImages = all.at(-1)._meta[Discarded.key].content;
     assert.equal(visibleImages.length, 1);
     const discarded = visibleImages[0]._meta[History.imageKey];
     assert.equal(discarded.index, 1, "references address the original stored block");
-    assert.deepEqual(historyImage(new Transcript(store, "a", "s"), discarded), image);
-    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...discarded, index: 0 }), /history image/);
-    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...ref, offset: -1 }));
-    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...ref, offset: 0 }));
-    const records = [...store.readBackwardEntries(file, undefined, 7)];
-    assert.equal(records.length, updates.length);
-    assert.deepEqual(records.map(r => store.readAt(file, r.offset)), records.map(r => r.record));
+    assert.deepEqual(historyImage(reopened, discarded), image);
+    assert.throws(() => historyImage(reopened, { ...discarded, index: 0 }), /history image/);
+    assert.throws(() => historyImage(reopened, { ...ref, offset: -1 }));
+    assert.throws(() => historyImage(reopened, { ...ref, offset: 0 }));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("history pagination counts visible inputs across runs of model-only deliveries", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-audience-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(dir), file = Paths.transcript("a", "s");
+  const updates: object[] = [];
   const append = (messageId: string, body: string, hidden = false) =>
-    store.append(file, { update: { sessionUpdate: "user_message_chunk", messageId, content: hidden ? assistantOnly(text(body)) : text(body) } }, false);
+    updates.push({ sessionUpdate: "user_message_chunk", messageId, content: hidden ? assistantOnly(text(body)) : text(body), _meta: { [OriginExt.key]: { kind: "user", turnId: messageId } } });
   append("old", "older user input");
   for (let i = 0; i < 4; i++) append("internal-" + i, "first hidden run", true);
   append("recent", "first block");
   append("recent", "mixed in hidden block", true);
   append("recent", "second block");
   for (let i = 0; i < 4; i++) append("tail-" + i, "second hidden run", true);
-  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
+  const state = conversation(dir, updates);
+  const page = historyPage(state, "s", undefined, 1);
   assert.deepEqual(page.updates.map(u => u.content.text), ["first block", "second block"]);
   assert.notEqual(page.cursor, null);
-  const older = historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1);
+  const older = historyPage(state, "s", page.cursor!, 1);
   assert.deepEqual(older.updates.map(u => u.content.text), ["older user input"]);
   assert.equal(older.cursor, null);
 });
@@ -83,7 +88,6 @@ test("history pagination counts visible inputs across runs of model-only deliver
 test("history pages keep all inputs and runs of a turn together, including output before its first receipt", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-turns-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(dir), file = Paths.transcript("a", "s");
   const input = (messageId: string, turnId: string, steered = false) => ({ sessionUpdate: "user_message_chunk", messageId,
     content: text(messageId), _meta: { [OriginExt.key]: { kind: "user", turnId, steered } } });
   const run = (id: string, turnId: string, state = "running") => ({ [RunExt.key]: { id, turnId, state } });
@@ -101,30 +105,12 @@ test("history pages keep all inputs and runs of a turn together, including outpu
     output("final", run("r3", "t2")), event(run("r3", "t2", "idle")),
     event(run("r4", "t3")), event(run("r4", "t3", "idle")), // no visible input or output
   ];
-  for (const update of [...oldest, ...older, ...recent]) store.append(file, { update }, false);
-  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
+  const state = conversation(dir, [...oldest, ...older, ...recent]);
+  const page = historyPage(state, "s", undefined, 1);
   assert.deepEqual(page.updates, recent);
-  const previous = historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1);
+  const previous = historyPage(state, "s", page.cursor!, 1);
   assert.deepEqual(previous.updates, older, "a turn with only visible output still counts");
-  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", previous.cursor!, 1), { updates: oldest, cursor: null });
-});
-
-test("legacy steered input stays on the page of its opening message", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-legacy-turns-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(dir), file = Paths.transcript("a", "s");
-  const input = (messageId: string, steered = false) => ({ sessionUpdate: "user_message_chunk", messageId,
-    content: text(messageId), _meta: { [OriginExt.key]: { kind: "user", steered } } });
-  const output = (body: string) => ({ sessionUpdate: "agent_message_chunk", content: text(body) });
-  const older = [input("older"), output("old reply"), input("old steer", true), output("old conclusion")];
-  const recent = [input("newer"), output("new reply"), input("new steer", true), output("new conclusion")];
-  for (const update of [...older, ...recent]) store.append(file, { update }, false);
-  // Each opening message stands for its turn (migrate.ts, `currentRecord`); a steered one stays without.
-  const read = (updates: object[]) => updates.map(update => currentRecord({ update }).update);
-  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
-  assert.deepEqual(page.updates, read(recent));
-  assert.equal((page.updates[0]._meta?.[OriginExt.key] as { turnId?: string }).turnId, "newer");
-  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1), { updates: read(older), cursor: null });
+  assert.deepEqual(historyPage(state, "s", previous.cursor!, 1), { updates: oldest, cursor: null });
 });
 
 test("a plain ACP subscriber sees only the user-facing part of a system input live, on replay and in paged history", async t => {
@@ -182,7 +168,7 @@ test("successful native file changes across a conversation survive paging, renam
     const hub = new Hub(dir);
     const main = hub.createConversation(), other = hub.createConversation();
     const workspace = path.join(dir, "work");
-    hub.state.commit([ops.putAgent({ ...hub.agent(main.agentId), workspace })]);
+    hub.state.commit(PROJECT, [{ type: "xsb.agent.created", data: { agent: { ...hub.agent(main.agentId), workspace: hub.paths.reference(workspace) } } }]);
     const report = path.join(workspace, "report.md"), final = path.join(workspace, "final.md"), cover = path.join(dir, "cover.png");
     const event = (id: string, fields: object) => ({ sessionUpdate: "tool_call_update", toolCallId: id, ...fields });
     const diff = (changes: object[]) => [{ type: "diff", changes, patch: { format: "git_patch", text: "private patch text" } }];
@@ -276,12 +262,8 @@ test("desktop subscribes without reading histories, pages the visible chat and r
   try {
     const session = hub.createConversation("codex");
     const other = hub.createConversation("codex");
-    const otherFile = path.join(paths.dir, Paths.transcript(other.agentId, other.id));
-    fs.mkdirSync(path.dirname(otherFile), { recursive: true });
-    const saved = { update: { sessionUpdate: "user_message_chunk", messageId: "offscreen", content: text("older input") } };
-    // The next live append will replace this crash tail. Attachment must stop at the last complete line.
-    fs.writeFileSync(otherFile, JSON.stringify(saved) + '\n{"partial":"' + "x".repeat(1024));
-    session.save({ backend: "codex", backendSessionId: "existing-backend-session" });
+    other.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "offscreen", content: text("older input") });
+    bind(session, "existing-backend-session");
     const run = (i: number, state: string) => ({ [RunExt.key]: { id: `r${i}`, turnId: `t${i}`, state } });
     for (let i = 0; i < 25; i++) {
       session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: `m${i}`, content: text(`input ${i}`),
@@ -293,9 +275,10 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id: "async", state: "answered", turnId: "t14", questions: [] } } });
     session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: "failed-to-start", message: "Failed to start" } } });
     await hub.start();
-    const reads = t.mock.method(hub.state.store, "readBackwardEntries");
-    const transcriptFile = path.join(paths.dir, Paths.transcript(session.agentId, session.id));
-    const originalSession = JSON.stringify(session.rec);
+    const reads = t.mock.method(hub.state.streams, "readBackward");
+    const transcriptFile = path.join(paths.streams, `${sessionStream(session.id)}.jsonl`);
+    const binding = () => JSON.stringify({ ...session.rec, updatedAt: undefined, lastMessageAt: undefined });
+    const originalSession = binding();
     const changes: string[][] = [];
     ws = await Workspace.open(paths, process.env, "en", String, event => {
       if ("partialTurnIds" in event) changes.push(event.partialTurnIds);
@@ -310,7 +293,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.notEqual(first.cursor, null);
     assert.deepEqual(first.partialTurnIds, ["t1", "t2", "t14"]);
     await ws.history(session.agentId, true);
-    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [Paths.transcript(session.agentId, session.id)]);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [sessionStream(session.id)]);
     const background = await ws.history(other.agentId, true);
     assert.deepEqual(background.entries.map(e => e.id), [other.id + ":offscreen", other.id + ":live"]);
     session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Another late update"), _meta: run(3, "idle") });
@@ -325,7 +308,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.equal(older.cursor, null);
     assert.deepEqual(older.partialTurnIds, []);
     assert.deepEqual(fs.readFileSync(transcriptFile), originalTranscript, "display paging never rewrites the model's transcript");
-    assert.equal(JSON.stringify(session.rec), originalSession, "display paging never resumes or renews the backend session");
+    assert.equal(binding(), originalSession, "display paging never resumes or renews the backend session");
     assert.equal(session.rec.backendSessionId, "existing-backend-session");
     assert.equal("spend" in loaded, false);
     const image = { type: "image", mimeType: "image/png", data: Buffer.from("image bytes").toString("base64") };
@@ -345,27 +328,6 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     await hub.shutdown();
     if (previousHome === undefined) delete process.env.XSB_HOME;
     else process.env.XSB_HOME = previousHome;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a conversation an earlier version named after xsb's own words is named after the user's again", async () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-titles-")));
-  const previousHome = process.env.XSB_HOME;
-  process.env.XSB_HOME = path.join(dir, "home");
-  try {
-    initProject(new Paths(dir));
-    const before = new Hub(dir);
-    const session = before.createConversation("codex"), kept = before.createConversation("codex", "分镜"), silent = before.createConversation("codex"), renamed = before.createConversation("codex");
-    session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m1", content: { type: "text", text: "做一支短片" } });
-    session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m2", content: { type: "text", text: "继续" } });
-    for (const s of [session, silent]) s.save({ title: "[xsb] This conversation had grown long, and goes on in a new session" });
-    renamed.save({ title: "[xsb] 用户设置的标题", titleEdited: true });
-    const names = (hub: Hub) => [session, kept, silent].map((s) => hub.session(s.id).rec.title);
-    assert.deepEqual(names(new Hub(dir)), ["做一支短片", "分镜", undefined]);
-    assert.equal(new Hub(dir).session(renamed.id).rec.title, "[xsb] 用户设置的标题", "startup title repair respects a user rename");
-  } finally {
-    if (previousHome === undefined) delete process.env.XSB_HOME; else process.env.XSB_HOME = previousHome;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

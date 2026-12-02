@@ -3,7 +3,7 @@
  *
  *   <app>/plugins/<name>/             shipped with the app
  *   ~/.xsb2_global/plugins/<name>/    added on this machine
- *   <project>/.xsb2/plugins/<name>/   added for one project
+ *   <project>/.xsb3/plugins/<name>/   added for one project
  *
  * `<name>/.mcp.json` lists its tool servers as MCP clients write them. In it `./` is a file of the folder,
  * `${CLAUDE_PLUGIN_ROOT}` the folder, `${NAME}` / `${NAME:-default}` a variable of the hub's environment, and the

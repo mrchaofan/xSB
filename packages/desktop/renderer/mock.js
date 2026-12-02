@@ -128,7 +128,7 @@
     { name: "browser", scope: "builtin", dir: "<app>/plugins/browser", runs: "XSB_BROWSER_SOCKET=${XSB_BROWSER_SOCKET} node ./server.mjs" },
     { name: "search", scope: "global", dir: "~/.xsb2_global/plugins/search", runs: "npx -y search-mcp\nhttps://example.com/mcp" },
     { name: "broken", scope: "global", dir: "~/.xsb2_global/plugins/broken", problem: "bad_json" },
-    { name: "render", scope: "project", dir: ".xsb2/plugins/render", runs: "node ./dist/server.js", approved: false },
+    { name: "render", scope: "project", dir: ".xsb3/plugins/render", runs: "node ./dist/server.js", approved: false },
   ];
   const off = { global: new Set(), project: new Set() };
   function pluginViews() {

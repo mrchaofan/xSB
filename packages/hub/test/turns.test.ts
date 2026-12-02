@@ -5,14 +5,14 @@ import path from "node:path";
 import test from "node:test";
 import { text, isAssistantOnly, Boundaries, ConversationEvent, RunExt, TurnExt, TurnFailure, RpcError, OriginExt, CONNECTION_CLOSED } from "@xsb/protocol";
 import type { Addr, ContentBlock, Task } from "@xsb/protocol";
-import { Store } from "@xsb/store";
 import { Delivery } from "../src/delivery.ts";
 import { Requests } from "../src/requests.ts";
 import { Hooks, isVeto } from "../src/hooks.ts";
 import { Kernel, USER } from "../src/kernel.ts";
 import { Paths } from "../src/paths.ts";
 import { LiveSession } from "../src/session.ts";
-import { State, ops } from "../src/state.ts";
+import { State, sessionStream } from "../src/state.ts";
+import { bind as bound, records, register, tear } from "./fixtures.ts";
 import type { MailItem } from "../src/state.ts";
 import { deferred, newId } from "../src/util.ts";
 import { backendLimits } from "../src/config.ts";
@@ -21,13 +21,9 @@ import { contextRef, textTokens } from "../src/context.ts";
 /** A hub over a fresh directory, or, given `reopen`, over one a previous hub left (a restart). */
 function setup(t: test.TestContext, reopen?: string) {
   const dir = reopen ?? fs.mkdtempSync(path.join(os.tmpdir(), "xsb-turns-"));
-  const paths = new Paths(dir), state = new State(new Store(paths.dir));
-  state.load();
+  const paths = new Paths(dir), state = new State(paths);
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
-  if (!reopen) for (const to of [A, B, C]) state.commit([
-    ops.putAgent({ id: to.agentId, name: to.agentId, description: "", backend: "mock", workspace: dir, createdAt: "" }),
-    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, conversed: false, openForms: [], createdAt: "", updatedAt: "" }),
-  ]);
+  if (!reopen) for (const to of [A, B, C]) register(state, to, dir);
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter(_point, _event, error) { throw error; } });
   const effects: string[] = [], prompts: string[] = [];
   const promptBlocks: ContentBlock[][] = [];
@@ -66,7 +62,7 @@ function setup(t: test.TestContext, reopen?: string) {
       if (!(session.binding as any).backend) {
         (session.binding as any).backend = backend;
         (session.binding as any).setup = { availableCommands: [] };
-        session.save({ backendSessionId: `backend-${to.agentId}-${++generation}`, renew: undefined, contextEpoch: (session.rec.contextEpoch ?? 0) + 1 });
+        bound(session, `backend-${to.agentId}-${++generation}`, true);
       }
       return backend;
     };
@@ -99,7 +95,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const unread = (id: string) => {
     if (!(session as any).offered) heldMessageIds.add(id);
     const item: MailItem = { id, to: B, from: { kind: "user" }, kind: "message", prompt: [text(id)], ts: "" };
-    state.commit([ops.enqueue(item)]);
+    state.commit(sessionStream(item.to.sessionId), [{ type: "xsb.inbox.added", data: { item: item } }]);
     kernel.mark(id, "submitted");
     return session.steer({ item, origin: { ...item.from, messageId: id }, prompt: [text(id)] })!;
   };
@@ -136,7 +132,7 @@ test("a Codex context refusal, shown as text before its error, recovers like Cla
 });
 
 test("context refusal recovers the same task without publishing a terminal result, and records the attempt", async (t) => {
-  const { session, state, hub, A, B, give, settle, effects } = setup(t);
+  const { session, state, paths, hub, A, B, give, settle, effects } = setup(t);
   const task = give(B, "too much context"); await settle();
   const prior = session.rec.backendSessionId!;
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long", data: { errorKind: "invalid_request" } } });
@@ -146,7 +142,7 @@ test("context refusal recovers the same task without publishing a terminal resul
   assert.equal(state.tasks.get(task.id)!.status, "running");
   assert.equal(session.rec.contextRecovery?.attempts, 1);
   assert.ok(effects.includes(`close ${prior}`));
-  const reloaded = new State(state.store); reloaded.load();
+  const reloaded = new State(paths);
   assert.equal(reloaded.sessions.get(B.sessionId)!.contextRecovery?.attempts, 1);
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
   await settle();
@@ -283,7 +279,7 @@ test("a refusal is compacted in the same backend session first; a user stop duri
     assert.equal(session.rec.backendSessionId, backendId, "the same backend session");
     assert.equal(prompts.length, before + 1, "the input is given again after compaction");
     assert.equal(state.tasks.get(task.id)!.status, "running");
-    const updates = state.store.read(Paths.transcript(B.agentId, B.sessionId)).map((r: any) => r.update);
+    const updates = records(state, B.sessionId).map((r: any) => r.update);
     assert.deepEqual(updates.flatMap((u: any) => u._meta?.[Boundaries.key]?.kind ?? []), ["compacted"]);
     assert.ok(!updates.some((u: any) => u.content?.text === "Compacted."), "the command's own output is not shown");
   }
@@ -308,10 +304,10 @@ test("user input during context recovery joins that turn before backend insertio
 });
 
 test("handoff content yields budget to the new instructions without losing its retrieval reference", async (t) => {
-  const { session, hub, B, give, settle, prompts } = setup(t);
+  const { session, state, B, give, settle, prompts } = setup(t);
   const body = "historical decision\n".repeat(2000);
-  const { ref, relativeFile } = contextRef(hub.paths, session.agentId, body);
-  session.save({ contextCheckpoint: ref });
+  const { ref, relativeFile } = contextRef(state.blobs, body);
+  session.note("xsb.context.handoff", { ref });
   (session.context as any).handoffPreface = body;
   session.context.preface(body);
   const task = give(B, "x".repeat(20000)); await settle();
@@ -322,11 +318,11 @@ test("handoff content yields budget to the new instructions without losing its r
 });
 
 test("a migrated conversation learns its file on resume, confirmed once inserted", async t => {
-  const { session, hub, idle, prompts, settle } = setup(t);
-  const { ref, relativeFile } = contextRef(hub.paths, session.agentId, "older decision");
-  const backend = await session.binding.ensure();
+  const { session, hub, state, idle, prompts, settle } = setup(t);
+  const { ref, relativeFile } = contextRef(state.blobs, "older decision");
   const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true };
-  session.save({ migratedFrom: moved });
+  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: moved });
+  const backend = await session.binding.ensure();
   hub.systemPromptFor = () => "agent instructions";
   hub.toolsKeyFor = () => "";
   hub.backendToolServers = () => [];
@@ -342,7 +338,7 @@ test("a migrated conversation learns its file on resume, confirmed once inserted
   const first = session.enqueue({ origin: { kind: "user" }, prompt: [text("Look up that decision")] });
   await settle();
   assert.ok(prompts[0].includes(relativeFile));
-  assert.ok(prompts[0].includes(path.posix.dirname(relativeFile) + "/<hash>.txt"), "old bare references resolve inside this agent's directory");
+  assert.ok(prompts[0].includes(path.posix.dirname(relativeFile) + "/<hash>"), "old bare references resolve inside the project's blobs");
   assert.ok(!prompts[0].includes("older decision"));
   assert.equal(session.rec.migratedFrom?.pending, true);
   receipt.resolve("received");
@@ -367,9 +363,9 @@ test("a migrated conversation learns its file on resume, confirmed once inserted
 });
 
 test("a clear retires the migrated snapshot", t => {
-  const { session, hub } = setup(t);
-  const { ref } = contextRef(hub.paths, session.agentId, "before the clear");
-  session.save({ migratedFrom: { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true } });
+  const { session, state } = setup(t);
+  const { ref } = contextRef(state.blobs, "before the clear");
+  session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true } });
   session.clear();
   assert.equal(session.rec.migratedFrom, undefined);
 });
@@ -394,11 +390,11 @@ test("a late receipt from the refused binding cannot land the replacement's inpu
 });
 
 test("execution evidence survives restart and prevents an interrupted input being replayed", async (t) => {
-  const { session, state, hub, A, B, give, settle, prompts } = setup(t);
+  const { session, state, paths, hub, A, B, give, settle, prompts } = setup(t);
   const task = give(B, "observed write"); await settle();
   session.onBackendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "write", title: "External write", status: "completed" });
   const item = [...state.mail.values()].find(m => m.taskId === task.id)!;
-  const reloaded = new State(state.store); reloaded.load();
+  const reloaded = new State(paths);
   assert.equal(reloaded.sessions.get(B.sessionId)!.contextExecution!.messageId, item.id);
   const restarted = new LiveSession(hub, reloaded.sessions.get(B.sessionId)!);
   (restarted.binding as any).ensure = () => { throw new Error("must not replay"); };
@@ -422,10 +418,10 @@ test("confirmed stop preserves the backend while rejecting old turn-tagged updat
   assert.equal(session.rec.backendSessionId, oldBackend);
   assert.deepEqual(effects, ["cancel"]);
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled", _meta: { [TurnExt.key]: { id: oldTurn } } });
-  const before = state.store.read(Paths.transcript(B.agentId, B.sessionId)).length;
+  const before = records(state, B.sessionId).length;
   session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("old output"), _meta: { [TurnExt.key]: { id: oldTurn } } }, oldBackend);
   assert.equal(session.current, current);
-  assert.equal(state.store.read(Paths.transcript(B.agentId, B.sessionId)).length, before);
+  assert.equal(records(state, B.sessionId).length, before);
 });
 
 test("a stop keeps the backend process and session; a late request of the stopped turn is not the new turn's", async (t) => {
@@ -459,11 +455,11 @@ test("a task stop that never receives idle expires and retires the old tools bef
   give(B, "new"); await settle();
   assert.notEqual(session.rec.backendSessionId, oldBackend);
   const current = session.current;
-  const before = state.store.read(Paths.transcript(B.agentId, B.sessionId)).length;
+  const before = records(state, B.sessionId).length;
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle" }, oldBackend);
   session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("old output") }, oldBackend);
   assert.equal(session.current, current);
-  assert.equal(state.store.read(Paths.transcript(B.agentId, B.sessionId)).length, before);
+  assert.equal(records(state, B.sessionId).length, before);
 });
 
 test("a turn that ends normally keeps its backend process: no restart, its prompt cache with it", async (t) => {
@@ -495,10 +491,10 @@ test("after a restart, what the backend had already taken in is not given again;
   assert.deepEqual(first.prompts.slice(before).concat(second.prompts), [], "nothing is given to the model again");
   assert.ok(!second.state.mail.has(spoken.id), "settled where it stands");
   assert.equal(second.state.tasks.get(task.id)!.status, "failed", "its task's outcome is unknown, not replayed");
-  const records = second.state.store.read(Paths.transcript(second.B.agentId, second.B.sessionId)).map((r: any) => r.update);
-  const said = records.filter((u: any) => u.sessionUpdate === "user_message_chunk").map((u: any) => u.content.text);
+  const recorded = records(second.state, second.B.sessionId).map((r: any) => r.update);
+  const said = recorded.filter((u: any) => u.sessionUpdate === "user_message_chunk").map((u: any) => u.content.text);
   assert.equal(said.filter((x: string) => x === "also delete old files").length, 1, "shown once");
-  assert.ok(records.some((u: any) => u._meta?.[TurnFailure.key]?.data?.errorKind === "execution_uncertain"), "the user is told");
+  assert.ok(recorded.some((u: any) => u._meta?.[TurnFailure.key]?.data?.errorKind === "execution_uncertain"), "the user is told");
 });
 
 test("a prompt whose connection closes before its receipt is uncertain: kept, said so, never given again", async (t) => {
@@ -535,7 +531,7 @@ test("after a restart, neither an unanswered nor a declined pre-restart input is
   const third = setup(t);
   const item: MailItem = { id: "declined", to: third.B, from: { kind: "user" }, kind: "message", prompt: [text("declined once")], ts: "" };
   const about = { agentId: third.B.agentId, sessionId: third.B.sessionId, from: item.from };
-  third.state.commit([ops.enqueue(item)]);
+  third.state.commit(sessionStream(item.to.sessionId), [{ type: "xsb.inbox.added", data: { item: item } }]);
   third.kernel.given([{ messageId: item.id, about }], "backend-b-1", item.id);
   third.kernel.declined([item.id]);
   assert.equal(third.state.ledger.get(item.id)?.offered, undefined, "the refusal cleared the offer");
@@ -583,7 +579,7 @@ test("native compaction progress and enriched completion describe one boundary p
   session.onBackendUpdate(completed);
   session.onBackendUpdate({ sessionUpdate: "usage_update", used: 2500, size: 200000 });
   session.onBackendUpdate({ ...completed, summary: [text("retained summary")] });
-  const updates = () => state.store.read(Paths.transcript(B.agentId, B.sessionId)).map(r => r.update);
+  const updates = () => records(state, B.sessionId).map(r => r.update);
   const boundaries = () => updates().flatMap(u => u._meta?.[Boundaries.key] ?? []);
   assert.deepEqual(boundaries().map(b => [b.kind, b.handoff]), [["compacted", false]]);
   assert.equal(session.feed.controls().used, 2500, "duplicate completion preserves the new usage");
@@ -627,7 +623,7 @@ test("native compaction IDs survive a Hub restart and are scoped to the backend 
   first.idle(); await first.settle();
 
   const next = setup(t, first.dir);
-  const count = () => next.state.store.read(Paths.transcript(next.B.agentId, next.B.sessionId))
+  const count = () => records(next.state, next.B.sessionId)
     .filter(r => r.update._meta?.[Boundaries.key]?.kind === "compacted").length;
   next.session.onBackendUpdate(completed, id);
   assert.equal(count(), 1, "the resumed backend can repeat an old completion");
@@ -672,15 +668,15 @@ test("a huge paste is saved whole to a file the agent can read, not rejected; th
   assert.ok(given.length < 10_000, "the model is given an excerpt");
   const file = /saved whole at (\S+);/.exec(given)?.[1];
   assert.ok(file && fs.readFileSync(file, "utf8") === huge, "and the path of a file with all of it");
-  const records = state.store.read(Paths.transcript(B.agentId, B.sessionId)).map((r: any) => r.update);
-  const shown = records.filter((u: any) => u.sessionUpdate === "user_message_chunk" && u.messageId === "m_paste");
+  const recorded = records(state, B.sessionId).map((r: any) => r.update);
+  const shown = recorded.filter((u: any) => u.sessionUpdate === "user_message_chunk" && u.messageId === "m_paste");
   assert.equal(shown.map((u: any) => u.content.text).join(""), huge, "the user sees what they sent");
-  assert.ok(!records.some((u: any) => u._meta?.["dev.xsb/discarded"]), "nothing is discarded for its size");
+  assert.ok(!recorded.some((u: any) => u._meta?.["dev.xsb/discarded"]), "nothing is discarded for its size");
 });
 
 // ---- attributed conversation history (docs/TURN-LIFECYCLE.md 4, 7) ---------------------------------------------
 
-const metas = (state: State, to: Addr) => state.store.read(Paths.transcript(to.agentId, to.sessionId)).map((r: any) => r.update ?? {});
+const metas = (state: State, to: Addr) => records(state, to.sessionId).map((r: any) => r.update ?? {});
 
 test("a backend update cannot impersonate a plugin publication in live or persisted history", (t) => {
   const { session, state, B } = setup(t);
@@ -1169,28 +1165,28 @@ test("an exact prompt receipt settles an unowned execution that already ended wi
   assert.equal(state.ledger.get("late-owned-input")?.state, "inserted", "completion does not add a model-read claim");
 });
 
-test("a durable insertion cannot survive without its history when storage fails between transaction records", async t => {
+test("an insertion and its history are one commit: a torn write leaves neither", async t => {
   const { hub, session, state, settle, dir, B } = setup(t);
   const backend = await session.binding.ensure();
   (backend as any).prompt = () => new Promise(() => {});
   void hub.delivery.fromUser(session, [text("durable original")], { kind: "user", messageId: "atomic-input" }).catch(() => {});
   await settle();
   const input = session.current!.first;
-  state.store.failpoint = at => { if (at === "after-op-0") throw new Error("power lost"); };
+  tear(state, "power lost");
   assert.throws(() => (session as any).receipt(input, true), /power lost/);
-  const restored = new State(new Store(new Paths(dir).dir)); restored.load();
-  assert.equal(restored.ledger.get("atomic-input")?.state, "inserted");
-  assert.ok(metas(restored, B).some(u => u.sessionUpdate === "user_message_chunk" && u.messageId === "atomic-input"));
+  const restored = new State(new Paths(dir));
+  assert.equal(restored.ledger.get("atomic-input")?.state, "submitted");
+  assert.ok(!metas(restored, B).some(u => u.sessionUpdate === "user_message_chunk" && u.messageId === "atomic-input"));
 });
 
-test("acceptance is durable with the mailbox before any backend submission", async t => {
+test("acceptance and the inbox are one commit, before any backend submission", async t => {
   const { hub, session, state, prompts, dir, B } = setup(t);
-  state.store.failpoint = at => { if (at === "after-op-0") throw new Error("power lost during acceptance"); };
+  tear(state, "power lost during acceptance");
   await assert.rejects(hub.delivery.fromUser(session, [text("original before send")], { kind: "user", messageId: "atomic-accept" }), /power lost/);
   assert.deepEqual(prompts, []);
-  const restored = new State(new Store(new Paths(dir).dir)); restored.load();
-  assert.ok(restored.mail.has("atomic-accept"));
-  assert.ok(metas(restored, B).some(u => u._meta?.["dev.xsb/accepted"]?.messageId === "atomic-accept"));
+  const restored = new State(new Paths(dir));
+  assert.ok(!restored.mail.has("atomic-accept"));
+  assert.ok(!metas(restored, B).some(u => u._meta?.["dev.xsb/accepted"]?.messageId === "atomic-accept"));
 });
 
 test("restart withdraws unsent and in-flight old work instead of giving it again", async t => {

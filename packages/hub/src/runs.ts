@@ -4,7 +4,6 @@
  * receipt needs of them: the run an input was shown in (its insertion window), and the runs an accepted asynchronous
  * answer may start without a hub prompt.
  */
-import { InsertionTrace, RunExt } from "@xsb/protocol";
 import type { BackendRun, RunUpdate } from "@xsb/protocol";
 import type { LiveSession, TurnEnd } from "./session.ts";
 import { newId } from "./util.ts";
@@ -49,7 +48,7 @@ export class RunTracker {
     if (this.announced?.id === run.id && this.announced.turnId === run.turnId) return;
     this.announced = { ...run };
     const at = { agentId: this.session.agentId, sessionId: this.session.id };
-    this.session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [RunExt.key]: { ...run, state: "running" } } });
+    this.session.feed.record({ type: "xsb.run.started", data: { run: { ...run, state: "running" } } });
     this.session.hub.hooks.emit("acp.run_started", { ...at, run: { ...run } });
     this.session.hub.hooks.emit("acp.turn_changed", at);
   }
@@ -62,7 +61,7 @@ export class RunTracker {
     const by = origin !== undefined ? { origin } : {};
     this.last = { ...run, state: "idle", stopReason: end.stopReason, ...by };
     const at = { agentId: this.session.agentId, sessionId: this.session.id };
-    this.session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [RunExt.key]: { ...this.last } } });
+    this.session.feed.record({ type: "xsb.run.ended", data: { run: { ...this.last } } });
     this.session.hub.hooks.emit("acp.run_ended", { ...at, run: { ...run }, stopReason: end.stopReason, ...by });
     this.session.hub.hooks.emit("acp.turn_changed", at);
   }
@@ -80,9 +79,7 @@ export class RunTracker {
   echo(id: string, awaited: boolean): InsertionWindow | undefined {
     if (id && id !== this.echoed) {
       if (awaited && !this.windows.has(id)) this.windows.set(id, this.window);
-      this.session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [InsertionTrace.key]: {
-        phase: "observed", backendSessionId: this.session.rec.backendSessionId, nativeMessageId: id,
-      } } });
+      this.session.feed.record({ type: "xsb.input.observed", data: { backendSessionId: this.session.rec.backendSessionId, nativeMessageId: id } });
     }
     this.echoed = id;
     return this.windows.get(id);

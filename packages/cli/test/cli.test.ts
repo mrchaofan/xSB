@@ -90,9 +90,9 @@ try {
   // 6. Stop; state survives, and the next command starts a hub again.
   assert.match(ok("hub", "stop"), /hub stopped/);
   assert.match(ok("hub", "status"), /not running/);
-  // A legacy transcript can contain overlapping entries alongside ordinary streamed output.
-  const agentsDir = path.join(project, ".xsb2", "agents");
-  const transcript = fs.readdirSync(agentsDir).map(agent => path.join(agentsDir, agent, "sessions", a + ".jsonl")).find(file => fs.existsSync(file))!;
+  // A session's stream can hold overlapping publications alongside ordinary streamed output.
+  const transcript = path.join(project, ".xsb3", "streams", "sessions", a + ".jsonl");
+  let seq = JSON.parse(fs.readFileSync(transcript, "utf8").trim().split("\n").at(-1)!).seq;
   const publication = (id: string, label: string, markdown: string) => ({ sessionUpdate: "session_info_update", _meta: { [ConversationEvent.key]: {
     schemaVersion: 1, id: "shared", sessionId: a, source: { kind: "plugin", id, label }, markdown,
   } } });
@@ -100,7 +100,7 @@ try {
   const inspection = publication("inspector", "Inspection", "## Lights\r\n\n\x1b[31mPass\x1b[0m\x07");
   for (const update of [stream("before report"), inspection, stream("after "), inspection, stream("report"),
     publication("second", "Second plugin", "other output")]) {
-    fs.appendFileSync(transcript, JSON.stringify({ ts: new Date().toISOString(), update }) + "\n");
+    fs.appendFileSync(transcript, JSON.stringify({ seq: ++seq, ts: new Date().toISOString(), events: [{ type: "acp.update", data: { update } }] }) + "\n");
   }
   const replay = chat(a, "--history");
   const history = await replay.until(`talking to ${a}.`);
@@ -123,7 +123,7 @@ try {
       break;
     }
   }
-  fs.writeFileSync(path.join(project, ".xsb2", "run", "hub.json"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(project, ".xsb3", "run", "hub.json"), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
   assert.match(ok("hub", "status"), /not running/);
   assert.doesNotMatch(ok("hub", "stop"), /hub stopped/); // and nothing is sent a signal: this test is still here
   assert.match(ok("send", b, "after the kill"), /echo: after the kill/);

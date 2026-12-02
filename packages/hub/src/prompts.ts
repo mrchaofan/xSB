@@ -96,7 +96,7 @@ const firstLine = (text: string): string => {
 /** One past turn, what was said indented so that it reads as quoted history. Tool titles can hold whole scripts: a line each. */
 function pastTurn(turn: PastTurn, answered: string, full: boolean, note = ""): string {
   const quote = (text: string): string => (full ? text.trim() : firstLine(text)).split("\n").map((line) => `  ${line}`).join("\n");
-  const inputs = turn.inputs.map((input) => `${input.from ?? "the user"}:\n${quote(input.text)}`).join("\n");
+  const inputs = turn.inputs.map((input) => `the user:\n${quote(input.text)}`).join("\n");
   const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
   const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : answered}:\n${quote(turn.reply)}` : "";
   const tag = turn.run ? "xsb-past-run" : "xsb-past-turn";

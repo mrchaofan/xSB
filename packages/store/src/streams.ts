@@ -111,7 +111,8 @@ export class Streams {
   /** The seq of the last commit, 0 for an empty stream. */
   seq(stream: string): number { return this.open(stream).seq; }
 
-  append(stream: string, events: Event[]): Commit {
+  /** `sync: false` leaves the flush to the next synced commit or the OS: for what may be lost in a crash, never torn. */
+  append(stream: string, events: Event[], { sync = true }: { sync?: boolean } = {}): Commit {
     if (this.readOnly) throw new Error("Streams are read-only");
     if (!events.length) throw new Error("A commit needs at least one event");
     for (const event of events) if (typeof event?.type !== "string" || !event.type) throw new Error("An event needs a type");
@@ -127,7 +128,7 @@ export class Streams {
       const created = !fs.existsSync(file);
       if (created) ensureDirectory(path.dirname(file));
       const fd = fs.openSync(file, "a");
-      try { fs.writeFileSync(fd, line); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      try { fs.writeFileSync(fd, line); if (sync) fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
       if (created) syncDirectory(path.dirname(file));
       tail.seq = commit.seq;
       tail.end += line.length;
@@ -167,6 +168,29 @@ export class Streams {
         if (commit && commit.seq < before) yield commit;
       }
     }
+  }
+
+  /** The streams directly under `dir` (`""` for the root), by name. */
+  list(dir = ""): string[] {
+    const at = path.join(this.root, dir);
+    const names = new Set<string>();
+    for (const entry of fs.existsSync(at) ? fs.readdirSync(at, { withFileTypes: true }) : []) {
+      const name = entry.isFile() && entry.name.endsWith(".jsonl") ? entry.name.slice(0, -6) : entry.isDirectory() && fs.readdirSync(path.join(at, entry.name)).some(n => SEGMENT.test(n)) ? entry.name : undefined;
+      if (name && NAME.test(name)) names.add(dir ? `${dir}/${name}` : name);
+    }
+    return [...names].sort();
+  }
+
+  /** Delete a stream for good, every segment of it. */
+  remove(stream: string): void {
+    if (this.readOnly) throw new Error("Streams are read-only");
+    this.open(stream);
+    this.tails.delete(stream);
+    fs.rmSync(this.file(stream, 1), { force: true });
+    const dir = path.join(this.root, stream);
+    for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) if (SEGMENT.test(name)) fs.rmSync(path.join(dir, name));
+    if (fs.existsSync(dir) && !fs.readdirSync(dir).length) fs.rmdirSync(dir);
+    syncDirectory(path.dirname(this.file(stream, 1)));
   }
 
   get(stream: string, seq: number): Commit | undefined {

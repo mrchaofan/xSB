@@ -13,15 +13,16 @@ import { asPreface, handoff } from "./prompts.ts";
 import type { Renewal } from "./prompts.ts";
 import type { Input, LiveSession, PromptBatch } from "./session.ts";
 import type { SessionRec } from "./state.ts";
-import { turnsSinceCleared } from "./transcript.ts";
+import { sessionStream } from "./state.ts";
+import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
 
 /** How much of an input too large to give in full the model is shown before the path of its file. */
 const PASTE_EXCERPT_BYTES = 4000;
 
-/** The source was frozen in the receiving agent's workspace when the user moved it. */
-export const migrationPreface = (agentId: string, m: NonNullable<SessionRec["migratedFrom"]>): string =>
+/** The source was frozen in the project's blobs when the user moved it. */
+export const migrationPreface = (m: NonNullable<SessionRec["migratedFrom"]>): string =>
   `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
-  `to switch agent programs. The historical record is in the workspace file ${Paths.contextFile(agentId, m.ref)}. ` +
+  `to switch agent programs. The historical record is in the workspace file ${Paths.blobFile(m.ref)}. ` +
   `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
 
 /** How the user's input differs as the model gets it: images it cannot see, text saved to files. */
@@ -85,16 +86,15 @@ export class ContextBudget {
   }
 
   private notices(retainedContext: boolean): void {
-    const { agentId, hub, rec } = this.session;
+    const { hub, rec } = this.session;
     const moved = rec.migratedFrom;
     if (moved) {
-      const notice = migrationPreface(agentId, moved);
+      const notice = migrationPreface(moved);
       if (!this.prefaces.includes(notice)) this.preface(notice);
     }
     if (retainedContext || rec.contextCheckpoint) {
-      const dir = Paths.contextDir(agentId);
-      if (fs.existsSync(path.join(hub.paths.project, dir))) {
-        const notice = `[xsb] Earlier bare context hashes refer to workspace files ${dir}/<hash>.txt. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
+      if (fs.existsSync(hub.paths.blobs)) {
+        const notice = `[xsb] Earlier bare context hashes refer to workspace files ${Paths.blobDir}/<hash>. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
         if (!this.prefaces.includes(notice)) this.preface(notice);
       }
     }
@@ -102,46 +102,46 @@ export class ContextBudget {
 
   /** What a new backend session is told of this session's conversation. */
   handoff(why: Renewal): string | undefined {
-    const { agentId, hub, rec } = this.session;
+    const { hub, rec } = this.session;
     const previous = rec.contextCheckpoint;
-    const turns = turnsSinceCleared(this.session.transcript, !!previous);
+    const turns = turnsSinceCleared(hub.state.view(sessionStream(this.session.id), TRANSCRIPT).records, !!previous);
     if (!turns.length && !previous) return undefined;
-    const source = contextRef(hub.paths, agentId, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
+    const source = contextRef(hub.state.blobs, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
     return handoff(why, turns) + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
-      (previous ? `\n\nThe preceding historical checkpoint is in ${Paths.contextFile(agentId, previous)}.` : "");
+      (previous ? `\n\nThe preceding historical checkpoint is in ${Paths.blobFile(previous)}.` : "");
   }
 
   /** The handoff goes in front of the next prompt, bounded. */
   carryHandoff(checkpoint: string): void {
-    this.handoffPreface = boundedText(this.session.hub.paths, this.session.agentId, checkpoint, Math.min(6000, this.limits.promptTokens / 4));
+    this.handoffPreface = boundedText(this.session.hub.state.blobs, checkpoint, Math.min(6000, this.limits.promptTokens / 4));
     this.prefaces.push(this.handoffPreface);
   }
 
   /** A handoff no prompt has carried yet goes with the next one. */
   pendingHandoff(): void {
-    const { agentId, hub, rec } = this.session;
-    if (!rec.contextHandoffPending) return;
-    this.carryHandoff(fs.readFileSync(path.join(hub.paths.project, Paths.contextFile(agentId, rec.contextHandoffPending)), "utf8"));
+    const { hub, rec } = this.session;
+    const pending = rec.contextHandoffPending && hub.state.blobs.get(rec.contextHandoffPending);
+    if (pending) this.carryHandoff(pending.toString("utf8"));
   }
 
   /** The conversation is lost to the model: it is told nothing of it. */
   dropHandoff(): void {
     const moved = this.session.rec.migratedFrom;
-    const notice = moved && migrationPreface(this.session.agentId, moved);
+    const notice = moved && migrationPreface(moved);
     this.prefaces = this.prefaces.filter(p => p !== this.handoffPreface && p !== notice);
     this.handoffPreface = undefined;
   }
 
   /** The prefaces, then each input as the model is given it. A handoff too large for what the input leaves is shortened. */
   compose(inputs: Input[], images: boolean): { content: ContentBlock[]; tokens: number } {
-    const { agentId, hub, rec } = this.session, limits = this.limits;
+    const { hub, rec } = this.session, limits = this.limits;
     if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
       const left = limits.promptTokens - limits.contextReserveTokens - this.standingTokens - contentTokens(inputs.flatMap((i) => i.content)) -
         contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text));
       if (textTokens(this.handoffPreface) > left && rec.contextCheckpoint) {
-        const file = Paths.contextFile(agentId, rec.contextCheckpoint);
-        const shorter = left >= 512 ? boundedText(hub.paths, agentId,
-          fs.readFileSync(path.join(hub.paths.project, file), "utf8"), left) :
+        const file = Paths.blobFile(rec.contextCheckpoint);
+        const shorter = left >= 512 ? boundedText(hub.state.blobs,
+          hub.state.blobs.get(rec.contextCheckpoint)?.toString("utf8") ?? "", left) :
           `[xsb] Historical handoff file: ${file}. Look up earlier work here when needed.`;
         this.prefaces = this.prefaces.map((p) => p === this.handoffPreface ? shorter : p);
         this.handoffPreface = shorter;
@@ -196,7 +196,7 @@ export class ContextBudget {
     for (const { i } of largest) {
       if (contentTokens(out) <= room) break;
       const whole = out[i].text ?? "";
-      const { file } = contextRef(this.session.hub.paths, this.session.agentId, whole);
+      const file = path.join(this.session.hub.paths.project, contextRef(this.session.hub.state.blobs, whole).relativeFile);
       const head = Buffer.from(whole, "utf8").subarray(0, PASTE_EXCERPT_BYTES).toString("utf8").replace(/\uFFFD$/, "");
       out[i] = { ...out[i], text: `[xsb] The user's input was too large to give in full (${whole.length.toLocaleString("en")} characters). ` +
         `It is saved whole at ${file}; read that file for all of it. It begins:\n\n${head}\n\n[… continues in ${file}]` };
@@ -228,8 +228,7 @@ export class ContextBudget {
 
   /** A completed native compaction: the model holds its summary. One `compacted` boundary for each compaction. */
   compacted(update: SessionUpdate): void {
-    const { session } = this;
-    const rec = session.hub.state.sessions.get(session.id) ?? session.rec;
+    const { session } = this, { rec } = session;
     const epoch = rec.contextEpoch ?? 0;
     const ids = rec.completedCompactions?.epoch === epoch ? rec.completedCompactions.ids : [];
     const id = typeof update.compactionId === "string" && update.compactionId;
@@ -237,9 +236,10 @@ export class ContextBudget {
     if (id && ids.includes(id)) return;
     this.used = undefined;
     this.estimated = this.standingTokens;
-    session.feed.boundary({ kind: "compacted", backend: session.hub.agent(session.agentId).backend, handoff: false }, {
-      used: undefined, contextSize: this.size,
-      ...(id ? { completedCompactions: { epoch, ids: [...ids, id] } } : {}),
+    session.hub.state.atomic(() => {
+      // The window it reported last is still the model's.
+      if (this.size !== undefined) session.note("xsb.usage.reported", { size: this.size });
+      session.feed.boundary({ kind: "compacted", backend: session.hub.agent(session.agentId).backend, handoff: false }, id || undefined);
     });
     this.notices(true);
     session.feed.controlsChanged();
@@ -248,7 +248,7 @@ export class ContextBudget {
   /** Keep the last report with the session, where it changed. */
   persist(): void {
     const { rec } = this.session;
-    if (this.used !== undefined && (this.used !== rec.used || this.size !== rec.contextSize)) this.session.save({ used: this.used, contextSize: this.size });
+    if (this.used !== undefined && (this.used !== rec.used || this.size !== rec.contextSize)) this.session.note("xsb.usage.reported", { used: this.used, size: this.size });
   }
 
   /** Why the conversation should not go on as it is after a turn (`error`: it was refused as too long). */

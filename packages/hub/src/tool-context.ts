@@ -20,7 +20,7 @@ export function serveToolContext(hub: Hub, conn: Connection, lookup: (token: str
   let token = "";
   let unsubscribe: (() => void) | undefined;
   const state = (): ToolContextState => {
-    if (hub.stopping || !owner || lookup(token) !== owner || !hub.state.agents.has(owner.session.agentId)) throw RpcError.invalidParams("tool context credential revoked or not attached");
+    if (hub.stopping || !owner || lookup(token) !== owner || !hub.state.agent(owner.session.agentId)) throw RpcError.invalidParams("tool context credential revoked or not attached");
     return owner.session.toolContext();
   };
   conn.onRequest(ToolContext.attach, (p) => {

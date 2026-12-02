@@ -1,25 +1,11 @@
-import { Accepted, ConversationArchive, ConversationEvent, Question, RpcError, failure, isTerminal, userVisibleUpdate } from "@xsb/protocol";
-import type { AgentSpec, SessionUpdate } from "@xsb/protocol";
+import { ConversationArchive, RpcError, failure, isTerminal } from "@xsb/protocol";
+import type { AgentSpec } from "@xsb/protocol";
 import { projectConfig, updateProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import type { LiveSession } from "./session.ts";
-import type { Fold } from "./transcript.ts";
-import { ops } from "./state.ts";
+import { PROJECT } from "./state.ts";
 
 const WEEK = 7 * 24 * 60 * 60 * 1000;
-
-/** When the conversation last had a message. Opening history, renaming, and changing settings add no time. */
-const LAST_MESSAGE: Fold<{ at?: number }> = {
-  init: () => ({}),
-  step(last, { ts, update }) { if (update && isMessage(update)) last.at = Date.parse(ts); },
-};
-
-function isMessage(update: SessionUpdate): boolean {
-  const visible = userVisibleUpdate(update);
-  if (!visible) return false;
-  return ["user_message", "user_message_chunk", "agent_message", "agent_message_chunk"].includes(visible.sessionUpdate) ||
-    !!visible._meta?.[Accepted.key] || !!visible._meta?.[ConversationEvent.key] || !!visible._meta?.[Question.key];
-}
 
 /** The archive is a directory of main conversations. Its mutations only change the agent's metadata. */
 export class Archive {
@@ -57,7 +43,7 @@ export class Archive {
       ...[...state.tasks.values()].filter((t) => !isTerminal(t.status)).map((t) => t.to.agentId),
       ...[...state.mail.values()].map((m) => m.to.agentId),
     ];
-    return new Set(busy.filter((id) => state.agents.has(id)));
+    return new Set(busy.filter((id) => state.agent(id)));
   }
 
   /** Tell clients of changed archive availability, once per burst of events. */
@@ -71,7 +57,7 @@ export class Archive {
       const previous = this.lastBlocked;
       this.lastBlocked = blocked;
       for (const id of new Set([...blocked, ...previous])) {
-        const agent = this.hub.state.agents.get(id);
+        const agent = this.hub.state.agent(id);
         if (!agent || agent.deleted) continue;
         if (blocked.has(id) && agent.archivedAt) this.write(agent, false, Date.now());
         else if (blocked.has(id) !== previous.has(id)) this.hub.agentChanged(id, blocked);
@@ -81,20 +67,18 @@ export class Archive {
 
   /** A real prompt accepted for an archived conversation makes it visible, even when the turn finishes immediately. */
   newInput(session: LiveSession): void {
-    const agent = this.hub.state.agents.get(session.agentId);
+    const agent = this.hub.state.agent(session.agentId);
     if (agent?.archivedAt && !agent.deleted) this.write(agent, false, Date.now());
   }
 
   private write(agent: AgentSpec, archived: boolean, at: number): AgentSpec {
-    const date = new Date(at).toISOString();
-    const next = archived ? { ...agent, archivedAt: date } : { ...agent, archivedAt: undefined, restoredAt: date };
-    this.hub.state.commit([ops.putAgent(next)]);
+    this.hub.state.commit(PROJECT, [{ type: archived ? "xsb.agent.archived" : "xsb.agent.restored", data: { agentId: agent.id, at: new Date(at).toISOString() } }]);
     this.hub.state.afterCommit(() => this.hub.agentChanged(agent.id));
-    return next;
+    return this.hub.state.agent(agent.id)!;
   }
 
   update(agentId: string, archived: boolean): AgentSpec {
-    const agent = this.hub.state.agents.get(agentId);
+    const agent = this.hub.state.agent(agentId);
     if (!agent?.conversation || agent.deleted) throw RpcError.notFound("main conversation");
     if (!!agent.archivedAt === archived) return agent;
     if (archived && this.blockedAgents().has(agentId)) throw failure("archive_busy");
@@ -103,7 +87,7 @@ export class Archive {
 
   sweep(at = Date.now()): { autoArchive: boolean } {
     const autoArchive = projectConfig(this.hub.paths).autoArchive ?? true;
-    if (!autoArchive || this.hub.stopping) return { autoArchive };
+    if (!autoArchive || this.hub.stopping || this.hub.readOnly) return { autoArchive };
     const cutoff = at - WEEK;
     const candidates = new Map([...this.hub.state.agents.values()].filter((agent) => agent.conversation && !agent.deleted && !agent.archivedAt &&
       Date.parse(agent.createdAt) < cutoff && (!agent.restoredAt || Date.parse(agent.restoredAt) < cutoff)).map((agent) => [agent.id, agent]));
@@ -112,13 +96,14 @@ export class Archive {
     for (const id of blocked) candidates.delete(id);
     for (const session of this.hub.live.values()) {
       if (!candidates.has(session.agentId)) continue;
-      // Existing transcripts are the authoritative clock.
-      if (Date.parse(session.rec.createdAt) >= cutoff || (session.transcript.fold(LAST_MESSAGE).at ?? -Infinity) >= cutoff) candidates.delete(session.agentId);
+      // The conversation's own messages are the clock.
+      const { createdAt, lastMessageAt } = session.rec;
+      if (Date.parse(createdAt) >= cutoff || Date.parse(lastMessageAt ?? "") >= cutoff) candidates.delete(session.agentId);
     }
     // No await between the eligibility snapshot and the membership commit.
     if (candidates.size) {
       const archivedAt = new Date(at).toISOString();
-      this.hub.state.commit([...candidates.values()].map(agent => ops.putAgent({ ...agent, archivedAt })));
+      this.hub.state.commit(PROJECT, [...candidates.keys()].map(agentId => ({ type: "xsb.agent.archived", data: { agentId, at: archivedAt } })));
       for (const id of candidates.keys()) this.hub.agentChanged(id, blocked);
     }
     return { autoArchive };

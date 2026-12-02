@@ -11,7 +11,7 @@ import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerS
 import type { Hooks, Veto } from "./hooks.ts";
 import { isVeto } from "./hooks.ts";
 import type { MailItem, State } from "./state.ts";
-import { ops } from "./state.ts";
+import { sessionStream } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 export type Delivering = { to: Addr; from: Origin; item: MailItem };
@@ -86,7 +86,7 @@ export class Kernel {
       const open = this.openTask(to.sessionId);
       const task = open ?? newTask(to, prompt);
       const item: MailItem = { id: messageId, to, from: { kind: "user" }, kind: open ? "message" : "task", taskId: task.id, prompt, ts: now() };
-      this.state.commit([...(open ? [] : [ops.putTask(task)]), ops.enqueue(item)]);
+      this.state.commit(sessionStream(to.sessionId), [...(open ? [] : [{ type: "xsb.task.created", data: { task } }]), { type: "xsb.inbox.added", data: { item } }]);
       if (!open) this.state.afterCommit(() => { this.hooks.emit("task.created", task); this.hooks.emit("task.changed", task); });
       const delivered = this.hooks.decide("message.pre_deliver", { to, from: item.from, item });
       if (isVeto(delivered)) return this.reject(item, delivered);
@@ -128,15 +128,16 @@ export class Kernel {
   }
 
   /**
-   * Settle what the last hub left unfinished; nothing is given again. Mail the backend took in stays as the ledger has
-   * it (`taken`); offered mail is in doubt, the rest discarded unseen (`dropped`). The inboxes empty, and every open
-   * task ends: failed, or interrupted if the user chose not to continue (`abandoned`).
+   * Settle what the last hub left unfinished in a session; nothing is given again. Mail the backend took in stays as
+   * the ledger has it (`taken`); offered mail is in doubt, the rest discarded unseen (`dropped`). The inbox empties,
+   * and an open task ends: failed, or interrupted if the user chose not to continue (`abandoned`).
    */
-  restart(abandoned: boolean): { dropped: MailItem[]; taken: MailItem[] } {
+  restart(sessionId: string, abandoned: boolean): { dropped: MailItem[]; taken: MailItem[] } {
     const dropped: MailItem[] = [], taken: MailItem[] = [];
     this.state.atomic(() => {
       const reason: DiscardReason = abandoned ? "abandoned" : "interrupted";
-      for (const item of this.state.mail.values()) {
+      const mail = [...this.state.mail.values()].filter((m) => m.to.sessionId === sessionId);
+      for (const item of mail) {
         const entry = this.state.ledger.get(item.id);
         if (this.takenIn(item.id)) taken.push(item);
         else if (!entry || !DISCARDED.has(entry.state)) {
@@ -144,9 +145,9 @@ export class Kernel {
           dropped.push(item);
         }
       }
-      this.ack([...this.state.mail.keys()]);
+      this.ack(mail.map((m) => m.id));
       const inside = new Set(taken.map((m) => m.taskId));
-      for (const task of [...this.state.tasks.values()].filter((t) => !isTerminal(t.status))) {
+      for (const task of [...this.state.tasks.values()].filter((t) => t.to.sessionId === sessionId && !isTerminal(t.status))) {
         if (abandoned) this.end(task, "interrupted", "interrupted", USER, "xsb was quit while this was unfinished, and the user chose not to have it continued. It is interrupted.");
         else this.end(task, "failed", "error", SYSTEM, inside.has(task.id)
           ? "xsb stopped while this was in the conversation, so how far it got is unknown. It was not given again; verify its results before going on."
@@ -195,8 +196,8 @@ export class Kernel {
         if (!prior || !TAKEN_IN.has(prior.state) && !DISCARDED.has(prior.state)) this.put({ ...(prior ?? about), messageId, state: "submitted", ts: now(), offered: { backendSessionId, key } });
         const task = about.taskId ? this.state.tasks.get(about.taskId) : undefined;
         if (task?.status !== "queued") continue;
-        const running = { ...task, status: "running" as const, updatedAt: now() };
-        this.state.commit([ops.putTask(running)]);
+        this.state.commit(sessionStream(task.to.sessionId), [{ type: "xsb.task.started", data: { taskId: task.id, at: now() } }]);
+        const running = { ...this.state.tasks.get(task.id)! };
         this.state.afterCommit(() => { this.hooks.emit("task.changed", running); this.hooks.emit("task.started", running); });
       }
     });
@@ -260,13 +261,17 @@ export class Kernel {
   }
 
   private put(entry: LedgerEntry): void {
-    this.state.commit([ops.mark(entry)]);
+    this.state.commit(sessionStream(entry.sessionId), [{ type: "xsb.ledger.marked", data: { entry } }]);
     this.state.afterCommit(() => this.hooks.emit("message.ledger", entry));
   }
 
   private ack(ids: string[]): void {
-    const open = ids.filter((id) => this.state.mail.has(id));
-    if (open.length) this.state.commit(open.map(ops.ack));
+    const bySession = new Map<string, string[]>();
+    for (const id of ids) {
+      const item = this.state.mail.get(id);
+      if (item) bySession.set(item.to.sessionId, [...bySession.get(item.to.sessionId) ?? [], id]);
+    }
+    for (const [sessionId, messageIds] of bySession) this.state.commit(sessionStream(sessionId), [{ type: "xsb.inbox.removed", data: { messageIds } }]);
   }
 
   private takenIn(messageId: string): boolean {
@@ -292,8 +297,8 @@ export class Kernel {
   }
 
   private end(task: Task, status: TaskStatus, reason: EndReason, stopper: Principal, result: string): void {
-    const ended: Task = { ...task, status, result, ended: { reason, stopper }, updatedAt: now() };
-    this.state.commit([ops.putTask(ended)]);
+    this.state.commit(sessionStream(task.to.sessionId), [{ type: "xsb.task.ended", data: { taskId: task.id, status, reason, stopper, result, at: now() } }]);
+    const ended = { ...this.state.tasks.get(task.id)! };
     this.state.afterCommit(() => {
       this.hooks.emit("task.changed", ended);
       this.hooks.emit("task.ended", { task: ended, was: task.status });

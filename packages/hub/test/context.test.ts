@@ -3,33 +3,32 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Blobs } from "@xsb/store";
 import { boundedText, contentTokens, contextOverflow, contextRef, textTokens } from "../src/context.ts";
 import { Paths } from "../src/paths.ts";
 
-test("bounded excerpts point to the exact original in the receiving agent's workspace files", (t) => {
+test("bounded excerpts point to the exact original in the project's blobs", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-context-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const paths = new Paths(dir);
+  const paths = new Paths(dir), blobs = new Blobs(paths.blobs);
   for (const body of ["中文决定\n".repeat(20000), "\u0000".repeat(10000), JSON.stringify({ result: "x\n\t\"".repeat(10000), status: "completed" })]) {
-    const excerpt = boundedText(paths, "a", body, 4000);
+    const excerpt = boundedText(blobs, body, 4000);
     const envelope = JSON.parse(excerpt);
     assert.ok(textTokens(excerpt) <= 4000);
-    assert.match(envelope.context_ref, /^\.xsb2\/agents\/a\/context\/[0-9a-f]{64}\.txt$/);
+    assert.match(envelope.context_ref, /^\.xsb3\/blobs\/[0-9a-f]{64}$/);
     assert.equal(fs.readFileSync(path.join(dir, envelope.context_ref), "utf8"), body);
-    const ref = path.basename(envelope.context_ref, ".txt");
-    assert.equal(fs.existsSync(path.join(dir, Paths.contextFile("b", ref))), false);
   }
-  assert.throws(() => Paths.contextFile("a", "../../secret"), /Invalid/);
+  assert.throws(() => Paths.blobFile("../../secret"), /Invalid/);
 });
 
 test("small content is unchanged and references are stable", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-context-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const paths = new Paths(dir);
-  assert.equal(boundedText(paths, "a", "small", 4000), "small");
-  const first = contextRef(paths, "a", "decision");
-  assert.deepEqual(contextRef(paths, "a", "decision"), first);
-  assert.equal(fs.readFileSync(first.file, "utf8"), "decision");
+  const blobs = new Blobs(new Paths(dir).blobs);
+  assert.equal(boundedText(blobs, "small", 4000), "small");
+  const first = contextRef(blobs, "decision");
+  assert.deepEqual(contextRef(blobs, "decision"), first);
+  assert.equal(fs.readFileSync(path.join(dir, first.relativeFile), "utf8"), "decision");
 });
 
 test("context estimates cover aggregate inputs and treat images independently of their encoded size", () => {

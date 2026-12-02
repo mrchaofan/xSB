@@ -1,23 +1,15 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { test } from "node:test";
-import { Store } from "@xsb/store";
 import { Boundaries, ConversationEvent, OriginExt, RunExt } from "@xsb/protocol";
-import { Paths } from "../src/paths.ts";
-import { Transcript, turnsSinceCleared } from "../src/transcript.ts";
+import { TRANSCRIPT, turnsSinceCleared } from "../src/transcript.ts";
 import { handoff } from "../src/prompts.ts";
 
+/** The turns a handoff tells of a session whose backend reported `updates`, folded as the hub folds them. */
 function readTurns(updates: any[], stopAtRenewal?: boolean) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-transcript-"));
-  try {
-    const store = new Store(dir);
-    updates.forEach((update) => store.append(Paths.transcript("a", "s"), { ts: "2026-01-01T00:00:00Z", update }, false));
-    return turnsSinceCleared(new Transcript(store, "a", "s"), stopAtRenewal);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  const view = TRANSCRIPT.init();
+  updates.forEach((update, i) => TRANSCRIPT.apply(view, { type: "acp.update", data: { update } }, { stream: "sessions/s", seq: i + 1, ts: "2026-01-01T00:00:00Z" }));
+  assert.deepEqual(JSON.parse(JSON.stringify(view)), view, "the view survives a snapshot");
+  return turnsSinceCleared(view.records, stopAtRenewal);
 }
 const input = (id: string, text: string, steered = false) => ({
   sessionUpdate: "user_message_chunk", messageId: id, content: { type: "text", text },

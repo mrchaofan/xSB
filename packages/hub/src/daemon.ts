@@ -1,7 +1,7 @@
 /**
  * The hub as a background process, started on demand by whichever client needs it first. One per project, as the
- * single writer of its logs and owner of its sockets: the OS's word, a lock on `.xsb2/run/hub.lock` (lock.ts) held for
- * as long as the process lives. `.xsb2/run/hub.json` says who holds it.
+ * single writer of its streams and owner of its sockets: the OS's word, a lock on `.xsb3/run/hub.lock` (lock.ts) held for
+ * as long as the process lives. `.xsb3/run/hub.json` says who holds it.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -70,7 +70,7 @@ async function runHub(project: string, siblingRoots: string[]): Promise<void> {
   let hub: Hub;
   try {
     hub = new Hub(project, siblingRoots);
-    hub.state.store.onFailure = error => { void hub.storageFailed(error).finally(() => { release(); process.exit(1); }); };
+    hub.state.onFailure = error => { void hub.storageFailed(error).finally(() => { release(); process.exit(1); }); };
     await hub.start();
   } catch (e) {
     release();

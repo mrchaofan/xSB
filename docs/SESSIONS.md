@@ -6,7 +6,7 @@
 
 首次用户输入先提供一个短的临时名称，Claude 和 Codex 适配器生成的名称通过 `session_info_update.title` 接管；标题在 turn 结束后到达也立即广播到界面。自动名称去掉多余空白并限制为 64 字符，空标题和系统提示词标题不采用。新建时指定名称或手动重命名都受保护。
 
-旧版本项目中的工作流任务 Agent、智能体之间派发的任务及其邮件在启动迁移时移除（[migrate.ts](../packages/hub/src/migrate.ts)）。
+用户起的名字记在 project 流（`xsb.session.renamed`，新建时随 `xsb.session.created`），自动名称记在会话流（`xsb.title.set`）；有用户的名字时它优先。
 
 ## 待办清单
 

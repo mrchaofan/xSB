@@ -5,22 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { Addr, Task } from "@xsb/protocol";
-import { Store } from "@xsb/store";
 import { Hooks, isVeto } from "../src/hooks.ts";
 import { Kernel, USER } from "../src/kernel.ts";
-import { State, ops } from "../src/state.ts";
+import { Paths } from "../src/paths.ts";
+import { State } from "../src/state.ts";
+import { register } from "./fixtures.ts";
 import type { Input } from "../src/session.ts";
 
 function setup(t: test.TestContext, cleanup = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-stop-"));
   if (cleanup) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const state = new State(new Store(dir));
-  state.load();
+  const state = new State(new Paths(dir));
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
-  for (const to of [A, B, C]) state.commit([
-    ops.putAgent({ id: to.agentId, name: to.agentId, description: "", backend: "mock", workspace: dir, createdAt: "" }),
-    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, conversed: false, openForms: [], createdAt: "", updatedAt: "" }),
-  ]);
+  for (const to of [A, B, C]) register(state, to, dir);
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
   const kernel = new Kernel(state, hooks);
   /** What the user says in a session; its message id is `m-<said>`. */

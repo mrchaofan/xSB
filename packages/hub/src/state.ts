@@ -1,17 +1,30 @@
 /**
- * Hub state: a fold over the event logs. `apply` is the only code that changes it: loading replays every record, and
- * `commit(ops)` writes records (under the WAL when there are several) and then applies them. What is in memory is
- * therefore always what a restart would rebuild.
+ * The hub's durable state: event streams, and the views folded from them (docs/STORAGE.md). Nothing else is written.
+ *
+ * `project` has the agents and the sessions they have; `sessions/<sid>` everything that happens in one session. A
+ * command commits once to one stream: `atomic` gathers what it says and commits it at its end, all or nothing. Inside
+ * it the bookkeeping views (`BOOKKEEPING`) already show what it has said, so the kernel decides on what it just did;
+ * the conversation's views see commits only.
+ *
+ * Creating a session writes its own stream before the project's, and deleting one the project's first: a session
+ * stream the project does not list is ignored, and removed at the next start (`prune`).
  */
-import type { Addr, AgentSpec, ContentBlock, McpServer, LedgerEntry, Origin, Plan, Question, Task } from "@xsb/protocol";
-import type { Op, Record_, Store } from "@xsb/store";
-import { Paths } from "./paths.ts";
-import path from "node:path";
+import fs from "node:fs";
+import type { AgentSpec, ContentBlock, LedgerEntry, McpServer, Origin, Plan, Question, Task, Addr } from "@xsb/protocol";
+import { errorMessage } from "@xsb/protocol";
+import { Blobs, Projections, Streams } from "@xsb/store";
+import type { At, Event, Projector } from "@xsb/store";
+import { FILES } from "./history.ts";
+import type { Paths } from "./paths.ts";
+import { AGENTS, BOOKKEEPING, INBOX, LEDGER, SESSION, SESSIONS, TASKS } from "./projectors.ts";
+import { PUBLICATIONS } from "./publications.ts";
+import { TRANSCRIPT, stash } from "./transcript.ts";
+import { now } from "./util.ts";
 
 export type SessionRec = {
   id: string;
   agentId: string;
-  /** The user renamed this conversation; backend-generated titles no longer replace it. */
+  /** The user named this conversation; backend-generated titles no longer replace it. */
   titleEdited?: boolean;
   /** The backend's own session id, once one exists. */
   backendSessionId?: string;
@@ -46,17 +59,19 @@ export type SessionRec = {
   /** Successful user-selected ACP options survive a context renewal on the same backend. */
   clientMcp?: McpServer[];
   selectedConfig?: Record<string, string>;
-  /** Immutable handoff checkpoint. New checkpoints reference prior epochs instead of reloading all history. */
+  /** Immutable handoff checkpoint (a blob). New checkpoints reference prior ones instead of reloading all history. */
   contextCheckpoint?: string;
   /** Resend the quoted handoff on resume until the new backend confirms its first input. */
   contextHandoffPending?: string;
-  /** The conversation this one continues (`Agents.migrate`), whose frozen record is `ref`; `pending` until a prompt naming it is inserted. */
+  /** The conversation this one continues (`Agents.migrate`), whose frozen record is the blob `ref`; `pending` until a prompt naming it is inserted. */
   migratedFrom?: { agentId: string; sessionId: string; title: string; backend: string; ref: string; pending: boolean };
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */
   contextExecution?: { messageId: string };
   title?: string;
   /** When the user last sent this conversation a message: the sidebar lists a workspace's conversations by it. */
   promptedAt?: string;
+  /** When the conversation last had a message: the archive's clock. */
+  lastMessageAt?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -72,162 +87,219 @@ export type MailItem = {
   ts: string;
 };
 
-export const F = {
-  agents: "conversations/agents.jsonl",
-  sessions: "conversations/sessions.jsonl",
-  tasks: "conversations/tasks.jsonl",
-  mailbox: "conversations/mailbox.jsonl",
-  ledger: "conversations/ledger.jsonl",
-} as const;
+/** Where an event landed: `seq` is its commit's, known once committed. */
+export type Mark = { seq: number; index: number };
 
-export const ops = {
-  putAgent: (agent: AgentSpec): Op => ({ file: F.agents, rec: { op: "put", agent } }),
-  putSession: (session: SessionRec): Op => ({ file: F.sessions, rec: { op: "put", session } }),
-  putTask: (task: Task): Op => ({ file: F.tasks, rec: { op: "put", task } }),
-  enqueue: (item: MailItem): Op => ({ file: F.mailbox, rec: { op: "enqueue", item } }),
-  ack: (id: string): Op => ({ file: F.mailbox, rec: { op: "ack", id } }),
-  mark: (entry: LedgerEntry): Op => ({ file: F.ledger, rec: { op: "mark", entry } }),
-};
+export const PROJECT = "project";
+export const sessionStream = (id: string): string => `sessions/${id}`;
+
+/** Commits made of these alone are not flushed at once: a crash may lose them, the next synced commit keeps them. */
+const LAZY = new Set(["acp.update", "xsb.run.started", "xsb.run.ended", "xsb.input.observed", "xsb.usage.reported"]);
+
+type Pending = { events: Map<string, Event[]>; marks: Map<string, Mark[]>; views: Map<string, Map<string, unknown>>; effects: (() => void)[] };
+
+/** One table across every session the project lists, read in place. */
+class Across<T> implements ReadonlyMap<string, T> {
+  private sessions: () => string[];
+  private table: (sessionId: string) => Iterable<[string, T]>;
+  private find: (sessionId: string, key: string) => T | undefined;
+  constructor(sessions: () => string[], table: (sessionId: string) => Iterable<[string, T]>, find: (sessionId: string, key: string) => T | undefined) {
+    this.sessions = sessions;
+    this.table = table;
+    this.find = find;
+  }
+  get(key: string): T | undefined {
+    for (const id of this.sessions()) {
+      const found = this.find(id, key);
+      if (found !== undefined) return found;
+    }
+  }
+  has(key: string): boolean { return this.get(key) !== undefined; }
+  *entries(): MapIterator<[string, T]> { for (const id of this.sessions()) yield* this.table(id); }
+  *keys(): MapIterator<string> { for (const [key] of this.entries()) yield key; }
+  *values(): MapIterator<T> { for (const [, value] of this.entries()) yield value; }
+  [Symbol.iterator](): MapIterator<[string, T]> { return this.entries(); }
+  get size(): number { let n = 0; for (const _ of this.entries()) n++; return n; }
+  forEach(fn: (value: T, key: string, map: ReadonlyMap<string, T>) => void): void { for (const [key, value] of this.entries()) fn(value, key, this); }
+}
 
 export class State {
-  readonly store: Store;
-  agents = new Map<string, AgentSpec>();
-  sessions = new Map<string, SessionRec>();
-  tasks = new Map<string, Task>();
-  /** Mail not yet acknowledged, in arrival order: the inboxes of all sessions. */
-  mail = new Map<string, MailItem>();
-  /** Message id -> what became of it, last word (ext.ts, `LedgerState`). */
-  ledger = new Map<string, LedgerEntry>();
-  private transaction?: { operations: Op[]; stored: Op[]; effects: (() => void)[] };
-  private writtenBytes = 0;
-  private paths?: Paths;
-  private loading = false;
-  onMaintenanceNeeded?: () => void;
+  readonly readOnly: boolean;
+  readonly streams: Streams;
+  readonly blobs: Blobs;
+  /** Every session's tasks, inbox and ledger, as one table each. */
+  readonly tasks: ReadonlyMap<string, Task>;
+  readonly mail: ReadonlyMap<string, MailItem>;
+  readonly ledger: ReadonlyMap<string, LedgerEntry>;
+  /** A commit failed: what is in memory may be ahead of the disk, so nothing more is written (`Hub.storageFailed`). */
+  onFailure?: (error: unknown) => void;
+  private projections: Projections;
+  private paths: Paths;
+  private pending?: Pending;
+  private failed = false;
 
-  private tables() {
-    return { agents: this.agents, sessions: this.sessions, tasks: this.tasks, mail: this.mail, ledger: this.ledger, mainIds: this.mainIds };
+  constructor(paths: Paths, log: (line: string) => void = () => {}) {
+    this.paths = paths;
+    this.readOnly = paths.readOnly;
+    this.streams = new Streams(paths.streams, { readOnly: this.readOnly,
+      onCorrupt: ({ stream, file, offset }) => log(`stream ${stream}: unreadable commit skipped at ${file}:${offset}`) });
+    this.projections = new Projections(this.streams, paths.projections, {
+      onError: (error, where) => log(`${where.consumer} failed on ${where.stream}#${where.seq}: ${errorMessage(error)}`) });
+    for (const projector of [...BOOKKEEPING, TRANSCRIPT, FILES, PUBLICATIONS]) this.projections.register(projector);
+    this.blobs = new Blobs(paths.blobs);
+    const ids = () => this.sessionIds();
+    this.tasks = new Across(ids, id => Object.entries(this.view(sessionStream(id), TASKS).tasks), (id, key) => this.view(sessionStream(id), TASKS).tasks[key]);
+    this.mail = new Across(ids, id => this.view(sessionStream(id), INBOX).items.map(item => [item.id, item] as [string, MailItem]),
+      (id, key) => this.view(sessionStream(id), INBOX).items.find(item => item.id === key));
+    this.ledger = new Across(ids, id => Object.entries(this.view(sessionStream(id), LEDGER).entries), (id, key) => this.view(sessionStream(id), LEDGER).entries[key]);
   }
 
-  /** Plan against isolated tables, commit once, and run effects only after publishing the committed state. */
+  get healthy(): boolean { return !this.failed; }
+
+  /** A view of a stream; inside `atomic`, a bookkeeping view shows what the transaction has said. */
+  view<S>(stream: string, projector: Projector<S>): S {
+    return (this.pending?.views.get(stream)?.get(projector.name) ?? this.projections.view(stream, projector)) as S;
+  }
+
+  // ---- reading -------------------------------------------------------------------------------
+
+  /** The agents, each with its workspace where the project is now. */
+  get agents(): ReadonlyMap<string, AgentSpec> {
+    return new Map(Object.keys(this.view(PROJECT, AGENTS).agents).map(id => [id, this.agent(id)!]));
+  }
+
+  agent(id: string): AgentSpec | undefined {
+    const stored = this.view(PROJECT, AGENTS).agents[id];
+    return stored && { ...stored, workspace: this.paths.resolveStored(stored.workspace) };
+  }
+
+  /** The sessions the project lists. */
+  get sessions(): ReadonlyMap<string, SessionRec> {
+    return new Map(this.sessionIds().flatMap(id => {
+      const rec = this.session(id);
+      return rec ? [[id, rec] as const] : [];
+    }));
+  }
+
+  session(id: string): SessionRec | undefined {
+    const registered = this.view(PROJECT, SESSIONS).sessions[id];
+    const rec = registered && this.view(sessionStream(id), SESSION).rec;
+    if (!rec) return;
+    return registered.title ? { ...rec, title: registered.title, titleEdited: true } : rec as SessionRec;
+  }
+
+  mainSession(agentId: string): SessionRec | undefined {
+    const { sessions } = this.view(PROJECT, SESSIONS);
+    for (const [id, s] of Object.entries(sessions)) if (s.agentId === agentId && s.main) return this.session(id);
+  }
+
+  private sessionIds(): string[] {
+    return Object.keys(this.view(PROJECT, SESSIONS).sessions);
+  }
+
+  /** A stream's events from the oldest, in their current structure. */
+  *events(stream: string): Generator<{ event: Event; at: At; index: number }> {
+    for (const commit of this.streams.read(stream)) yield* this.unpack(stream, commit.seq, commit.ts, commit.events);
+  }
+
+  /** A stream's events from the newest, of commits before `beforeSeq`. */
+  *eventsBackward(stream: string, beforeSeq = Infinity): Generator<{ event: Event; at: At; index: number }> {
+    for (const commit of this.streams.readBackward(stream, beforeSeq)) yield* [...this.unpack(stream, commit.seq, commit.ts, commit.events)].reverse();
+  }
+
+  event(stream: string, seq: number, index: number): Event | undefined {
+    const commit = this.streams.get(stream, seq);
+    const event = commit?.events[index];
+    return event && this.projections.current(event, { stream, seq, ts: commit.ts });
+  }
+
+  private *unpack(stream: string, seq: number, ts: string, events: Event[]): Generator<{ event: Event; at: At; index: number }> {
+    const at = { stream, seq, ts };
+    for (const [index, event] of events.entries()) yield { event: this.projections.current(event, at), at, index };
+  }
+
+  // ---- writing -------------------------------------------------------------------------------
+
+  /** Gather the commits of `action`, then write them, session streams before the project's; a throw writes nothing. */
   atomic<T>(action: () => T): T {
-    if (this.transaction) return action();
-    const original = this.tables();
-    Object.assign(this, structuredClone(original));
-    const transaction = this.transaction = { operations: [] as Op[], stored: [] as Op[], effects: [] as (() => void)[] };
+    if (this.pending) return action();
+    const pending: Pending = this.pending = { events: new Map(), marks: new Map(), views: new Map(), effects: [] };
     let result: T;
-    try {
-      result = action();
-      this.store.tx(transaction.stored);
-    } catch (error) {
-      Object.assign(this, original);
-      this.transaction = undefined;
-      throw error;
+    try { result = action(); } finally { this.pending = undefined; }
+    for (const stream of [...pending.events.keys()].sort((a, b) => Number(a === PROJECT) - Number(b === PROJECT))) {
+      this.write(stream, pending.events.get(stream)!, pending.marks.get(stream)!);
     }
-    Object.assign(this, original);
-    this.transaction = undefined;
-    for (const op of transaction.operations) this.apply(op.file, op.rec);
-    this.account(transaction.stored);
-    for (const effect of transaction.effects) effect();
+    for (const effect of pending.effects) effect();
     return result;
   }
 
   afterCommit(effect: () => void): void {
-    if (this.transaction) this.transaction.effects.push(effect);
+    if (this.pending) this.pending.effects.push(effect);
     else effect();
   }
 
-  private account(list: Op[]): void {
-    this.writtenBytes += list.reduce((sum, op) => sum + Buffer.byteLength(JSON.stringify(op.rec)), 0);
-    if (this.writtenBytes > 64 * 1024 * 1024) this.onMaintenanceNeeded?.();
-  }
-
-  compact(): void {
-    if (this.transaction) throw new Error("Cannot compact an uncommitted state");
-    const logs: Record<string, Record_[]> = Object.fromEntries(Object.values(F).map(file => [file, []]));
-    for (const op of [...[...this.agents.values()].map(ops.putAgent), ...[...this.sessions.values()].map(ops.putSession),
-      ...[...this.tasks.values()].map(ops.putTask), ...[...this.mail.values()].map(ops.enqueue), ...[...this.ledger.values()].map(ops.mark)])
-      logs[op.file].push(this.persisted(op).rec);
-    this.store.compact(logs);
-    this.writtenBytes = 0;
-  }
-
-  constructor(store: Store, paths?: Paths) {
-    this.store = store;
-    const root = store.filePath("");
-    this.paths = paths ?? (path.basename(root) === ".xsb2" ? new Paths(path.dirname(root)) : undefined);
-  }
-
-  load(): void {
-    this.loading = true;
-    try {
-      this.store.recover();
-      for (const file of Object.values(F)) for (const rec of this.store.read(file)) this.apply(file, rec);
-      this.writtenBytes = Object.values(F).reduce((sum, file) => sum + this.store.deltaBytes(file), 0);
-    } finally { this.loading = false; }
-  }
-
-  /** Change the tables outside the logs and write the logs anew from them (a cleanup, a migration); a failure changes nothing. */
-  rewrite(change: () => void): void {
-    if (this.transaction) throw new Error("Cannot rewrite an uncommitted state");
-    const original = this.tables();
-    Object.assign(this, structuredClone(original));
-    try {
-      change();
-      for (const [agentId, id] of this.mainIds) if (!this.sessions.has(id)) this.mainIds.delete(agentId);
-      this.compact();
-    } catch (error) { Object.assign(this, original); throw error; }
-  }
-
-  /** Forget agents for good (a deleted conversation, cleaned up): their agents and sessions. Tasks, mail and ledger entries stay. */
-  forget(agentIds: Set<string>): void {
-    this.rewrite(() => {
-      for (const id of agentIds) this.agents.delete(id);
-      for (const [id, s] of this.sessions) if (agentIds.has(s.agentId)) this.sessions.delete(id);
+  /**
+   * Append `events` to `stream`, or inside `atomic`, to its commit. Inline media go to blobs first. Views fold the
+   * events as JSON has them, as a replay will, and no later change to the caller's objects reaches them.
+   */
+  commit(stream: string, events: Event[]): Mark[] {
+    if (this.readOnly) throw new Error("This project is open read-only");
+    if (this.failed) throw new Error("Storage failed; restart required");
+    events = events.map(event => JSON.parse(JSON.stringify(stash(event, this.blobs))));
+    const pending = this.pending;
+    if (!pending) {
+      const marks = events.map((_, index) => ({ seq: 0, index }));
+      this.write(stream, events, marks);
+      return marks;
+    }
+    const gathered = pending.events.get(stream) ?? [];
+    const marks = pending.marks.get(stream) ?? [];
+    pending.events.set(stream, gathered);
+    pending.marks.set(stream, marks);
+    const at = { stream, seq: this.streams.seq(stream) + 1, ts: now() };
+    const views = pending.views.get(stream) ?? new Map<string, unknown>();
+    pending.views.set(stream, views);
+    const added = events.map(event => {
+      gathered.push(event);
+      const mark = { seq: 0, index: gathered.length - 1 };
+      marks.push(mark);
+      for (const projector of BOOKKEEPING) {
+        if (!projector.types.some(prefix => event.type.startsWith(prefix))) continue;
+        if (!views.has(projector.name)) views.set(projector.name, structuredClone(this.projections.view(stream, projector)));
+        projector.apply(views.get(projector.name), event, at);
+      }
+      return mark;
     });
+    return added;
   }
 
-  commit(list: Op[]): void {
-    const stored = list.map(op => this.persisted(op));
-    if (this.transaction) {
-      this.transaction.operations.push(...list);
-      this.transaction.stored.push(...stored);
-    } else this.store.tx(stored);
-    for (const op of list) this.apply(op.file, op.rec);
-    if (!this.transaction) this.account(stored);
-  }
-
-  /** An agent's workspace is stored relative to the project, so that the project can move. */
-  private persisted(op: Op): Op {
-    if (!this.paths || op.file !== F.agents || !op.rec.agent) return op;
-    return { ...op, rec: { ...op.rec, agent: { ...op.rec.agent, workspace: this.paths.reference(op.rec.agent.workspace) } } };
-  }
-
-  private apply(file: string, rec: Record_): void {
-    switch (file) {
-      case F.agents:
-        if (rec.op === "put") this.agents.set(rec.agent.id, this.paths && (this.loading || typeof rec.agent.workspace !== "string") ? { ...rec.agent, workspace: this.paths.resolveStored(rec.agent.workspace) } : rec.agent);
-        else this.agents.delete(rec.id);
-        return;
-      case F.sessions:
-        this.sessions.set(rec.session.id, rec.session);
-        if (rec.session.main) this.mainIds.set(rec.session.agentId, rec.session.id);
-        return;
-      case F.tasks:
-        this.tasks.set(rec.task.id, rec.task);
-        return;
-      case F.mailbox:
-        if (rec.op === "enqueue") this.mail.set(rec.item.id, rec.item);
-        else this.mail.delete(rec.id);
-        return;
-      case F.ledger:
-        this.ledger.set(rec.entry.messageId, rec.entry);
-        return;
+  private write(stream: string, events: Event[], marks: Mark[]): void {
+    try {
+      const commit = this.projections.append(stream, events, { sync: events.some(event => !LAZY.has(event.type)) });
+      for (const mark of marks) mark.seq = commit.seq;
+    } catch (error) {
+      this.failed = true;
+      this.onFailure?.(error);
+      throw error;
     }
   }
 
-  private mainIds = new Map<string, string>();
-  mainSession(agentId: string): SessionRec | undefined {
-    const id = this.mainIds.get(agentId);
-    return id ? this.sessions.get(id) : undefined;
+  /** A session's stream and views go for good; the project no longer lists it. */
+  remove(sessionId: string): void {
+    this.projections.remove(sessionStream(sessionId));
+  }
+
+  /** What an interrupted creation or deletion left: session streams and agent folders the project does not list. */
+  prune(): void {
+    const listed = new Set(this.sessionIds().map(sessionStream));
+    for (const stream of this.streams.list("sessions")) if (!listed.has(stream)) this.projections.remove(stream);
+    const agents = this.view(PROJECT, AGENTS).agents;
+    const dir = this.paths.agentDir("");
+    for (const id of fs.existsSync(dir) ? fs.readdirSync(dir) : []) if (!Object.hasOwn(agents, id)) fs.rmSync(this.paths.agentDir(id), { recursive: true, force: true });
+  }
+
+  /** Write the snapshots of every view, for a quick next start. */
+  close(): void {
+    this.projections.close();
   }
 }

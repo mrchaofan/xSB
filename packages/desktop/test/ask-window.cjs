@@ -41,7 +41,7 @@ require("./window-harness.cjs").windowTest(__filename, async ({ win, js, q, clic
   await setPreference("inherit");
   await untilJS('xsb.consultationSettings().then(s=>s.project===null&&s.effective===true)', "inheritance restored");
   await untilJS(q(preference) + ".disabled===false", "inheritance save completed");
-  const projectConfig = JSON.parse(fs.readFileSync(path.join((await js("xsb.load()")).workspace.path, ".xsb2/config.json"), "utf8"));
+  const projectConfig = JSON.parse(fs.readFileSync(path.join((await js("xsb.load()")).workspace.path, ".xsb3/config.json"), "utf8"));
   assert.equal(Object.hasOwn(projectConfig, "consultUser"), false, "inheritance removes the persisted override");
   await shoot("consultation-workspace-settings");
   await js('document.querySelector("dialog.settings-dialog").close()');
