@@ -27,8 +27,8 @@ export function serveToolContext(hub: Hub, conn: Connection, lookup: (token: str
     token = p.token; owner = lookup(token);
     const initial = state();
     unsubscribe?.();
-    unsubscribe = hub.hooks.on("acp.turn_changed", ({ sessionId }) => {
-      if (sessionId !== owner?.session.id || conn.isClosed) return;
+    unsubscribe = hub.on("live.turn.changed", ({ stream }) => {
+      if (stream !== owner?.session.stream || conn.isClosed) return;
       try { conn.notify(ToolContext.changed, state()); } catch { conn.close(); }
     });
     void conn.closed.then(() => unsubscribe?.());

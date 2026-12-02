@@ -92,6 +92,12 @@ export type Mark = { seq: number; index: number };
 
 export const PROJECT = "project";
 export const sessionStream = (id: string): string => `sessions/${id}`;
+/** The session a stream is of; none for the project's. */
+export const sessionOf = (stream: string): string | undefined => stream.startsWith("sessions/") ? stream.slice("sessions/".length) : undefined;
+
+/** An event as an observer gets it: committed at `seq` of `stream`, or, of type `live.*`, not stored (`seq` 0). */
+export type Observed = { event: Event; stream: string; seq: number; ts: string };
+export type Observer = (observed: Observed) => void | Promise<void>;
 
 /** Commits made of these alone are not flushed at once: a crash may lose them, the next synced commit keeps them. */
 const LAZY = new Set(["acp.update", "xsb.run.started", "xsb.run.ended", "xsb.input.observed", "xsb.usage.reported"]);
@@ -137,9 +143,11 @@ export class State {
   private paths: Paths;
   private pending?: Pending;
   private failed = false;
+  private log: (line: string) => void;
 
   constructor(paths: Paths, log: (line: string) => void = () => {}) {
     this.paths = paths;
+    this.log = log;
     this.readOnly = paths.readOnly;
     this.streams = new Streams(paths.streams, { readOnly: this.readOnly,
       onCorrupt: ({ stream, file, offset }) => log(`stream ${stream}: unreadable commit skipped at ${file}:${offset}`) });
@@ -216,6 +224,28 @@ export class State {
   private *unpack(stream: string, seq: number, ts: string, events: Event[]): Generator<{ event: Event; at: At; index: number }> {
     const at = { stream, seq, ts };
     for (const [index, event] of events.entries()) yield { event: this.projections.current(event, at), at, index };
+  }
+
+  // ---- observing -----------------------------------------------------------------------------
+
+  /**
+   * Observe the events whose type starts with `prefix`, as each commit is appended, before `append` returns. The
+   * views already hold the commit. An observer that throws or rejects is logged; the commit stands, and the others
+   * get the event. Work that takes time is the observer's to put off.
+   */
+  on(prefix: string, observer: Observer): () => void {
+    return this.projections.on(prefix, (event, at) => {
+      const done = observer({ event, ...at });
+      if (done && typeof done.then === "function") done.then(undefined, error => this.log(`observer ${prefix} failed on ${at.stream}#${at.seq}: ${errorMessage(error)}`));
+    });
+  }
+
+  /**
+   * Tell the observers a fact of the running process that the stream does not keep (a `live.*` type): after the
+   * commit under way, if any, so that they see it after what caused it.
+   */
+  publish(stream: string, event: Event): void {
+    this.afterCommit(() => this.projections.publish(stream, [event]));
   }
 
   // ---- writing -------------------------------------------------------------------------------

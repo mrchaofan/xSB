@@ -22,7 +22,7 @@ Delivery（delivery.ts）──先──▶ Kernel（kernel.ts）：用户任务
   - 停止：`userStop` → `Kernel.stopSession` → 提交后 `LiveSession.cancelUserWork`。`cancelTask` 对未结束的任务等同于停止它的会话。
   - 启动：`restart` → `Kernel.restart`，并在对话记录里写下结算结果。
 - **LiveSession 管 turn 和后端**，只通过窄接口 `SessionLedger` 告诉内核它的输入怎样了：`given`（写入后端前）、`declined`（-32800）、`receipt`（插入回执）、`turnEnded`（turn 结束），以及 `submission`（恢复上下文时重新生成要给的内容）、`settled`（开轮前查输入是否已终结）、`withdraw`（用户取消排队输入）。会话不决定任务。
-- **会话的钩子点不在内核里**：`acp.*` 与生命周期事件（`session.*`、`turn.*`、`step.*`）定义在 [lifecycle.ts](../packages/hub/src/lifecycle.ts)，与内核的点合成 `HubHooks`，同一个引擎、同一份审计。
+- **会话的裁决点不在内核里**：`acp.pre_unowned_run` 定义在 [session.ts](../packages/hub/src/session.ts)（`SessionDecide`），与内核的点合成 `HubHooks`，同一个引擎、同一份审计。观察不分内核与会话：都订阅事件流（`Hub.on`）。
 - **后端无感知**：后端看到的始终是标准的 ACP v2 会话；排队、投递裁决、撤回都在中枢里，被撤回的消息对它从未存在过。
 
 ## 2. ACP v2
@@ -50,7 +50,7 @@ claude-agent-acp 和 codex-acp 都实现了 ACP v2 草案（`@agentclientprotoco
 | `MailItem` | [state.ts](../packages/hub/src/state.ts)：用户说的话。`kind` 为 `task`（用户任务的第一句）或 `message`（之后的话），带 `taskId` 与 `prompt` 原文 |
 | 收件箱 | 还没用完的消息（会话流的 `xsb.inbox.added` / `xsb.inbox.removed`，`inbox` 投影）：turn 用完、确定进不了对话、或被停止撤回时离开 |
 | 台账 | 会话流的 `xsb.ledger.marked`，`ledger` 投影以消息 id 为键，记每条消息的去向 |
-| 事件 | `KernelDecide` / `KernelObserve`（[kernel.ts](../packages/hub/src/kernel.ts)）与 `SessionDecide` / `SessionObserve`（[lifecycle.ts](../packages/hub/src/lifecycle.ts)），引擎在 [hooks.ts](../packages/hub/src/hooks.ts) |
+| 钩子 | 裁决点 `KernelDecide`（[kernel.ts](../packages/hub/src/kernel.ts)）与 `SessionDecide`（[session.ts](../packages/hub/src/session.ts)），引擎在 [hooks.ts](../packages/hub/src/hooks.ts)；观察即订阅事件流（`Hub.on`） |
 
 内核不持有状态：任务、收件箱和台账都是会话流里的事件（`xsb.task.*`、`xsb.inbox.*`、`xsb.ledger.marked`）折叠出的投影（[projectors.ts](../packages/hub/src/projectors.ts)），`State.tasks`、`mail`、`ledger` 把各会话的投影当一张表读。一次内核调用写一个会话的流；`State.atomic` 里，这些投影已经反映本次调用说过的事件，所以内核可以接着按刚做的事裁决，提交时整批一行落盘（[STORAGE.md](STORAGE.md)）。
 
@@ -70,7 +70,7 @@ queued ──输入交给后端──► running ──► 结束
 - **一个会话一个任务**：一个会话至多一个未结束的用户任务（`Kernel.openTask`）。用户说话时（`Kernel.accept`），没有就开一个（消息 `kind: "task"`），有就并入（`kind: "message"`，带 `taskId`）。这是唯一判定任务归属的地方，开 turn 时不再判定。
 - **开始**：任务的输入交给后端时开始（`Kernel.given`，`queued` → `running`）。
 - **隐式完结**：turn 结束时，会话报告 `TurnReport`（这一轮的任务、`stopReason`、失败原因、进了对话的输入、是否有输入延续到下一轮），由 `Kernel.turnEnded` 处理。`end_turn` 时，结果是任务交给模型以来的执行记录，经 `task.pre_complete` 裁决：默认 `complete`，扩展可判 `fail` 并附原因。其他 `stopReason`（模型上限、拒绝）记为 `failed`。turn 失败时任务以 `error` 结束，即使输入还没交给模型。`cancelled` 的任务由停止收口；还有输入延续到下一轮的，任务随之延续。模型不需要调用任何工具。
-- **统一收口**：所有结束都经 `Kernel.end`：写入结束状态，提交后发出 `task.changed` 和 `task.ended`。停止（`stop`、`stopSession`）在同一次提交里让该任务的第一条消息离开收件箱。
+- **统一收口**：所有结束都经 `Kernel.end`：写下 `xsb.task.ended`，提交时分发给观察者。停止（`stop`、`stopSession`）在同一次提交里让该任务的第一条消息离开收件箱。
 
 ## 5. Hooks
 
@@ -80,12 +80,11 @@ queued ──输入交给后端──► running ──► 结束
 | - | - | - |
 | `task.pre_stop` / `task.pre_complete` | 裁决 | 无 |
 | `message.pre_deliver` / `message.pre_submit` | 裁决 | 无 |
-| `task.created` / `task.started` / `task.ended` | 观察 | Audit |
-| `task.changed` | 观察 | UserFeed（`tasks/update`）、归档刷新 |
-| `message.ledger` | 观察 | UserFeed（`messages/update`）、Audit |
+| `xsb.task.`（订阅） | 观察 | 推给客户端（`tasks/update`）、归档刷新 |
+| `xsb.ledger.marked`（订阅） | 观察 | 推给客户端（`messages/update`） |
 
 - **裁决**：按注册顺序成链，每个处理者拿到前一个的结果，原样或改写后返回，或者否决；处理者抛异常也算否决（fail-closed），异步处理者同样被否决。否决写进审计。
-- **观察**：在变化提交之后异步扇出，按发出的顺序，但不在发出它的那次调用之内。每个处理者都拿到每个事件；失败的重试两次，仍失败就记为死信；一个失败不影响其他。观察不授予权限，也不延长 turn。
+- **观察**：订阅内核写下的事件。提交时同步分发，视图已含整个提交；一个观察者出错只记日志，不影响提交和其他观察者，不重试。观察不授予权限，也不延长 turn。
 
 ## 6. 投递
 
@@ -110,7 +109,7 @@ discarded_unseen         inserted_unprocessed
 submitted(offered) ──turn 失败、连接断开或重启时仍无回执──► insertion_uncertain ──迟到的真实回执──► inserted
 ```
 
-只在一个地方记回执：会话调 `Kernel.receipt`（插入、未插入、未知）。没进对话的输入（未插入或未知）同时离开收件箱；未知的，所载任务按“插入未确认”失败。turn 结束时 `Kernel.turnEnded` 把这一轮进了对话的输入确认掉，停下或失败的记为 `inserted_unprocessed`。`submitted` 在写入后端前带上持久化的 `offered`（`Kernel.given`）；后端明确拒收时清除（`declined`）。只有 prompt 应答或可关联的插入回显算回执；输出和 idle 不证明插入。台账只向前走（`Kernel.mark`），写在会话流（`xsb.ledger.marked`），推给观察者（`message.ledger` → `_dev.xsb/messages/update`）。
+只在一个地方记回执：会话调 `Kernel.receipt`（插入、未插入、未知）。没进对话的输入（未插入或未知）同时离开收件箱；未知的，所载任务按“插入未确认”失败。turn 结束时 `Kernel.turnEnded` 把这一轮进了对话的输入确认掉，停下或失败的记为 `inserted_unprocessed`。`submitted` 在写入后端前带上持久化的 `offered`（`Kernel.given`）；后端明确拒收时清除（`declined`）。只有 prompt 应答或可关联的插入回显算回执；输出和 idle 不证明插入。台账只向前走（`Kernel.mark`），写在会话流（`xsb.ledger.marked`），由订阅它的中枢推给客户端（`_dev.xsb/messages/update`）。
 
 ## 9. 重启
 

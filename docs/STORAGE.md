@@ -1,6 +1,6 @@
 # 存储设计：事件日志与投影
 
-2026-12-02。状态：已实施到第 3 步（中枢迁到事件流与投影）；事件类型清单见附录 A。
+2026-12-02。状态：已实施到第 4 步（观察钩子即订阅事件流）；事件类型清单见附录 A。
 
 不保留历史兼容：新格式放在新目录，旧数据不读、不迁、不删。设计目标是**扩展性**和**面向未来的兼容**：以后加功能只加事件和投影，不改已有数据；以后的新版本写下的数据，老一些的版本仍能打开。
 
@@ -35,7 +35,7 @@
 
 - **事件**是已经发生的事实，不可改写。
 - **投影**是事件折叠出的视图，随时可以删掉重建。
-- **钩子**就是事件流的订阅：观察钩子订阅已提交的事件，裁决钩子在追加之前判定。现在 `lifecycle.ts` 里一套单独的事件定义随之消失。
+- **钩子**就是事件流的订阅：观察钩子订阅已提交的事件，裁决钩子在追加之前判定。原来 `lifecycle.ts` 里单独定义的观察事件已删去，对照表见 [HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)。
 
 ## 3. 事件
 
@@ -61,6 +61,7 @@
 | `acp.*` | 后端经 ACP 报告的事实，原样保存 | `acp.update`（`session/update`）、`acp.request`、`acp.response` |
 | `xsb.*` | 中枢自己的事实 | `xsb.input.accepted`、`xsb.input.inserted`、`xsb.input.discarded`、`xsb.turn.started`、`xsb.turn.ended`、`xsb.run.started`、`xsb.backend.bound`、`xsb.context.boundary`、`xsb.usage.reported`、`xsb.title.set` |
 | `ext.<plugin>.*` | 扩展自己的事实 | `ext.publish.released` |
+| `live.*` | 运行中进程的事实，**不落盘**，只分发给观察者（`seq` 为 0） | `live.turn.changed`、`live.background.changed`、`live.backend.detached` |
 
 规则：类型名一旦发布就不改含义；含义变了就起新名字。
 
@@ -98,7 +99,7 @@ interface Projector<S> {
 |---|---|
 | 记录自己的事实 | `hub.append(stream, { type: "ext.<plugin>.<name>", data })`；只能写自己命名空间 |
 | 维护自己的视图 | `hub.projectors.register(projector)`，名字带插件前缀，自动重建、自动快照 |
-| 观察 | `hub.on("<type 前缀>", handler)`：订阅已提交的事件 |
+| 观察 | `hub.on("<type 前缀>", handler)`：订阅已提交的事件，handler 收到 `{ event, stream, seq, ts }` |
 | 裁决 | `hub.decide("<点>", handler)`：现有裁决点不变，在追加之前调用 |
 | 大内容 | `hub.blobs.put(bytes) → sha256`；事件里只放引用 |
 
@@ -265,6 +266,8 @@ turn 与 run：
 | `xsb.plan.dropped` | `planId` | 换了后端会话，旧计划不再显示（`plan_removed`） |
 | `xsb.entry.published` | `entry`：ConversationEntry | 插件发布到对话的 Markdown（`dev.xsb/conversation-event`） |
 | `acp.update` | `update`：SessionUpdate | 后端的 `session/update`，附上中枢归属的 `dev.xsb/run`；`plan_update`/`plan_removed` 也是会话计划的来源 |
+
+不落盘的 `live.*`（工具上下文变化、后台列表、后端进程断开）只分发给观察者，见 [HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)。
 
 ## 附录 B：投影
 

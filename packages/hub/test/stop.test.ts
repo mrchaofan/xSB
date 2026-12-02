@@ -18,7 +18,7 @@ function setup(t: test.TestContext, cleanup = true) {
   const state = new State(new Paths(dir));
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
   for (const to of [A, B, C]) register(state, to, dir);
-  const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
+  const hooks = new Hooks<any>({ vetoed() {} });
   const kernel = new Kernel(state, hooks);
   /** What the user says in a session; its message id is `m-<said>`. */
   const say = (to: Addr, said: string) => {
@@ -36,7 +36,7 @@ function setup(t: test.TestContext, cleanup = true) {
 }
 
 test("user stop cancels the entire accepted backlog of a session as one snapshot", async (t) => {
-  const { state, hooks, kernel, B, C, say, give, hand, stopped } = setup(t);
+  const { state, kernel, B, C, say, give, hand, stopped } = setup(t);
   const running = hand(give(B, "running"));
   const queued = say(B, "queued"), message = say(B, "old instructions");
   assert.equal(queued.taskId, running.id, "what the user says while a task is open is more of it");
@@ -48,7 +48,6 @@ test("user stop cancels the entire accepted backlog of a session as one snapshot
     assert.equal(state.mail.has(id), false);
     assert.equal(state.ledger.get(id)?.state, "discarded_unseen", "unread input is withdrawn, in the same transaction");
   }
-  await hooks.settled();
   assert.equal(state.tasks.get(running.id)!.ended?.stopper.kind, "user");
   assert.equal(state.tasks.get(elsewhere.id)?.status, "running", "another session's work is not in the snapshot");
   const fresh = give(B, "fresh");
@@ -108,7 +107,6 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   assert.equal(session.current, turn, "idle alone does not mislabel pending input as unseen");
   (session as any).batchInserted(pending.batch);
   assert.equal(session.current, undefined);
-  await hooks.settled();
   assert.equal(state.ledger.get("pending")?.state, "inserted_unprocessed");
 });
 

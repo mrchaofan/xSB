@@ -27,7 +27,7 @@ function scratch(t: test.TestContext) {
 }
 function hub(t: test.TestContext, project = path.join(scratch(t), "project")) {
   const h = new Hub(project); h.stopping = true;
-  t.after(async () => { await h.hooks.settled(); await h.backends.close(); });
+  t.after(async () => { await h.backends.close(); });
   return h;
 }
 
@@ -59,7 +59,7 @@ test("a restart rebuilds every view from the streams, from scratch or from snaps
   s.feed.appendConversationEntry("publication_x", { kind: "plugin", id: "p", label: "P" }, "## Done");
   h.setAgent(other.agentId, { title: "Renamed", avatar: "fox" });
   h.archive.update(other.agentId, true);
-  await h.hooks.settled();
+
   const before = views(h.state);
   const live = Object.fromEntries(PROJECTORS.map(p => [p.name, h.state.view(sessionStream(s.id), p)]));
   assert.deepEqual(before[sessionStream(s.id)], live, "every view survives JSON");
@@ -114,7 +114,7 @@ test("a manifest requiring an unknown feature opens the project read-only: reads
   const first = new Hub(project); first.stopping = true;
   const s = first.createConversation("claude", "Old work");
   s.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("history to keep") });
-  await first.hooks.settled(); await first.backends.close();
+  await first.backends.close();
   const manifest = path.join(first.paths.dir, "manifest.json");
   fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), requires: ["sharded-streams"] }));
   const streams = () => fs.readdirSync(first.paths.streams, { recursive: true }).map(String).sort().map(f => [f, fs.statSync(path.join(first.paths.streams, f)).size]);
@@ -154,7 +154,7 @@ test("project relocation keeps identity and resolves managed paths while preserv
   const external = path.join(dir, "external.txt");
   const file = h.paths.reference(path.join(first, "report.txt"));
   const outside = h.paths.reference(external);
-  await h.hooks.settled(); fs.renameSync(first, second);
+  fs.renameSync(first, second);
   const after = new Hub(second); after.stopping = true;
   assert.equal(after.paths.projectId, h.paths.projectId);
   assert.equal(after.agent(s.agentId).workspace, second);

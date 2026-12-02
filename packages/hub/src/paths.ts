@@ -173,7 +173,7 @@ export class Paths {
   get streams(): string { return path.join(this.dir, "streams"); }
   get projections(): string { return path.join(this.dir, "projections"); }
   get blobs(): string { return path.join(this.dir, "blobs"); }
-  /** The hub's events for people (audit.ts), never read back. */
+  /** Vetoes, for people (Hub.hooks), never read back. */
   get audit(): string { return path.join(this.run, "audit.jsonl"); }
 
   /** Project-relative, as a backend is given it: it stays valid when the project moves. */

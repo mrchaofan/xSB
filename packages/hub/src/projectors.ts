@@ -7,6 +7,7 @@ import type { AgentSpec, LedgerEntry, Task } from "@xsb/protocol";
 import type { At, Projector } from "@xsb/store";
 import type { PathRef } from "./paths.ts";
 import type { MailItem, SessionRec } from "./state.ts";
+import { sessionOf } from "./state.ts";
 import { isMessage, updateOf } from "./transcript.ts";
 
 /** An agent as the project stream has it: its workspace relative to the project, so that the project can move. */
@@ -66,8 +67,6 @@ export const SESSIONS: Projector<{ sessions: Record<string, Registered> }> = {
 /** The session's record, without what the project says of it (its user title: `State.session`). */
 export type SessionState = { rec?: Omit<SessionRec, "titleEdited"> };
 
-const sessionId = (at: At): string => at.stream.slice(at.stream.indexOf("/") + 1);
-
 /** Every field of `SessionRec` is set here, by the event that says it, or computed from what the events say. */
 export const SESSION: Projector<SessionState> = {
   name: "session",
@@ -77,7 +76,7 @@ export const SESSION: Projector<SessionState> = {
   apply(state, event, at) {
     const { type, data } = event as { type: string; data: any };
     if (type === "xsb.session.started" && object(data) && text(data.agentId)) {
-      state.rec = { id: sessionId(at), agentId: data.agentId, main: data.main === true, conversed: false, openForms: [], createdAt: at.ts, updatedAt: at.ts,
+      state.rec = { id: sessionOf(at.stream)!, agentId: data.agentId, main: data.main === true, conversed: false, openForms: [], createdAt: at.ts, updatedAt: at.ts,
         ...(Array.isArray(data.clientMcp) && { clientMcp: data.clientMcp }), ...(object(data.migratedFrom) && { migratedFrom: data.migratedFrom as SessionRec["migratedFrom"] }) };
       return;
     }

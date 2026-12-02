@@ -4,8 +4,9 @@
  *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> Delivery --> Kernel, LiveSession --ACP--> Backend
  *
  * It owns the registries (agents, sessions, clients) and the two sockets. `kernel` keeps tasks, inboxes and the
- * ledger without knowing ACP; `delivery` carries what the user does; `hooks` is where extensions, the audit and the
- * clients' feed observe and decide; `requests` finds a human for what a backend asks. All durable state is in `state`.
+ * ledger without knowing ACP; `delivery` carries what the user does; `hooks` is where extensions decide, before a
+ * change is appended, and `on` where they and the clients' feed observe the streams; `requests` finds a human for what
+ * a backend asks. All durable state is in `state`.
  *
  * A project whose manifest requires what this build does not know is opened read-only (`readOnly`): what it holds
  * can be read, and every command that would write is refused where it comes in (acp-server.ts).
@@ -17,7 +18,6 @@ import { randomBytes } from "node:crypto";
 import { Agents, Connection, Ledger, PluginPublication, RpcError, Tasks, failure, errorMessage } from "@xsb/protocol";
 import type { AgentInfo, AgentSpec, Boundary, Language, McpServer } from "@xsb/protocol";
 import { Client } from "./acp-server.ts";
-import { auditHook, auditReports } from "./audit.ts";
 import { BackendPool } from "./backends.ts";
 import { adoptProjectLanguage, backendLimits, backendSpec, consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
 import type { BackendLimits } from "./config.ts";
@@ -25,8 +25,7 @@ import { Delivery } from "./delivery.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
 import { Kernel } from "./kernel.ts";
-import { Lifecycle } from "./lifecycle.ts";
-import type { HubHooks } from "./lifecycle.ts";
+import type { KernelDecide } from "./kernel.ts";
 import { activePlugins, toolsKey } from "./plugins.ts";
 import { contextServer, serveToolContext } from "./tool-context.ts";
 import type { ContextOwner } from "./tool-context.ts";
@@ -39,12 +38,15 @@ import type { ToolOrigin } from "./prompts.ts";
 import { contextRef } from "./context.ts";
 import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
 import { LiveSession } from "./session.ts";
-import type { SessionRec } from "./state.ts";
-import { PROJECT, State, sessionStream } from "./state.ts";
+import type { SessionDecide } from "./session.ts";
+import type { Observer, SessionRec } from "./state.ts";
+import { PROJECT, State, sessionOf, sessionStream } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 /** How long deleting a conversation waits for its stopped turns to end: past a session's own 10 s stop timeout. */
 const DELETE_STOP_WAIT_MS = 15_000;
+
+export type HubHooks = Hooks<KernelDecide & SessionDecide>;
 
 /** A plugin's publication credential: valid while its backend binding is (`bound`) and the plugin is as it was. */
 type PublicationGrant = Publisher & { toolKey: string; bound: () => boolean };
@@ -60,7 +62,6 @@ export class Hub {
   readonly delivery: Delivery;
   readonly archive: Archive;
   readonly requests: Requests;
-  readonly lifecycle: Lifecycle;
   readonly readOnly: boolean;
   /** Nothing starts; turns cut short stay unacknowledged and the next start settles them without replaying (Kernel.restart). */
   stopping = false;
@@ -90,27 +91,36 @@ export class Hub {
       urlComplete: (backend, id) => this.requests.complete(backend, id),
       requestSent: (conn, id) => this.requests.sent(conn, id),
     });
-    const hooks: HubHooks = this.hooks = new Hooks(auditReports(this.paths.audit, (line) => this.log(line)));
-    this.kernel = new Kernel(this.state, hooks);
-    this.lifecycle = new Lifecycle(hooks);
+    // Vetoes go to the audit, a record for people, never read back: what happened is in the streams.
+    this.hooks = new Hooks({ vetoed: (point, payload, veto) => fs.appendFileSync(this.paths.audit, JSON.stringify({ ts: now(), point, veto: veto.veto, payload }) + "\n") });
+    this.kernel = new Kernel(this.state, this.hooks);
     this.requests = new Requests(this);
     this.delivery = new Delivery(this);
     this.archive = new Archive(this);
-    auditHook(hooks, this.paths.audit);
-    hooks.on("task.changed", (task) => { this.broadcast(Tasks.update, { task }); this.archive.refreshSoon(); });
-    hooks.on("message.ledger", (entry) => this.broadcast(Ledger.update, { entry }));
-    // A conversation that was working when its tool servers changed takes them when that work is over.
-    hooks.on("turn.ended", ({ source }) => {
-      if (this.toolsPending.has(source.agentId)) setImmediate(() => this.retool(source.agentId));
+    this.on("xsb.task.", ({ event }) => {
+      const data = event.data as { taskId?: string; task?: { id: string } };
+      const task = this.state.tasks.get(data.taskId ?? data.task?.id ?? "");
+      if (task) this.broadcast(Tasks.update, { task });
+      this.archive.refreshSoon();
     });
-    hooks.on("acp.turn_changed", () => this.archive.refreshSoon());
-    hooks.on("session.background_changed", () => this.archive.refreshSoon());
+    this.on("xsb.ledger.marked", ({ event }) => this.broadcast(Ledger.update, { entry: (event.data as { entry: unknown }).entry }));
+    // A conversation that was working when its tool servers changed takes them when that work is over.
+    this.on("xsb.turn.ended", ({ stream }) => {
+      const agentId = this.state.session(sessionOf(stream)!)?.agentId;
+      if (agentId && this.toolsPending.has(agentId)) setImmediate(() => this.retool(agentId));
+    });
+    this.on("live.turn.changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
     for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, rec));
   }
 
   log(line: string): void {
     process.stderr.write(`${now()} ${line}\n`);
+  }
+
+  /** Observe the streams: the events whose type starts with `prefix`, as they are appended (State.on). */
+  on(prefix: string, observer: Observer): () => void {
+    return this.state.on(prefix, observer);
   }
 
 
@@ -171,7 +181,6 @@ export class Hub {
     this.requests.close();
     this.fence();
     await this.backends.close();
-    for (const session of this.live.values()) this.lifecycle.emit("session.closed", session.source(), { reason: "shutdown" });
     if (!this.failedStorage) this.state.close();
     fs.rmSync(this.paths.socket("acp"), { force: true });
     fs.rmSync(this.paths.socket("mcp"), { force: true });
@@ -418,7 +427,6 @@ export class Hub {
     for (const id of sessions) {
       const session = this.live.get(id);
       if (!session) continue;
-      this.lifecycle.emit("session.closed", session.source(), { reason: "purged" });
       this.live.delete(id);
       this.revokePublications(id);
     }
@@ -447,7 +455,6 @@ export class Hub {
 
   private track(session: LiveSession): LiveSession {
     this.live.set(session.id, session);
-    this.lifecycle.emit("session.opened", session.source(), { restored: !!session.rec.backendSessionId });
     return session;
   }
 

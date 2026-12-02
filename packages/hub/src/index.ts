@@ -9,6 +9,6 @@ export type { PluginProblem, PluginScope, PluginView } from "./plugins.ts";
 export { atomicWrite } from "@xsb/store";
 
 export { Hooks, isVeto } from "./hooks.ts";
-export { Lifecycle } from "./lifecycle.ts";
-export type { HubHooks, LifecycleEvent, LifecyclePoint } from "./lifecycle.ts";
+export type { HubHooks } from "./hub.ts";
 export type { KernelHooks } from "./kernel.ts";
+export type { Observed, Observer } from "./state.ts";

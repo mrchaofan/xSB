@@ -13,6 +13,7 @@ const projections = new Projections(streams, ".xsb3/projections", { onError });
 projections.register(projector);                     // 先注册，再投影
 projections.upcast("xsb.input.accepted", 1, toV2);   // 读取时把旧版事件逐级上抬
 projections.on("xsb.turn.", observe);                // 提交后按顺序分发
+projections.publish("sessions/s1", [event]);         // 只分发、不落盘（进程的事实），seq 为 0
 projections.append("sessions/s1", [{ type: "xsb.turn.started", data }]);  // 落盘、折叠、分发
 projections.remove("sessions/s1");                   // 删掉流、视图和快照
 projections.view("sessions/s1", projector);          // 首次使用时从快照加流尾重放

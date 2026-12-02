@@ -12,7 +12,8 @@
  *
  * Upcasters turn an event written at an older `v` into the current structure as it is read, so projectors and
  * subscribers only ever see current events. Subscribers get committed events in commit order; an event appended
- * from inside a subscriber is delivered after the current one has reached everyone.
+ * from inside a subscriber is delivered after the current one has reached everyone. `publish` hands subscribers
+ * events that are not stored, in the same order: facts of a running process that a restart would make false.
  *
  * A failing projector, upcaster, subscriber or snapshot write is reported to `onError` and does not stop the
  * others: by then the commit is durable, and one consumer's bug must not make a project unopenable.
@@ -120,6 +121,13 @@ export class Projections {
     for (const event of current) this.pending.push({ event, at });
     this.dispatch();
     return commit;
+  }
+
+  /** Hand `events` to the subscribers without storing them or folding them; their `seq` is 0. */
+  publish(stream: string, events: Event[]): void {
+    const at = { stream, seq: 0, ts: new Date().toISOString() };
+    for (const event of events) this.pending.push({ event, at });
+    this.dispatch();
   }
 
   /** Snapshot and drop the views of one stream, or of all. */

@@ -13,7 +13,7 @@
  * background list), feed (transcript, clients, composer controls).
  */
 import { Question, ConversationEvent, OriginExt, RunExt, TurnExt, InsertionTrace, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal } from "@xsb/protocol";
-import type { ContentBlock, DeliveredAs, DiscardReason, ElicitationResponse, ExecutionSource, FormElicitationRequest, McpServer, MessageDelivery, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, StopReason, ToolContextState, TurnWindow } from "@xsb/protocol";
+import type { BackendRun, ContentBlock, DeliveredAs, DiscardReason, ElicitationResponse, ExecutionSource, FormElicitationRequest, McpServer, MessageDelivery, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, StopReason, ToolContextState, TurnWindow } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import { BackgroundWork } from "./background.ts";
@@ -24,7 +24,6 @@ import { SessionFeed } from "./feed.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
 import type { About, SessionLedger } from "./kernel.ts";
-import { Lifecycle } from "./lifecycle.ts";
 import { conversationTitle, isXsbText } from "./prompts.ts";
 import { RunTracker } from "./runs.ts";
 import type { InsertionWindow } from "./runs.ts";
@@ -33,6 +32,11 @@ import { sessionStream } from "./state.ts";
 import { TRANSCRIPT, taskRecord } from "./transcript.ts";
 import type { Deferred } from "./util.ts";
 import { deferred, newId } from "./util.ts";
+
+export type SessionDecide = {
+  /** Policy for backend execution with no turn owner, before its start is appended; it never creates a turn or task. */
+  "acp.pre_unowned_run": { agentId: string; sessionId: string; run: BackendRun; action: "show" | "stop" };
+};
 
 type TurnRequest = {
   origin: OriginMeta;
@@ -133,7 +137,6 @@ export class LiveSession {
   clientMcp: McpServer[] = [];
   current?: Turn;
   readonly hub: Hub;
-  readonly lifecycle: Lifecycle;
   readonly feed: SessionFeed;
   readonly binding: BackendBinding;
   readonly context: ContextBudget;
@@ -151,7 +154,6 @@ export class LiveSession {
   constructor(hub: Hub, rec: SessionRec) {
     this.hub = hub;
     this.kernel = hub.kernel;
-    this.lifecycle = hub.lifecycle ?? new Lifecycle(hub.hooks);
     this.id = rec.id;
     this.agentId = rec.agentId;
     this.stream = sessionStream(rec.id);
@@ -183,6 +185,17 @@ export class LiveSession {
     this.hub.state.commit(this.stream, [{ type, data }]);
   }
 
+  /** Tell observers a fact of this process that the stream does not keep (`live.*`, docs/HUB-LIFECYCLE-HOOKS.md). */
+  signal(type: string, data: Record<string, unknown> = {}): void {
+    this.hub.state.publish(this.stream, { type, data });
+  }
+
+  /** Its current turn, or whether that accepts tools, may have changed: what tools are told (`toolContext`). */
+  toolsChanged(): void {
+    const { turnId, active } = this.toolContext();
+    this.signal("live.turn.changed", { turnId, active });
+  }
+
   /** The user sends a new message: suggestions and synchronous questions give way, and the first one titles the conversation. */
   prompted(prompt: ContentBlock[]): void {
     this.feed.clearSuggestions();
@@ -212,7 +225,7 @@ export class LiveSession {
   /** A backend session is being bound: nothing of the one before answers, asks or runs on here. */
   leaveBinding(): void {
     this.hub.requests.cancel(this, "binding");
-    this.background.close("rebound");
+    this.background.close();
     this.feed.resetSuggestions();
     this.forgetRuns();
   }
@@ -231,7 +244,7 @@ export class LiveSession {
     this.hub.requests.cancel(this, "binding");
     this.hub.revokePublications(this.id);
     this.feed.resetSuggestions();
-    this.binding.detach(reason, "disconnected");
+    this.binding.detach(reason);
     this.finishRun({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
     if (this.current?.started) this.end({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
   }
@@ -394,7 +407,6 @@ export class LiveSession {
     delete attributed._meta[InsertionTrace.key];
     if (run) attributed._meta[RunExt.key] = { ...run };
     else delete attributed._meta[RunExt.key];
-    this.hub.hooks.emit("acp.session_update", { agentId: this.agentId, sessionId: this.id, source: structuredClone(work?.source ?? this.source(run?.turnId ?? null)), update: attributed });
     if (!HUB_REPORTED.has(update.sessionUpdate)) this.feed.emit(attributed);
   }
 
@@ -449,7 +461,6 @@ export class LiveSession {
     if (!run) return;
     // A decision hook can synchronously close an execution before its start was announced.
     this.runs.announce();
-    this.background.endForeground(end.stopReason);
     this.runs.close(end, origin);
     if (this.current?.id === run.turnId) this.current.runEnd = end;
   }
@@ -575,7 +586,6 @@ export class LiveSession {
       recoveryAttempts: this.rec.contextRecovery?.messageId === first.messageId ? this.rec.contextRecovery.attempts : 0 };
     this.current = turn;
     this.note("xsb.turn.started", { turnId: turn.id, ...(first.origin.taskId && { taskId: first.origin.taskId }) });
-    this.lifecycle.emit("turn.started", this.source(), { taskId: first.origin.taskId });
     this.turnChanged();
     this.publishQueue();
     this.hub.agentChanged(this.agentId);
@@ -765,7 +775,6 @@ export class LiveSession {
   private end(end: TurnEnd): void {
     const turn = this.current;
     if (!turn) return;
-    const source = this.source(turn.id);
     if (end.failure && contextOverflow(end.failure) && this.canRecover(turn)) return void this.recover(turn, end.failure);
     if (this.runs.current?.turnId === turn.id) this.finishRun(end);
     if (!turn.stopped) for (const update of turn.refusalChunks ?? []) this.feed.emit(update);
@@ -790,7 +799,7 @@ export class LiveSession {
       this.binding.retire("failed", this.rec.backendSessionId);
     }
     this.context.persist();
-    this.report(turn, end, source, inserted, next.length > 0);
+    this.report(turn, end, inserted, next.length > 0);
     this.feed.showState("idle", end);
     turn.done.resolve(end);
     if (next.length && !this.hub.stopping) {
@@ -821,9 +830,8 @@ export class LiveSession {
   }
 
   /** While the hub stops, nothing is acknowledged: the next start settles the turn's input. */
-  private report(turn: Turn, end: TurnEnd, source: ExecutionSource, inserted: string[], continues: boolean): void {
-    const ended = () => this.lifecycle.emit("turn.ended", source, { stopReason: end.stopReason, failed: !!end.failure, ...(this.hub.stopping ? { shutdown: true } : {}) });
-    if (this.hub.stopping) return ended();
+  private report(turn: Turn, end: TurnEnd, inserted: string[], continues: boolean): void {
+    if (this.hub.stopping) return;
     const failure = end.failure ? errorMessage(end.failure) : undefined;
     if (failure) this.hub.log(`${this.agentId}/${this.id}: turn failed: ${failure}`);
     // The task of its latest input that has one.
@@ -834,7 +842,6 @@ export class LiveSession {
       this.note("xsb.turn.ended", { turnId: turn.id, stopReason: end.stopReason, ...(failure && { failure }) });
       this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
         () => taskRecord(this.hub.state.view(this.stream, TRANSCRIPT).records, taskId!));
-      this.hub.state.afterCommit(ended);
       this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
     });
   }
@@ -845,7 +852,7 @@ export class LiveSession {
     if (last && last.endedAt === undefined) last.endedAt = time;
     if (this.current) this.turnWindows.push({ id: this.current.id, startedAt: time });
     if (this.turnWindows.length > 128) this.turnWindows.shift();
-    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
+    this.toolsChanged();
   }
 
   /** Only an explicit refusal with no observed output/tools may replay. */
@@ -932,7 +939,7 @@ export class LiveSession {
     const turn = this.current;
     if (!turn || turn.stopped) return;
     turn.stopped = true;
-    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
+    this.toolsChanged();
     for (const input of turn.inputs.filter((i) => !i.in && !i.batch)) {
       this.removeInput(input);
       this.discard(input);

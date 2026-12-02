@@ -1,47 +1,36 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { Hooks } from "../src/hooks.ts";
-import { Lifecycle } from "../src/lifecycle.ts";
+import { Paths } from "../src/paths.ts";
 import { skillPrompt } from "../src/prompt-capabilities.ts";
 import { airSuggestions } from "../src/air-compat.ts";
-import type { HubHooks } from "../src/lifecycle.ts";
+import { State, sessionStream } from "../src/state.ts";
+import type { Observed } from "../src/state.ts";
+import { register } from "./fixtures.ts";
 
-function hooks(): HubHooks { return new Hooks({ log() {}, vetoed() {}, deadLetter() {} }); }
-test("lifecycle captures immutable causality and dispatch does not await background observers", async () => {
-  const h = hooks(), lifecycle = new Lifecycle(h);
-  let release!: () => void;
-  const pending = new Promise<void>(resolve => release = resolve);
-  const source = { agentId: "a", sessionId: "s", turnId: "old" };
-  let completed = false, observed: any;
-  h.on("turn.ended", async event => { observed = event; await pending; completed = true; });
-  lifecycle.emit("turn.ended", source, { status: "completed" });
-  source.turnId = "new";
-  await h.settled();
-  assert.equal(observed.source.turnId, "old");
-  assert.equal(completed, false);
-  assert.throws(() => { observed.source.turnId = "spoofed"; }, TypeError);
-  const barrier = h.completed(); release(); await barrier;
-  assert.equal(completed, true);
+test("observers get a transaction's events as it commits, and a live event after them, unstored", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-observe-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const state = new State(new Paths(dir));
+  register(state, { agentId: "a", sessionId: "s" }, dir);
+  const stream = sessionStream("s"), seen: Observed[] = [], titles: (string | undefined)[] = [];
+  state.on("", observed => { seen.push(observed); titles.push(state.session("s")!.title); });
+  const before = state.streams.seq(stream);
+  state.atomic(() => {
+    state.commit(stream, [{ type: "xsb.title.set", data: { title: "first" } }]);
+    state.publish(stream, { type: "live.turn.changed", data: { turnId: "t", active: true } });
+    assert.deepEqual(seen, [], "nothing is told before the commit");
+    state.commit(stream, [{ type: "xsb.title.set", data: { title: "second" } }]);
+  });
+  assert.deepEqual(seen.map(o => [o.event.type, o.stream, o.seq]), [
+    ["xsb.title.set", stream, before + 1], ["xsb.title.set", stream, before + 1], ["live.turn.changed", stream, 0]]);
+  assert.deepEqual(titles, ["second", "second", "second"], "the views hold the whole commit when observers are told");
+  assert.equal(state.streams.seq(stream), before + 1, "the live event is not stored");
 });
-test("steps may complete after their turn and emit one end with the original source", async () => {
-  const h = hooks(), lifecycle = new Lifecycle(h), ends: any[] = [];
-  h.on("step.ended", event => { ends.push(event); });
-  const source = { agentId: "a", sessionId: "s", turnId: "old", contextEpoch: 1 };
-  const step = lifecycle.step(source, "job:1");
-  lifecycle.emit("turn.ended", source);
-  source.turnId = "new"; source.contextEpoch = 2;
-  step.end({ status: "completed" }); step.end({ status: "failed" }); await h.settled();
-  assert.equal(ends.length, 1);
-  assert.equal(ends[0].source.turnId, "old");
-  assert.equal(ends[0].source.contextEpoch, 1);
-  assert.equal(ends[0].source.stepId, "job:1");
-});
-test("observers with effects can opt out of automatic retries", async () => {
-  const h = hooks(); let calls = 0;
-  h.on("turn.started", async () => { calls++; throw new Error("failed effect"); }, { retries: 0 });
-  new Lifecycle(h).emit("turn.started", { agentId: "a", sessionId: "s", turnId: "t" });
-  await h.completed(); assert.equal(calls, 1);
-});
+
 test("native skill references precede context without changing context contents", () => {
   const context = { type: "text", text: "constant context" }, skill = { type: "skill", name: "pdf" };
   assert.deepEqual(skillPrompt([context, skill], { skill: true }), [skill, context]);
@@ -55,7 +44,7 @@ test("AIR-only suggestions normalize into standard prompts and withdrawals stay 
 });
 
 test("an asynchronous decision cannot accidentally authorize a state transition", async () => {
-  const h = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
+  const h = new Hooks<any>({ vetoed() {} });
   h.decider("create", async (value: unknown) => value);
   assert.match(h.decide("create", { allowed: true }).veto, /must be synchronous/);
   await Promise.resolve();

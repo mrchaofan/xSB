@@ -60,12 +60,11 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `session.ts` | 一个会话的回合引擎：排队、turn 状态机、插话、用户停止，后端输出与请求归属哪个 turn；向台账报告输入的去向。不区分后端 |
 | `binding.ts` | 会话的后端绑定：恢复或新建后端会话、交接、模型设置、原生压缩，撤销与释放 |
 | `budget.ts` | 会话的上下文容量：用量与估算、续接阈值、提示预算与超长输入落盘、请求前缀（常驻指令、提示、交接） |
-| `runs.ts` / `background.ts` | 后端的 run（开始、认领、结束、插入窗口）；工具调用、终端与后台列表的来源和步骤 |
+| `runs.ts` / `background.ts` | 后端的 run（开始、认领、结束、插入窗口）；工具调用、终端与后台列表的来源 |
 | `feed.ts` / `composer.ts` | 会话写进对话记录、推给客户端的内容（含用户输入的待送达、已送达、已丢弃）；输入框显示的设置、命令、建议与后台工作 |
 | `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt` / `steer` / `cancel` / 每个 Agent 至多一个进程的进程池 |
-| `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账，以及挂载一切横切行为的 Hooks（[KERNEL.md](KERNEL.md)） |
+| `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账（[KERNEL.md](KERNEL.md)）；裁决点的引擎（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)），观察即订阅事件流（`Hub.on`） |
 | `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
-| `lifecycle.ts` / `audit.ts` | 会话的钩子点与生命周期事件（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)）；审计 |
 | `requests.ts` | 把后端的权限请求、表单和 URL 交互转给人 |
 | `prompts.ts` | Hub 对模型说的所有文字 |
 | `state.ts` / `projectors.ts` | 事件流与投影：一次提交一个流、事务内的簿记视图、跨会话的任务/收件箱/台账表 / 簿记投影（智能体、会话登记、会话记录、任务、收件箱、台账） |
@@ -276,7 +275,7 @@ turn、插话和停止的规范见 [turn 生命周期契约](TURN-LIFECYCLE.md)�
   blobs/<sha256>                    图片、超长输入、交接原文；事件里只放哈希
   agents/<id>/instructions.md       这个 Agent 是谁、怎么工作（可手改）
   desktop/outbox.json               桌面客户端按 messageId 保存的发件箱
-  run/                              锁、pid、socket、日志、audit.jsonl（审计：只写不读）
+  run/                              锁、pid、socket、日志、audit.jsonl（否决的审计：只写不读）
 ```
 
 - **一次提交是一行**：一行里可以有多个事件，一次 write 加 fsync；崩溃留下的半行在下次打开时截掉，等于没发生。原子性靠单行，没有 WAL。命令在 `State.atomic` 里攒下事件，结束时每个流提交一次；事务内，台账、任务、收件箱、会话记录这些簿记投影已经反映本事务说过的事件。

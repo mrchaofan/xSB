@@ -47,8 +47,6 @@ export class SessionFeed {
   /** Record, and show, where what the model sees of this session starts anew. */
   boundary(boundary: Boundary, compactionId?: string): void {
     this.record({ type: "xsb.context.boundary", data: { boundary, ...(compactionId && { compactionId }) } });
-    // A compaction keeps the backend session and its summary.
-    if (boundary.kind !== "compacted") this.session.hub.hooks.emit("acp.session_renewed", { agentId: this.session.agentId, sessionId: this.session.id });
   }
 
   /** The state of the session's work as clients see it: the hub's turns, not the backend's runs. Not recorded. */

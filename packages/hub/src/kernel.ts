@@ -1,10 +1,11 @@
 /**
- * The kernel: the user's tasks, the inboxes, the ledger, and the hooks on them. It knows nothing of ACP, sessions,
+ * The kernel: the user's tasks, the inboxes, the ledger, and the decisions on them. It knows nothing of ACP, sessions,
  * backends or clients, and never calls back. Delivery brings what the user does (`accept`, `stopSession`, `stop`,
  * `restart`); a session reports through `SessionLedger` what its backend did with the inputs and how its turn ended.
  *
  * A session has at most one open task of the user's: what the user says while none is open opens one, until it ends
  * more of it. It ends with the turn that runs it (`turnEnded`) or when stopped; every end goes through `end`.
+ * What it does is told by its events (`xsb.task.*`, `xsb.inbox.*`, `xsb.ledger.marked`), to whoever observes them.
  */
 import { isTerminal, textOf } from "@xsb/protocol";
 import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerState, Origin, Principal, StopReason, Task, TaskStatus } from "@xsb/protocol";
@@ -27,16 +28,7 @@ export type KernelDecide = {
   "message.pre_submit": Submission;
 };
 
-export type KernelObserve = {
-  "task.created": Task;
-  /** It reached its executor: the backend was given it. */
-  "task.started": Task;
-  "task.changed": Task;
-  "task.ended": { task: Task; was: TaskStatus };
-  "message.ledger": LedgerEntry;
-};
-
-export type KernelHooks = Hooks<KernelDecide, KernelObserve>;
+export type KernelHooks = Hooks<KernelDecide>;
 
 export type About = Omit<LedgerEntry, "messageId" | "state" | "ts">;
 
@@ -87,7 +79,6 @@ export class Kernel {
       const task = open ?? newTask(to, prompt);
       const item: MailItem = { id: messageId, to, from: { kind: "user" }, kind: open ? "message" : "task", taskId: task.id, prompt, ts: now() };
       this.state.commit(sessionStream(to.sessionId), [...(open ? [] : [{ type: "xsb.task.created", data: { task } }]), { type: "xsb.inbox.added", data: { item } }]);
-      if (!open) this.state.afterCommit(() => { this.hooks.emit("task.created", task); this.hooks.emit("task.changed", task); });
       const delivered = this.hooks.decide("message.pre_deliver", { to, from: item.from, item });
       if (isVeto(delivered)) return this.reject(item, delivered);
       this.mark(messageId, "submitted", aboutOf(item));
@@ -197,8 +188,6 @@ export class Kernel {
         const task = about.taskId ? this.state.tasks.get(about.taskId) : undefined;
         if (task?.status !== "queued") continue;
         this.state.commit(sessionStream(task.to.sessionId), [{ type: "xsb.task.started", data: { taskId: task.id, at: now() } }]);
-        const running = { ...this.state.tasks.get(task.id)! };
-        this.state.afterCommit(() => { this.hooks.emit("task.changed", running); this.hooks.emit("task.started", running); });
       }
     });
   }
@@ -262,7 +251,6 @@ export class Kernel {
 
   private put(entry: LedgerEntry): void {
     this.state.commit(sessionStream(entry.sessionId), [{ type: "xsb.ledger.marked", data: { entry } }]);
-    this.state.afterCommit(() => this.hooks.emit("message.ledger", entry));
   }
 
   private ack(ids: string[]): void {
@@ -298,11 +286,6 @@ export class Kernel {
 
   private end(task: Task, status: TaskStatus, reason: EndReason, stopper: Principal, result: string): void {
     this.state.commit(sessionStream(task.to.sessionId), [{ type: "xsb.task.ended", data: { taskId: task.id, status, reason, stopper, result, at: now() } }]);
-    const ended = { ...this.state.tasks.get(task.id)! };
-    this.state.afterCommit(() => {
-      this.hooks.emit("task.changed", ended);
-      this.hooks.emit("task.ended", { task: ended, was: task.status });
-    });
   }
 }
 

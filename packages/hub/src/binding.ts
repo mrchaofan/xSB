@@ -92,7 +92,6 @@ export class BackendBinding {
     this.backend = backend;
     session.note("xsb.backend.bound", { backendSessionId: prior, backend: agent.backend, workspace: agent.workspace, resumed: true });
     session.context.bound(true);
-    session.lifecycle.emit("session.bound", session.source(), { resumed: true });
     session.feed.controlsChanged();
     // A resumed adapter without systemPrompt must also receive updated lifecycle/role instructions.
     if (!backend.caps.systemPrompt) session.context.instruct(instructions);
@@ -123,7 +122,6 @@ export class BackendBinding {
     this.backend = backend;
     session.feed.dropPlans();
     context.bound(false);
-    session.lifecycle.emit("session.bound", session.source(), { resumed: false });
     if (renewal && checkpoint !== undefined) {
       context.invalidate();
       // The handoff is made before the boundary is written: what it tells is what precedes the boundary.
@@ -235,11 +233,11 @@ export class BackendBinding {
     }
   }
 
-  /** The binding is over: what the process ran, now unreachable, ends (`stepsEnd`). */
-  detach(reason: string, stepsEnd: string): void {
-    if (this.backend) this.session.lifecycle.emit("session.unbound", this.session.source(), { reason });
+  /** The binding is over: what the process ran is now unreachable. The backend session stays, to be resumed. */
+  detach(reason: string): void {
+    if (this.backend) this.session.signal("live.backend.detached", { reason });
     this.backend = undefined;
-    this.session.background.close(stepsEnd);
+    this.session.background.close();
     this.session.feed.controlsChanged();
   }
 
@@ -251,7 +249,7 @@ export class BackendBinding {
     if (sessionId) this.backend?.close?.(sessionId);
     this.session.hub.rotateBridge(this.session);
     this.session.hub.backends.stop(this.session.agentId);
-    this.detach(reason, "backend_closed");
+    this.detach(reason);
   }
 
   /** Let go of the backend session too: the model's context goes with it; `renew` says how the next turn continues. */

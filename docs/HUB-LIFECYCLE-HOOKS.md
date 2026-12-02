@@ -1,68 +1,78 @@
 # Hub 生命周期、事件与 ACP v2 能力
 
-## 审查与边界
+## 概念
 
-现有 `Hooks.decide` 在提交前同步决定，异常即否决；运行时也拒绝异步 decision handler，防止 Promise 被误当授权。`observe` 在提交后异步分发，不能参与授权，也不能延长模型 turn。保留这两个入口。原有 `settled()` 只保证事件已分发，不保证异步观察者完成；增加独立 `completed()`，仅用于测试或显式清理。观察者应幂等；有外部副作用的观察者可关闭自动重试。
+session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后端 running 到 idle 的执行窗口；工具调用是后端在某个 run 里做的一步。不能从文本或模型内部推理推断工具调用。无主 run 仍是回合外执行，不因此创建 turn。
 
-session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后端 running 到 idle 的执行窗口；step 是可观察的工具调用。不能从文本或模型内部推理推断 step。无主 run 仍是回合外执行，不因此创建 turn。
+## 钩子
 
-## API 与事件
+钩子是给扩展的接口，由中枢作为库提供，没有生产注册方也保留。只有两种：
 
-`Lifecycle` 统一构造不可变事件，提供 session opened/bound/unbound/closed/background_changed、turn started/ended、step started/ended。事件包含独立 eventId、时间、source（agentId、sessionId、backendSessionId、contextEpoch、turnId、可选 stepId）和 data。null turnId 明确表示无 turn 来源。生命周期观察事件不作为持久消息自动重放。`acp.*` 钩子保留为传输及既有消费者入口，不另建调度器。
+| 种类 | 接口 | 时机 | 能做什么 |
+| - | - | - | - |
+| 裁决 | `hub.hooks.decider(点, handler)` | 追加事件之前，同步 | 改写载荷、否决；抛错即否决（fail-closed） |
+| 观察 | `hub.on(事件类型前缀, handler)` | 事件追加进流之后，同步，在 `append` 返回之前 | 只读；不能否决，也不能延长 turn |
 
-钩子点分两处定义：内核的点在 [kernel.ts](../packages/hub/src/kernel.ts)（`KernelDecide` / `KernelObserve`，只涉及任务与消息），会话的点在 [lifecycle.ts](../packages/hub/src/lifecycle.ts)（`SessionDecide` / `SessionObserve`，涉及 ACP 与生命周期）。二者合成 `HubHooks`（`Hub.hooks`），同一个引擎、同一份审计。
+存储模型见 [STORAGE.md](STORAGE.md)：命令先过裁决点，再追加事件，投影折叠，最后分发给观察者。
 
-## 钩子清单与触发时机
+### 观察：订阅事件流
 
-所有钩子都是给扩展的接口，没有处理者也保留。裁决点同步执行，在所述状态变化提交之前；处理者可改写载荷，否决或抛错即否决（fail-closed）。观察点在变化提交之后异步分发，不能否决。
+`hub.on(prefix, handler)` 订阅类型以 `prefix` 开头的事件（`""` 即全部），返回退订函数。handler 收到 `{ event, stream, seq, ts }`：`event` 是当前结构的事件（已上抬），`stream` 是 `project` 或 `sessions/<sid>`，`seq` 和 `ts` 是这次提交的。底层是 `Projections.on`（`@xsb/store`）。
+
+- **同步分发**：每次提交落盘、投影折叠之后，在 `append` 内部按提交顺序逐个分发。handler 读到的视图（`hub.state`）已经包含整个提交。handler 里再追加的事件，等当前事件分发给所有人之后再分发。
+- **事务**：`State.atomic` 里说过的事件在事务结束时提交，观察者在此之前什么也收不到；一个事务写两个流时（附录 C），会话流先于 project 流分发。
+- **出错隔离**：handler 抛错或返回的 Promise 被拒绝，只记日志；提交照常有效，其他观察者照常收到。不重试：要重试的观察者自己做，并自己保证幂等。
+- **耗时工作自己推迟**：分发在写入路径上。中枢自己的订阅者：向客户端推送任务和台账（一次套接字写）；归档刷新（`refreshSoon`，已在微任务里做）；工具服务换新（`setImmediate`）。
+
+事件类型和 `data` 见 [STORAGE.md 附录 A](STORAGE.md#附录-a事件类型)。原来单独定义的观察点都并入了事件流：
+
+| 原观察点 | 现在订阅 | 说明 |
+| - | - | - |
+| `task.created` / `task.started` / `task.ended` | `xsb.task.created` / `xsb.task.started` / `xsb.task.ended` | 完整任务从 `hub.state.tasks` 读，分发时已是提交后的状态 |
+| `task.changed` | `xsb.task.` | 前缀订阅即“任务的每次变化” |
+| `message.ledger` | `xsb.ledger.marked` | `data.entry` 即台账条目 |
+| `turn.started` / `turn.ended` | `xsb.turn.started` / `xsb.turn.ended` | 中枢停止中被切断的 turn 不记 `xsb.turn.ended`，也就不再通知；重启结算见 `xsb.task.ended`、`xsb.ledger.marked` |
+| `session.opened` / `session.closed` | `xsb.session.created` / `xsb.session.deleted`（project 流） | 中枢启动时恢复的会话和关闭中枢不再通知：扩展在中枢构造后注册，直接读 `hub.state.sessions` |
+| `session.bound` | `xsb.backend.bound` | 每次新建或恢复后端会话都写，`resumed` 区分 |
+| `acp.session_update` | `acp.update` | 记录下来的后端更新，`_meta["dev.xsb/run"]` 是中枢归属的 run。中枢自己记的（用户消息回显、`state_update`）对应 `xsb.input.*`、`xsb.run.*` |
+| `acp.run_started` / `acp.run_ended` | `xsb.run.started` / `xsb.run.ended` | 插入回执认领无主 run 时以新的 `turnId` 再写一次 `xsb.run.started` |
+| `acp.session_renewed` | `xsb.context.boundary`（`boundary.kind` 不是 `compacted`） | 模型持有的内容没了 |
+| `step.started` / `step.ended` | `acp.update` 的 `tool_call` / `tool_call_update`，`xsb.run.ended`，`live.backend.detached`，`live.background.changed` | 工具调用的开始与结局本来就在流里，带所属 run 与 turn；随 idle 结束的前台工具调用即 `xsb.run.ended`，随进程结束的即 `live.backend.detached`，离开后台列表即 `live.background.changed` |
+
+### 非持久事件 `live.*`
+
+下面三种是运行中进程的事实，中枢重启后就不成立，不写进流；它们也经 `hub.on` 分发，`seq` 为 0，在引起它们的那次提交之后分发（`State.publish`）。
+
+| 类型 | data | 何时 | 为什么不落盘 |
+| - | - | - | - |
+| `live.turn.changed` | `turnId`、`active` | 会话的当前 turn 或是否接受工具可能变了：turn 开始、结束、开始恢复，run 开始、认领、结束，用户停止 | 工具上下文（`LiveSession.toolContext`，经 `ToolContext.changed` 推给工具服务）是内存状态；用户停止和开始恢复本身不是 turn 事件 |
+| `live.background.changed` | `items`：后端的后台列表，每项带来源（`source.turnId`） | 后端报告的后台列表变化 | 列表属于后端进程，进程结束即清空 |
+| `live.backend.detached` | `reason` | 后端进程退出或断开（`onBackendGone`），或中枢主动关闭进程（`BackendBinding.retire`：上下文换新、清空、turn 失败、停止超时） | 后端会话仍在、可以恢复；放开后端会话另有 `xsb.backend.released` |
 
 ### 裁决点
 
+裁决点同步执行，在所述事件追加之前；处理者可改写载荷，否决或抛错即否决，返回 Promise 也算否决。否决记入 `run/audit.jsonl`。
+
 | 点 | 何时触发 | 载荷 | 否决的后果 |
 | - | - | - | - |
-| `task.pre_stop` | 任务将被停止之前：用户停止会话（`Kernel.stopSession`，只问该会话未结束的那个任务）；`Kernel.stop`：会话不在时取消任务、取消开任务的排队输入，以及中枢让任务失败（拒收、turn 失败、插入未确认） | `{ task, stopper }` | 任务保持原状；用户停止整体不生效，会话照常工作。重启结算不问 |
-| `task.pre_complete` | turn 以 `end_turn` 结束、任务在运行且没有输入延续到下一轮时 | `{ task, result, verdict: "complete" }`；可改 `result`，或改 `verdict: "fail"` 并给 `why` | 任务不完结，保持运行，下一句话仍并入它 |
-| `message.pre_deliver` | 用户的话被接受时（`Kernel.accept`）：消息已进收件箱、它开的任务已建，台账尚未记录 | `{ to, from, item }`（`item.kind`、`item.taskId` 表明是开任务还是并入） | 拒收：台账 `discarded_unseen`，离开收件箱，它开的任务以 `error` 结束，客户端的 prompt 以错误应答 |
+| `task.pre_stop` | 任务将被停止、`xsb.task.ended` 追加之前：用户停止会话（`Kernel.stopSession`，只问该会话未结束的那个任务）；`Kernel.stop`：会话不在时取消任务、取消开任务的排队输入，以及中枢让任务失败（拒收、turn 失败、插入未确认） | `{ task, stopper }` | 任务保持原状；用户停止整体不生效，会话照常工作。重启结算不问 |
+| `task.pre_complete` | turn 以 `end_turn` 结束、任务在运行且没有输入延续到下一轮时；与 `xsb.turn.ended` 同一事务，提交之前 | `{ task, result, verdict: "complete" }`；可改 `result`，或改 `verdict: "fail"` 并给 `why` | 任务不完结，保持运行，下一句话仍并入它 |
+| `message.pre_deliver` | 用户的话被接受时（`Kernel.accept`）：事务里已说了 `xsb.task.created`（开任务时）和 `xsb.inbox.added`，尚未提交，台账尚未记录 | `{ to, from, item }`（`item.kind`、`item.taskId` 表明是开任务还是并入） | 拒收：同一次提交里台账 `discarded_unseen`、离开收件箱、它开的任务以 `error` 结束；客户端的 prompt 以错误应答 |
 | `message.pre_submit` | 紧接 `message.pre_deliver` 之后，生成交给会话的内容；上下文恢复后重新交出输入之前再问一次 | `{ to, from, item, prompt }`；可改写 `prompt`（收件箱与对话记录保留原文） | 同上拒收；恢复时该输入从 turn 中丢弃 |
-| `acp.pre_unowned_run` | 后端报 `running`，而这段执行不属于任何 turn（无主 run） | `{ agentId, sessionId, run, action: "show" }`；可改 `action: "stop"` | 与 `stop` 相同：请求后端取消这段执行。不创建 turn 或任务 |
-
-### 观察点
-
-| 点 | 何时触发 | 载荷 |
-| - | - | - |
-| `task.created` | 用户的话开了新任务，接受事务提交后 | `Task`（`queued`） |
-| `task.started` | 任务的输入写入后端之前（`Kernel.given`），任务转为 `running` | `Task` |
-| `task.ended` | 任务结束（完结、失败、停止、中断），统一收口 `Kernel.end` 提交后 | `{ task, was }`：结束后的任务与之前的状态 |
-| `task.changed` | 以上三者每一次，供显示用（`tasks/update`） | `Task` |
-| `message.ledger` | 台账的每次变化：接受（`submitted`）、写入后端前（`offered`）、-32800（清除 `offered`）、插入回执、turn 结束（`inserted_unprocessed`）、撤回与拒收、重启结算 | `LedgerEntry`：`state`、`discardReason`、`taskId`、`offered` 等 |
-| `session.opened` / `session.closed` | 会话登记时 / 中枢关闭或清理删除的会话时 | `LifecycleEvent`，data：`{ restored }` / `{ reason }` |
-| `session.bound` | 后端会话绑定成功（恢复或新建） | data：`{ resumed }` |
-| `session.unbound` | 后端绑定结束：进程退出或断开（`onBackendGone`），或中枢主动关闭进程（`BackendBinding.retire`：上下文换新、清空、turn 失败、恢复上下文、停止超时） | data：`{ reason }` |
-| `session.background_changed` | 后端的后台列表变化 | data：`{ items }`，每项带来源 |
-| `turn.started` | turn 建立时（绑定后端之前） | source 带新 turnId；data：`{ taskId }`，开这一轮的输入所属任务 |
-| `turn.ended` | turn 结束、其结局（台账与任务）提交之后；中枢关闭中则不提交，直接发出 | data：`{ stopReason, failed, shutdown? }` |
-| `step.started` / `step.ended` | 工具调用出现 / 完成、失败、取消，或随 idle、换绑、断开关闭 | data：标题 / 结局 |
-| `acp.session_update` | 后端的每条更新，归属判定之后 | `{ agentId, sessionId, source, update }` |
-| `acp.run_started` | 后端开始一段执行；插入回执认领无主 run 时以新的 turnId 再发一次 | `{ agentId, sessionId, run }` |
-| `acp.run_ended` | 一段执行结束（idle，或换绑、清空、恢复、断开时强制结束） | `{ agentId, sessionId, run, stopReason, origin? }` |
-| `acp.turn_changed` | 会话的工具上下文（当前 turn、是否接受工具）可能变化：turn 开始、结束、开始恢复，run 开始、认领、结束，用户停止提交 | `{ agentId, sessionId }`，读 `LiveSession.toolContext()` 取当前值 |
-| `acp.session_renewed` | 后端会话被替换（上下文换新、换后端、恢复失败）或被清空：模型持有的内容没了。原生压缩不算 | `{ agentId, sessionId }` |
+| `acp.pre_unowned_run` | 后端报 `running`，而这段执行不属于任何 turn（无主 run），`xsb.run.started` 追加之前 | `{ agentId, sessionId, run, action: "show" }`；可改 `action: "stop"` | 与 `stop` 相同：请求后端取消这段执行。`xsb.run.started` 照写（执行确实开始了），不创建 turn 或任务 |
 
 ### 审查结论
 
-- **合并**：`acp.turn_ended` 与 `turn.ended` 是同一时刻的同一件事，删去前者；载荷并入 `turn.ended` 的 data（`stopReason`、`failed`）。中枢关闭中的 turn 结束原来只发 `turn.ended`，现在两种情形都只发这一个。
-- **合并**：`message.insertion_receipt`、`message.discarded`、`message.withdrawn` 都是 `message.ledger` 上同一次状态变化的另一种说法（回执即 `inserted` / `discarded_unseen` / `insertion_uncertain`，丢弃与撤回即 `discarded_unseen`），删去，统一由 `message.ledger` 报告。原来 `-32800` 清除 `offered` 不发事件，现在也发。
-- **删除**：`message.routed` 是内核通知 Delivery 去投递的内部事件，现在 Delivery 直接调用；投递与否由 `message.pre_deliver` 裁决。该裁决不再选择 `turn` / `interject` 去向：并入运行中的 turn 还是自成一轮由会话状态决定，内核不知道 turn。
-- **调整时机**：`session.unbound` 原来只在后端进程退出时发，中枢主动关闭进程（`BackendBinding.retire`）时漏发；现在都发并带原因。`acp.turn_changed` 原来在用户停止提交之前发，现在在提交之后、turn 真正标记为停止时发。`turn.started` 的载荷由 `taskIds` 数组改为单个 `taskId`。
-- **保留**：`task.changed` 与 `task.created` / `task.started` / `task.ended` 有重叠，前者是给显示用的全量流，后三者是扩展挂接的生命周期节点（`task.ended` 还带结束前的状态）；`acp.session_renewed` 与 `session.bound` 不同时：前者在上下文边界写入时（清空时下一次绑定前就发），后者在后端会话绑定成功时。
-- **默认处理者**：内核不再为 `acp.pre_unowned_run`、`message.pre_deliver` 注册默认处理者；没有处理者时载荷原样通过，即默认行为。
-- **请求不设钩子点，也不由观察点驱动**：授权、表单、URL 交互（`requests.ts`）的撤销必须同步生效，观察点是提交后异步分发的，不能用来撤销，所以由会话在状态变化处直接调用 `Requests.cancel`，与相应观察点同一时刻：turn 建立时撤销旧 turn 的请求，先于 `turn.started`；turn 结束时撤销本轮请求（正常结束保留异步问题），先于 `turn.ended`；用户停止撤销本轮请求，先于 `acp.turn_changed`；换绑（`bind`，先于 `session.bound`）、进程退出（先于 `session.unbound`）、中枢关闭进程（`retireBackend` → `rotateBridge`，紧随 `session.unbound`）撤销该绑定的全部请求。前后顺序只在同一同步段内不同，观察者总是看到撤销之后的状态，无需调整。请求的打开与结算只通过 `agentChanged` 刷新客户端看到的状态（等你回答、后台提问、归档可否），不是扩展接口，不另加钩子点。
-
-`source()` 在调用当下捕获来源；观察者收到的是当时的快照。step 结束、后台结果、URL 交互完成均不能重新激活来源 turn。
+- **裁决点全部保留，时机不变**。事件化之后它们仍在“追加之前”：内核的三个点都在 `State.atomic` 里、事件提交之前；`acp.pre_unowned_run` 在 `xsb.run.started` 之前。
+- **`message.pre_deliver` 的时机仍合理**：它看到的任务和收件箱是事务里已说、未提交的视图，处理者可以读 `hub.state.tasks` 拿到新任务。否决时，开任务、拒收、任务结束合成一次提交，观察者看到的是同一个 `seq` 上的“建了又拒”，不会先收到一个之后才失败的任务。
+- **`task.pre_complete` 的载荷不变**：`result` 来自 `transcript` 投影，此时 turn 的输出已提交。
+- **`acp.pre_unowned_run` 不能阻止记录**：执行已经在后端开始，记录 `xsb.run.started` 是事实；`stop` 只决定是否取消它。载荷里的 `run` 是副本，改它不影响记录。
+- **请求不设钩子点，也不由观察驱动**：授权、表单、URL 交互（`requests.ts`）的撤销必须在状态变化的同一同步段里生效，所以由会话在状态变化处直接调用 `Requests.cancel`：turn 建立时撤销旧 turn 的请求，先于 `xsb.turn.started`；turn 结束时撤销本轮请求（正常结束保留异步问题），先于 `xsb.turn.ended`；用户停止撤销本轮请求，先于 `live.turn.changed`；换绑（先于 `xsb.backend.bound`）、进程退出和中枢关闭进程（`BackendBinding.retire` → `rotateBridge`）撤销该绑定的全部请求，都先于 `live.backend.detached`。观察者总是看到撤销之后的状态。请求的打开与结算只通过 `agentChanged` 刷新客户端看到的状态，不是扩展接口。
+- **审计**：`run/audit.jsonl` 只记否决。原来还抄一份任务、台账、turn 结束和上下文换新，现在这些都在流里，删去。
 
 后端原生的后台工作可以在 turn 结束后继续或完成；它不属于任何 turn，不能取得新 turn。事件关联是因果信息，不是权限或取消边。用户停止经 `session/cancel` 只结束前台工作，后端进程和后台工作保留。
 
-ACP tool_call 按 backend binding + toolCallId 关联 step。授权与表单请求按 toolCallId 所在 run 的 turn 归属：该 turn 已结束或被停止时直接取消；列入后台的工作和无主 run 的请求归后端绑定，可跨 turn 回答。idle 关闭未结束的前台 step；标准 state_update.background 独立维护后台 step，terminal_update/output_chunk 保留原来源并映射到工具详情，其迟到状态按首次工具调用的来源归属，不新建 turn。断开关闭所有 step。已知工具的迟到 tool_call_update 可以更新原记录，不能开启新 step 或获得新 turn 权限。session 绑定改变时清理能力缓存并隔离旧响应。
+ACP tool_call 按 backend binding + toolCallId 关联所属 run。授权与表单请求按 toolCallId 所在 run 的 turn 归属：该 turn 已结束或被停止时直接取消；列入后台的工作和无主 run 的请求归后端绑定，可跨 turn 回答。标准 state_update.background 独立维护后台列表，terminal_update/output_chunk 保留原来源并映射到工具详情，其迟到状态按首次工具调用的来源归属，不新建 turn。已知工具的迟到 tool_call_update 可以更新原记录，不能获得新 turn 权限。session 绑定改变时清理能力缓存并隔离旧响应。
 
 ## ACP 能力接入
 
@@ -75,7 +85,7 @@ ACP tool_call 按 backend binding + toolCallId 关联 step。授权与表单请�
 
 ## 验证
 
-验证事件来源不可变、turn 结束不等待观察者、旧 turn 迟到的授权与表单请求被取消、停止保留后端进程、迟到回执不控制新 turn，以及 URL 请求取消/完成/连接关闭、能力协商、建议失效和 skill 排序。保留 turns、stop、kernel 与 ACP 端到端不变量测试。
+验证观察者在提交后、`append` 返回前收到事件且视图已含整个提交、出错的观察者不影响写入和其他观察者、`live.*` 事件在引起它的提交之后且不落盘（lifecycle、kernel 测试）；旧 turn 迟到的授权与表单请求被取消、停止保留后端进程、迟到回执不控制新 turn、后台工具调用按原 turn 归属，以及 URL 请求取消/完成/连接关闭、能力协商、建议失效和 skill 排序。保留 turns、stop、kernel 与 ACP 端到端不变量测试。
 
 ## AIR 替代评估（Claude ACP 0.112.0 / Codex ACP 2.12.0）
 

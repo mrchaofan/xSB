@@ -47,10 +47,8 @@ export class RunTracker {
     const run = this.current!;
     if (this.announced?.id === run.id && this.announced.turnId === run.turnId) return;
     this.announced = { ...run };
-    const at = { agentId: this.session.agentId, sessionId: this.session.id };
     this.session.feed.record({ type: "xsb.run.started", data: { run: { ...run, state: "running" } } });
-    this.session.hub.hooks.emit("acp.run_started", { ...at, run: { ...run } });
-    this.session.hub.hooks.emit("acp.turn_changed", at);
+    this.session.toolsChanged();
   }
 
   close(end: TurnEnd, origin?: unknown): void {
@@ -60,10 +58,8 @@ export class RunTracker {
     this.window = {};
     const by = origin !== undefined ? { origin } : {};
     this.last = { ...run, state: "idle", stopReason: end.stopReason, ...by };
-    const at = { agentId: this.session.agentId, sessionId: this.session.id };
     this.session.feed.record({ type: "xsb.run.ended", data: { run: { ...this.last } } });
-    this.session.hub.hooks.emit("acp.run_ended", { ...at, run: { ...run }, stopReason: end.stopReason, ...by });
-    this.session.hub.hooks.emit("acp.turn_changed", at);
+    this.session.toolsChanged();
   }
 
   /** A new backend session: nothing of the runs of the one before is followed. */

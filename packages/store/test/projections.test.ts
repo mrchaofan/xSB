@@ -142,7 +142,7 @@ function open(root: string, options: { version?: number; calls?: { n: number }; 
 // throws is reported and does not stop the write or the others. A failing projector is isolated the same way.
 {
   const root = path.join(dir, "subscribers");
-  const { projections, errors } = open(root);
+  const { streams, projections, errors } = open(root);
   const log: string[] = [];
   projections.on("xsb.", (event, at) => {
     log.push(`a ${event.type} ${at.seq}`);
@@ -166,6 +166,13 @@ function open(root: string, options: { version?: number; calls?: { n: number }; 
   log.length = 0;
   projections.append("s", [{ type: "xsb.turn.ended", data: {} }]);
   assert.deepEqual(log, ["a xsb.turn.ended 3"]);
+
+  // Published events reach the subscribers in the same order, with seq 0, and are neither stored nor folded.
+  log.length = 0;
+  projections.publish("s", [{ type: "xsb.title.set", data: { title: "not folded" } }]);
+  assert.deepEqual(log, ["a xsb.title.set 0"]);
+  assert.equal(projections.view("s", titles).title, undefined);
+  assert.equal(streams.seq("s"), 3, "nothing was written");
 
   const bad: Projector<{ n: number }> = { name: "bad", version: 1, types: [""], init: () => ({ n: 0 }), apply: (state, _event: Event, at: At) => { if (at.seq === 2) throw new Error("projector bug"); state.n++; } };
   const other = new Projections(new Streams(path.join(root, "streams")), path.join(root, "projections"), { onError: (e) => errors.push([e, undefined as any]) });

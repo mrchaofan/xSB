@@ -21,10 +21,11 @@ import { contextRef, textTokens } from "../src/context.ts";
 /** A hub over a fresh directory, or, given `reopen`, over one a previous hub left (a restart). */
 function setup(t: test.TestContext, reopen?: string) {
   const dir = reopen ?? fs.mkdtempSync(path.join(os.tmpdir(), "xsb-turns-"));
-  const paths = new Paths(dir), state = new State(paths);
+  const observerFailures: string[] = [];
+  const paths = new Paths(dir), state = new State(paths, line => observerFailures.push(line));
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
   if (!reopen) for (const to of [A, B, C]) register(state, to, dir);
-  const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter(_point, _event, error) { throw error; } });
+  const hooks = new Hooks<any>({ vetoed() {} });
   const effects: string[] = [], prompts: string[] = [];
   const promptBlocks: ContentBlock[][] = [];
   const hub: any = {
@@ -38,6 +39,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const kernel = new Kernel(state, hooks);
   hub.kernel = kernel;
   hub.hooks = hooks;
+  hub.on = state.on.bind(state);
   hub.delivery = new Delivery(hub);
   const heldMessageIds = new Set<string>();
   const heldReplies = new Map<string, { session: LiveSession; resolve(id: string): void }>();
@@ -76,7 +78,7 @@ function setup(t: test.TestContext, reopen?: string) {
   };
   /** The user gives `to` a task: their message `said` opens it, or is more of the one open there. */
   const give = (to: Addr, said: string): Task => state.tasks.get(state.ledger.get(say(to, said))!.taskId!)!;
-  const settle = async () => { for (let i = 0; i < 5; i++) { await hooks.settled(); await Promise.resolve(); } };
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
   const stop = (task: Task) => {
     const answer = hub.delivery.cancelTask(state.tasks.get(task.id) ?? task);
     assert.ok(!isVeto(answer));
@@ -101,7 +103,7 @@ function setup(t: test.TestContext, reopen?: string) {
   };
   // Clear bounded stop timers even when an assertion fails before confirmation.
   t.after(async () => {
-    await hooks.settled();
+    assert.deepEqual(observerFailures, [], "no observer failed");
     for (const live of hub.live.values()) clearTimeout((live as any).stopTimer);
     if (!reopen) fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -699,8 +701,8 @@ test("autonomous backend runs have durable boundaries without creating turns, ta
   await session.binding.ensure();
   const events: any[] = [], shown: any[] = [];
   hooks.decider("acp.pre_unowned_run", (p: any) => { events.push(["pre", p.run]); return p; });
-  hooks.on("acp.run_started", (event: any) => { events.push(["start", event.run]); });
-  hooks.on("acp.run_ended", (event: any) => { events.push(["end", event.run, event.origin]); });
+  state.on("xsb.run.started", ({ event }: any) => { events.push(["start", event.data.run]); });
+  state.on("xsb.run.ended", ({ event }: any) => { events.push(["end", event.data.run, event.data.run.origin]); });
   session.clients.add({ conn: { notify(_method: string, params: any) { shown.push(params.update); } } } as any);
   const taskCount = state.tasks.size;
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
@@ -868,10 +870,10 @@ test("an exact native echo preceding running keeps that execution's end until it
 });
 
 test("an insertion receipt claims an unowned run from that point, preserving earlier output attribution", async (t) => {
-  const { session, state, hub, B, settle, hooks } = setup(t);
+  const { session, state, hub, B, settle } = setup(t);
   const backend = await session.binding.ensure();
   const owners: (string | null)[] = [];
-  hooks.on("acp.run_started", ({ run }: any) => { owners.push(run.turnId); });
+  state.on("xsb.run.started", ({ event }: any) => { owners.push(event.data.run.turnId); });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("before insertion") });
   let receipt!: () => void;
@@ -911,12 +913,12 @@ test("owned execution can end before its prompt receipt without losing the turn 
 });
 
 test("a turn waits for pending prompt receipts and can own several backend executions", async (t) => {
-  const { session, hub, settle, hooks } = setup(t);
+  const { session, hub, settle, state } = setup(t);
   const backend = await session.binding.ensure();
   await hub.delivery.fromUser(session, [text("first")], { kind: "user", messageId: "multi-first" });
   await settle();
   const turn = session.current!, runs: any[] = [];
-  hooks.on("acp.run_started", (event: any) => { runs.push(event.run); });
+  state.on("xsb.run.started", ({ event }: any) => { runs.push(event.data.run); });
   let receipt!: () => void;
   (backend as any).prompt = () => new Promise<void>(resolve => { receipt = resolve; });
   const later = hub.delivery.fromUser(session, [text("later")], { kind: "user", messageId: "multi-later" });
@@ -1099,17 +1101,22 @@ test("a backend session named after xsb's own words does not rename the conversa
   assert.equal(title("短片的分镜"), "短片的分镜");
 });
 
-test("native background steps finish under their original turn while a later turn executes", async (t) => {
-  const { session, A, B, give, settle, hooks } = setup(t);
-  const ended: any[] = [];
-  hooks.on("step.ended", event => { ended.push(event); });
+test("native background tool calls finish under their original turn while a later turn executes", async (t) => {
+  const { session, A, B, give, settle, state } = setup(t);
+  const ended: any[] = [], listed: any[][] = [];
+  state.on("acp.update", ({ event }: any) => {
+    const update = event.data.update;
+    if (update.sessionUpdate === "tool_call_update" && update.status === "completed") ended.push(update);
+  });
+  state.on("live.background.changed", ({ event, seq }: any) => { assert.equal(seq, 0, "not stored"); listed.push(event.data.items); });
   give(B, "first"); await settle();
   const old = session.current!.id;
   session.onBackendUpdate({ sessionUpdate: "tool_call", toolCallId: "bg", title: "Background", status: "in_progress" });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "tool_call", toolCallId: "bg" }] });
   await settle();
   assert.equal(session.current, undefined, "background work does not extend a turn");
-  assert.equal(ended.length, 0, "background step remains observable after foreground idle");
+  assert.equal(ended.length, 0, "background work goes on after foreground idle");
+  assert.deepEqual(listed.map(items => items.map((item: any) => [item.toolCallId, item.source.turnId])), [[["bg", old]]], "listed as the old turn's");
   give(B, "second"); await settle();
   const next = session.current!.id;
   session.onBackendUpdate({ sessionUpdate: "tool_call_update", toolCallId: "bg", status: "completed", _meta: { [TurnExt.key]: { id: old } } });
@@ -1117,9 +1124,10 @@ test("native background steps finish under their original turn while a later tur
   assert.equal(session.current!.id, next);
   assert.equal(session.current!.executed, undefined, "old tool update is not execution evidence for the new turn");
   assert.equal(ended.length, 1);
-  assert.equal(ended[0].source.turnId, old);
+  assert.equal(ended[0]._meta[RunExt.key].turnId, old);
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [] });
   await settle();
+  assert.deepEqual(listed.at(-1), [], "it left the list");
 });
 
 test("user prompts wait for each real insertion receipt, without waiting for turn completion", async (t) => {

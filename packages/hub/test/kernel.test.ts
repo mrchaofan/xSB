@@ -16,7 +16,8 @@ import { PROJECT, State, sessionStream } from "../src/state.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-kernel-"));
 const paths = new Paths(dir);
-const state = new State(paths);
+const logged: string[] = [];
+const state = new State(paths, line => logged.push(line));
 for (const id of ["a", "b", "c"]) state.commit(PROJECT, [{ type: "xsb.agent.created", data: { agent: { id, name: id, description: "", backend: "mock", workspace: dir, createdAt: "" } } }]);
 for (const [agentId, sessionId] of [["b", "sb"], ["b", "sx"], ["b", "s1"], ["b", "s2"], ["b", "s3"], ["a", "s4"], ["a", "s5"]]) {
   state.commit(sessionStream(sessionId), [{ type: "xsb.session.started", data: { agentId, main: false } }]);
@@ -34,8 +35,7 @@ const restart = (k: Kernel, abandoned: boolean) => {
 };
 
 const vetoes: string[] = [];
-const dead: string[] = [];
-const reports: HookReports = { log: () => {}, vetoed: (point, _p, veto) => vetoes.push(`${point}: ${veto.veto}`), deadLetter: (point) => dead.push(point) };
+const reports: HookReports = { vetoed: (point, _p, veto) => vetoes.push(`${point}: ${veto.veto}`) };
 const hooks: KernelHooks = new Hooks(reports);
 const kernel = new Kernel(state, hooks);
 
@@ -58,7 +58,6 @@ const handed = (task: Task): Task => {
 };
 const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { inserted?: string[] }, record = "", k = kernel) =>
   k.turnEnded({ taskId: task.id, inserted: [], ...report }, () => record);
-const settle = () => hooks.settled();
 
 // Done and stopped share one pipeline: the end says why and who.
 {
@@ -204,19 +203,37 @@ const settle = () => hooks.settled();
   console.log("ok 5 ledger");
 }
 
-// Observers: isolated, tried again, then a dead letter.
+// Observers get the kernel's events as they are committed, with the views already current; one that throws, or
+// rejects, is logged and keeps neither the commit nor the others from the event.
 {
   let tries = 0;
-  let others = 0;
-  hooks.on("task.created", () => {
-    tries++;
-    throw new Error("broken");
-  });
-  hooks.on("task.created", () => void others++);
+  const seen: string[] = [];
+  const offs = [
+    state.on("xsb.task.created", () => {
+      tries++;
+      throw new Error("broken");
+    }),
+    state.on("xsb.task.", async ({ event }) => { if (event.type === "xsb.task.ended") throw new Error("broken later"); }),
+    state.on("xsb.", ({ event, stream, seq }) => {
+      const data = event.data as any;
+      const id = data.taskId ?? data.task?.id ?? data.entry?.messageId ?? data.item?.id;
+      const status = data.task ? state.tasks.get(id)?.status : data.taskId ? state.tasks.get(id)?.status : data.entry?.state;
+      assert.equal(stream, sessionStream(B.sessionId));
+      assert.ok(seq > 0, "committed");
+      seen.push(`${event.type} ${status ?? ""}`.trim());
+    }),
+  ];
   const t = give(B, "observed");
-  await settle();
-  assert.deepEqual([tries, others, dead], [3, 1, ["task.created"]]);
+  assert.equal(state.tasks.get(t.id)!.status, "queued", "the commit stands");
   kernel.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  await new Promise(setImmediate);
+  for (const off of offs) off();
+  assert.equal(tries, 1);
+  assert.deepEqual(seen, [
+    "xsb.task.created queued", "xsb.inbox.added", "xsb.ledger.marked submitted",
+    "xsb.ledger.marked discarded_unseen", "xsb.inbox.removed", "xsb.task.ended cancelled",
+  ]);
+  assert.deepEqual(logged.map(line => line.replace(/ on .*/, "")), ["subscriber xsb.task.created failed", "observer xsb.task. failed"]);
   console.log("ok 6 observers");
 }
 

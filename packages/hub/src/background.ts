@@ -1,12 +1,11 @@
 /**
  * The backend work a session follows: tool calls and terminals with the run and turn each started in (its source),
- * their lifecycle steps, and the backend's background list (ACP v2 `state_update.background`). Listed work outlives
- * turns and user stops; it ends with the backend process (docs/TURN-LIFECYCLE.md 6).
+ * and the backend's background list (ACP v2 `state_update.background`). Listed work outlives turns and user stops;
+ * it ends with the backend process (docs/TURN-LIFECYCLE.md 6).
  */
 import type { BackendRun, BackgroundItem, ExecutionSource, SessionUpdate } from "@xsb/protocol";
 import type { LiveSession } from "./session.ts";
 
-type Step = ReturnType<LiveSession["lifecycle"]["step"]>;
 /** The tool call or terminal an update reports on. */
 export type Work = { source: ExecutionSource; run?: BackendRun; toolCallId?: string };
 
@@ -18,10 +17,9 @@ const backgroundId = (item: Record<string, any>): string | undefined => {
 export class BackgroundWork {
   /** The ACP background list as the backend last reported it. */
   list: Record<string, any>[] = [];
-  private steps = new Map<string, Step>();
   private tools = new Map<string, { source: ExecutionSource; run: BackendRun }>();
   private terminals = new Map<string, Work>();
-  /** Tool calls the list holds, itself or through their terminals: their steps end when they leave it. */
+  /** Tool calls the list holds, itself or through their terminals. */
   private listed = new Set<string>();
   /** What the backend said of entities that can be listed, by `type:id`. */
   private info = new Map<string, { title?: string; since: string; cancellable: boolean }>();
@@ -48,25 +46,17 @@ export class BackgroundWork {
     if (update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk") return this.terminals.get(update.terminalId);
   }
 
-  /** Tool call steps start in the run under way and end when they or their terminals end. */
+  /** A tool call is the run's under way when first announced; its terminals are the tool call's. */
   follow(update: SessionUpdate, running?: BackendRun): void {
     const tool = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
-    if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string" && running && !this.steps.has(update.toolCallId)) {
-      const id = update.toolCallId;
-      const step = this.session.lifecycle.step(this.session.source(running.turnId), `acp:${running.id}:${id}`, { title: update.title });
-      this.steps.set(id, step);
-      this.tools.set(id, { source: step.source, run: { ...running } });
-      if (this.tools.size > 512) { const oldest = [...this.tools.keys()].find(key => !this.steps.has(key)); if (oldest) this.tools.delete(oldest); }
+    if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string" && running && !this.tools.has(update.toolCallId)) {
+      this.tools.set(update.toolCallId, { source: this.session.source(running.turnId), run: { ...running } });
+      if (this.tools.size > 512) { const oldest = [...this.tools.keys()].find(key => !this.listed.has(key)); if (oldest) this.tools.delete(oldest); }
     }
     if (tool && Array.isArray(update.content)) {
       const owner = this.tools.get(update.toolCallId);
       if (owner) for (const ref of update.content) if (ref.type === "terminal" && typeof ref.terminalId === "string") this.terminals.set(ref.terminalId, { ...owner, toolCallId: update.toolCallId });
     }
-    if (update.sessionUpdate === "terminal_update" && update.exitStatus) {
-      const owner = this.terminals.get(update.terminalId);
-      if (owner?.toolCallId) this.endStep(owner.toolCallId, { status: update.exitStatus.exitCode === 0 ? "completed" : "failed" });
-    }
-    if (tool && ["completed", "failed", "cancelled"].includes(update.status)) this.endStep(update.toolCallId, { status: update.status });
   }
 
   holds(toolCallId: string): boolean {
@@ -90,16 +80,15 @@ export class BackgroundWork {
     });
   }
 
-  /** The backend reported its background list. What left it is over: its steps end. */
+  /** The backend reported its background list; what left it is over. */
   snapshot(items: Record<string, any>[]): void {
     if (JSON.stringify(this.list) === JSON.stringify(items)) return;
     this.list = structuredClone(items);
-    const ids = new Set(items.map(i => i.toolCallId ?? this.terminals.get(i.terminalId)?.toolCallId ?? i.terminalId).filter((id): id is string => typeof id === "string"));
-    for (const id of this.listed) if (!ids.has(id)) this.endStep(id, { reason: "background_completed" });
-    this.listed = ids;
+    this.listed = new Set(items.map(i => i.toolCallId ?? this.terminals.get(i.terminalId)?.toolCallId ?? i.terminalId).filter((id): id is string => typeof id === "string"));
     for (const item of items) { const id = backgroundId(item); if (id && !this.info.has(`${item.type}:${id}`)) this.note(item.type, id, undefined, undefined); }
-    this.session.lifecycle.emit("session.background_changed", this.session.source(), { items: this.list.map(item => ({ ...item,
-      source: (item.type === "terminal" ? this.terminals.get(item.terminalId)?.source : this.tools.get(item.toolCallId)?.source) ?? { ...this.session.source(null), turnId: null } })) });
+    // The list is the backend process's, not the conversation's: it is not recorded.
+    this.session.signal("live.background.changed", { items: this.list.map(item => ({ ...item,
+      source: (item.type === "terminal" ? this.terminals.get(item.terminalId)?.source : this.tools.get(item.toolCallId)?.source) ?? this.session.source(null) })) });
     this.session.feed.controlsChanged();
     this.session.hub.agentChanged(this.session.agentId);
   }
@@ -109,22 +98,11 @@ export class BackgroundWork {
     this.snapshot(this.list.filter(i => !(i.type === type && backgroundId(i) === id)));
   }
 
-  /** A run ended: its foreground tool call steps end with it; listed ones go on. */
-  endForeground(reason: string): void {
-    for (const id of this.steps.keys()) if (!this.listed.has(id)) this.endStep(id, { reason });
-  }
-
   /** The backend process is let go, or rebound: nothing it ran can be reached; the list empties. */
-  close(reason: string): void {
-    for (const id of this.steps.keys()) this.endStep(id, { reason });
+  close(): void {
     const wasListed = this.list.length > 0;
     this.listed.clear(); this.list = []; this.tools.clear(); this.terminals.clear(); this.info.clear();
     if (wasListed) this.session.hub.agentChanged(this.session.agentId);
-  }
-
-  private endStep(id: string, result: Record<string, unknown>): void {
-    this.steps.get(id)?.end(result);
-    this.steps.delete(id);
   }
 
   /** A field the backend leaves out keeps its value. */
