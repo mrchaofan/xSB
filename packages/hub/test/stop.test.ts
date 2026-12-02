@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { contextPolicy } from "../src/context.ts";
+import { backendLimits } from "../src/config.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -90,7 +90,7 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   const { state, hooks, kernel, B, dir } = setup(t);
   const hub = {
     state, kernel, hooks, paths: { dir }, stopping: false,
-    agentChanged() {}, log() {}, requests: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, log() {}, requests: { cancel() {} }, limits: () => backendLimits("mock"),
     rotateBridge() {},
   };
   const session = new LiveSession(hub as any, state.sessions.get(B.sessionId)!);
@@ -122,7 +122,7 @@ test("stop timeout revokes the old tools and closes the backend before unfreezin
   const effects: string[] = [];
   const hub = {
     state, kernel, hooks, paths: { dir }, stopping: false,
-    agentChanged() {}, log() {}, requests: { cancel() {} }, policy: () => contextPolicy("mock"),
+    agentChanged() {}, log() {}, requests: { cancel() {} }, limits: () => backendLimits("mock"),
     rotateBridge() { effects.push("revoke"); },
     backends: { stop() { effects.push("remove process"); } },
   };

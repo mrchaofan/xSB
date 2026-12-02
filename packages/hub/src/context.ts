@@ -4,8 +4,7 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { errorMessage } from "@xsb/protocol";
 import type { ContentBlock } from "@xsb/protocol";
-import { backendLimits } from "./config.ts";
-import { DIR, type Paths } from "./paths.ts";
+import { Paths } from "./paths.ts";
 
 /**
  * The backend refused the context as too long. Claude says "Prompt is too long"; Codex marks it
@@ -23,32 +22,10 @@ export function contentTokens(content: ContentBlock[]): number {
   return content.reduce((sum, block) => sum + (block.type === "image" ? 8192 : block.type === "text" ? textTokens(block.text ?? "") : textTokens(JSON.stringify(block))), 0);
 }
 
-/** The context limits of a backend (config.ts, `BACKEND_LIMITS`). */
-export function contextPolicy(backend: string) {
-  const limits = backendLimits(backend);
-  return {
-    promptTokens: limits.promptTokens,
-    outputTokens: limits.toolOutputTokens,
-    reserveTokens: limits.contextReserveTokens,
-    recoveryAttempts: limits.contextRecoveryAttempts,
-    sessionTokens: limits.sessionTokens,
-  };
-}
-
-/** Paths given to a backend stay relative to its workspace when a project moves. */
-export function contextDirectory(agentId: string): string {
-  return path.posix.join(DIR, "agents", agentId, "context");
-}
-
-export function contextFile(agentId: string, ref: string): string {
-  if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error("Invalid context reference.");
-  return path.posix.join(contextDirectory(agentId), `${ref}.txt`);
-}
-
 /** Content-addressed, scoped to the receiving agent. Never overwrite or delete the original during compaction. */
 export function contextRef(paths: Paths, agentId: string, value: string) {
   const ref = createHash("sha256").update(value).digest("hex");
-  const relativeFile = contextFile(agentId, ref);
+  const relativeFile = Paths.contextFile(agentId, ref);
   const file = path.join(paths.project, relativeFile);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });

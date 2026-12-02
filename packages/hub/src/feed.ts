@@ -7,7 +7,6 @@ import { Accepted, Boundaries, ConversationEvent, DeliveredAs, Discarded, Insert
 import type { Boundary, ContentBlock, ConversationEntry, DiscardReason, OriginMeta, SessionState, SessionUpdate } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import { historyUpdate } from "./history.ts";
-import { Paths } from "./paths.ts";
 import type { Input, LiveSession, TurnEnd } from "./session.ts";
 import type { SessionRec } from "./state.ts";
 import { newId, now } from "./util.ts";
@@ -27,7 +26,7 @@ export class SessionFeed {
   /** Record an update and show it to every attached client but `except`. `sessionPatch` is saved with the record. */
   emit(update: SessionUpdate, except?: Client, sessionPatch?: Partial<SessionRec>): void {
     const { state } = this.session.hub;
-    const file = Paths.transcript(this.session.agentId, this.session.id);
+    const { file } = this.session.transcript;
     const durable = !!sessionPatch || update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
       !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!update._meta?.[Question.key] || !!update._meta?.[ConversationEvent.key];
     const eventId = newId("event");
@@ -41,7 +40,7 @@ export class SessionFeed {
       // WAL tags change physical line lengths. Resolve durable image cursors after the whole transaction landed.
       const needsOffset = update.sessionUpdate === "user_message_chunk" && update.content?.type === "image" ||
         (update._meta?.[Discarded.key] as import("@xsb/protocol").Discarded | undefined)?.content.some(block => block.type === "image");
-      const offset = durable && needsOffset ? [...this.recordOffset(file, eventId)][0] ?? initialOffset : initialOffset;
+      const offset = durable && needsOffset ? this.offsetOf(eventId) ?? initialOffset : initialOffset;
       for (const client of this.session.clients) if (client !== except) {
         const view = client.history ? historyUpdate(update, this.session.id, offset) : userVisibleUpdate(update);
         if (view) client.conn.notify("session/update", { sessionId: this.session.id, update: view });
@@ -134,14 +133,12 @@ export class SessionFeed {
   }
 
   /** A host-authorized source publishes prepared Markdown into this conversation, atomically with its caller's state. */
-  appendConversationEntry(id: string, source: ConversationEntry["source"], markdown: string, withdrawn?: true): void {
-    const entry: ConversationEntry = { schemaVersion: 1, sessionId: this.session.id, id, source, markdown, ...(withdrawn && { withdrawn }) };
+  appendConversationEntry(id: string, source: ConversationEntry["source"], markdown: string): void {
+    const entry: ConversationEntry = { schemaVersion: 1, sessionId: this.session.id, id, source, markdown };
     this.emit({ sessionUpdate: "session_info_update", _meta: { [ConversationEvent.key]: entry } });
   }
 
-  private *recordOffset(file: string, eventId: string): Generator<number> {
-    for (const entry of this.session.hub.state.store.readBackwardEntries(file)) if (entry.record.eventId === eventId) {
-      yield entry.offset; return;
-    }
+  private offsetOf(eventId: string): number | undefined {
+    for (const { offset, record } of this.session.transcript.backward()) if (record.eventId === eventId) return offset;
   }
 }

@@ -20,7 +20,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
 import { AppWindow } from "./app-window.ts";
-import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguageSetting, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
+import { Paths, approvePlugin, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, findCommand, limitSettings, listPlugins, projectLanguage, setLimit, setPluginEnabled, setProjectLanguage, stopHub, pluginApprovals, revokePluginApproval } from "@xsb/hub";
 import { explain, languageOf, reasonOf } from "@xsb/protocol";
 import type { Answer, Language } from "@xsb/protocol";
 import { BadAddress } from "./address.ts";
@@ -712,7 +712,7 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
     // The workspace's working language (.xsb2/config.json).
     case "projectLanguage":
       if (!workspace) throw new Error("this window has no workspace open");
-      return projectLanguageSetting(workspace.paths) ?? null;
+      return projectLanguage(workspace.paths) ?? null;
     case "setProjectLanguage":
       if (!workspace) throw new Error("this window has no workspace open");
       return setProjectLanguage(workspace.paths, args[0]);

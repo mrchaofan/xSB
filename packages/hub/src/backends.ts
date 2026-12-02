@@ -2,12 +2,11 @@
  * The backend processes of the hub: at most one per agent, started when a
  * session of that agent first needs it.
  */
-import { RpcError, failure } from "@xsb/protocol";
+import { RpcError } from "@xsb/protocol";
 import type { AgentSpec } from "@xsb/protocol";
 import type { BackendEvents } from "./backend.ts";
 import { Backend } from "./backend.ts";
-import { backends, globalConfigPath } from "./config.ts";
-import type { BackendSpec } from "./config.ts";
+import { backendSpec } from "./config.ts";
 
 export class BackendPool {
   /** Agent id -> its process, running or still starting. */
@@ -24,16 +23,6 @@ export class BackendPool {
     this.events = events;
   }
 
-  /** How to start the backend an agent names. Throws `backend_unknown`. */
-  spec(agent: AgentSpec): BackendSpec {
-    const table = backends();
-    const spec = table[agent.backend];
-    if (!spec) {
-      throw failure("backend_unknown", { agent: agent.id, backend: agent.backend, known: Object.keys(table), config: globalConfigPath() });
-    }
-    return spec;
-  }
-
   /** The agent's process, started if there is none. */
   for(agent: AgentSpec): Promise<Backend> {
     // A turn that asks now is cut short like any other at the stop: nothing is acknowledged; the next start settles it without giving it again.
@@ -45,7 +34,7 @@ export class BackendPool {
     };
     const starting: Promise<Backend> = (async () => {
       await this.stopping.get(agent.id);
-      return Backend.start(agent.id, agent.backend, this.spec(agent), agent.workspace, {
+      return Backend.start(agent.id, agent.backend, backendSpec(agent.backend, agent.id), agent.workspace, {
         ...this.events,
         onExit: (reason) => {
           this.log(`backend ${agent.id} ${reason}`);
@@ -77,11 +66,6 @@ export class BackendPool {
   /** Stop every process, start none from now on, and wait for all of them to exit. */
   async close(): Promise<void> {
     this.closed = true;
-    await this.stopAll();
-  }
-
-  /** Stop every process and wait for all of them to exit. */
-  async stopAll(): Promise<void> {
     for (const agentId of [...this.procs.keys()]) this.stop(agentId);
     await Promise.all(this.stopping.values());
   }

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Store } from "@xsb/store";
 import { Boundaries, ConversationEvent, OriginExt, RunExt } from "@xsb/protocol";
 import { Paths } from "../src/paths.ts";
-import { turnsSinceCleared } from "../src/transcript.ts";
+import { Transcript, turnsSinceCleared } from "../src/transcript.ts";
 import { handoff } from "../src/prompts.ts";
 
 function readTurns(updates: any[], stopAtRenewal?: boolean) {
@@ -14,7 +14,7 @@ function readTurns(updates: any[], stopAtRenewal?: boolean) {
   try {
     const store = new Store(dir);
     updates.forEach((update) => store.append(Paths.transcript("a", "s"), { ts: "2026-01-01T00:00:00Z", update }, false));
-    return turnsSinceCleared(store, "a", "s", stopAtRenewal);
+    return turnsSinceCleared(new Transcript(store, "a", "s"), stopAtRenewal);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -6,13 +6,11 @@
 export { Hub } from "./hub.ts";
 export { hubSocket, readHubInfo, stopHub } from "./daemon.ts";
 export { Paths, findProject } from "./paths.ts";
-export { consultationSettings, setConsultation, describeBackends, findCommand, globalConfigPath, initProject, limitSettings, projectLanguageSetting, setLimit, setProjectLanguage } from "./config.ts";
+export { consultationSettings, setConsultation, describeBackends, findCommand, globalConfigPath, initProject, limitSettings, projectLanguage, setLimit, setProjectLanguage, pluginApprovals, revokePluginApproval, updateJsonFile } from "./config.ts";
 export { approvePlugin, ensurePluginRoot, listPlugins, setPluginEnabled } from "./plugins.ts";
 export { withhold } from "./util.ts";
 export type { PluginProblem, PluginScope, PluginView } from "./plugins.ts";
-export { pluginApprovals, revokePluginApproval } from "./trust.ts";
 export { atomicWrite } from "@xsb/store";
-export { updateJsonFile } from "./config-files.ts";
 
 export { Hooks, isVeto } from "./hooks.ts";
 export { Lifecycle } from "./lifecycle.ts";

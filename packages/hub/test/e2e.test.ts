@@ -20,7 +20,6 @@ import { USER } from "../src/kernel.ts";
 import { randomUUID } from "node:crypto";
 import type { LiveSession } from "../src/session.ts";
 import { Paths } from "../src/paths.ts";
-import { loadProjectConfig, saveProjectConfig } from "../src/config.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { ToolContext } from "@xsb/protocol";

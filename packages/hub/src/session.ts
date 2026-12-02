@@ -41,8 +41,7 @@ import type { Hub } from "./hub.ts";
 import { conversationTitle, isXsbText } from "./prompts.ts";
 import { RunTracker } from "./runs.ts";
 import type { InsertionWindow } from "./runs.ts";
-import { boundaryOf, taskRecord } from "./transcript.ts";
-import { Paths } from "./paths.ts";
+import { Transcript, boundaryOf, taskRecord } from "./transcript.ts";
 import type { MailItem, SessionRec } from "./state.ts";
 import { ops } from "./state.ts";
 import type { Deferred } from "./util.ts";
@@ -158,6 +157,7 @@ export class LiveSession {
   current?: Turn;
   readonly hub: Hub;
   readonly lifecycle: Lifecycle;
+  readonly transcript: Transcript;
   readonly feed: SessionFeed;
   readonly composer: Composer;
   readonly binding: BackendBinding;
@@ -181,6 +181,7 @@ export class LiveSession {
     this.lifecycle = hub.lifecycle ?? new Lifecycle(hub.hooks);
     this.rec = rec;
     this.clientMcp = rec.clientMcp ?? [];
+    this.transcript = new Transcript(hub.state.store, rec.agentId, rec.id);
     this.feed = new SessionFeed(this);
     this.composer = new Composer(this);
     this.binding = new BackendBinding(this);
@@ -221,7 +222,7 @@ export class LiveSession {
   migrationSource(): SessionRec["migratedFrom"] {
     const moved = this.rec.migratedFrom;
     if (!moved || moved.pending === false) return moved;
-    for (const { update } of this.hub.state.store.readBackward(Paths.transcript(this.agentId, this.id))) {
+    for (const { record: { update } } of this.transcript.backward()) {
       const kind = boundaryOf(update)?.kind;
       if (kind === "migrated") break;
       if (kind === "cleared" || kind === "not_restored") {
@@ -239,6 +240,16 @@ export class LiveSession {
     const put = ops.putSession(next);
     this.hub.state.commit(record ? [put, record] : [put]);
     this.hub.state.afterCommit(() => { this.rec = next; });
+  }
+
+  /** The user sends a new message: suggestions and synchronous questions give way to it, and the first one titles the conversation. */
+  prompted(prompt: ContentBlock[]): void {
+    this.composer.clear();
+    this.hub.requests.cancel(this, "questions");
+    const first = !this.rec.title && prompt.find((b) => b.type === "text")?.text?.trim();
+    const title = first ? conversationTitle(first) : "";
+    this.save({ promptedAt: now(), ...(title && { title }) });
+    this.hub.agentChanged(this.agentId);
   }
 
   // ---- background work -------------------------------------------------------
@@ -1000,7 +1011,7 @@ export class LiveSession {
     const taskId = (turn.inputs.findLast((i) => i.origin.taskId) ?? turn.first).origin.taskId;
     this.hub.state.atomic(() => {
       this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
-        () => taskRecord(this.hub.state.store, this.agentId, this.id, taskId!));
+        () => taskRecord(this.transcript, taskId!));
       this.hub.state.afterCommit(ended);
       this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
     });
@@ -1020,7 +1031,7 @@ export class LiveSession {
   /** Only an explicit refusal with no observed output/tools may replay. No task failure/notification is published yet. */
   private canRecover(turn: Turn): boolean {
     return !turn.stopped && !turn.recovering && !turn.executed && !this.hub.stopping &&
-      (turn.recoveryAttempts ?? 0) < this.hub.policy(this.agentId).recoveryAttempts;
+      (turn.recoveryAttempts ?? 0) < this.hub.limits(this.agentId).contextRecoveryAttempts;
   }
 
   /**

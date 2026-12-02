@@ -1090,11 +1090,13 @@ export class Workspace {
 
   /** Successful edits share one catalog entry per path. */
   async conversationFiles(sessionId: string): Promise<Artifact[]> {
-    const { files } = await this.conn.request<{ files: { path: string; agentId: string }[] }>(History.files, { sessionId });
+    const agentId = [...this.agents.values()].find((agent) => agent.mainSessionId === sessionId)?.id;
+    if (!agentId) return [];
+    const { files } = await this.conn.request<{ files: { path: string }[] }>(History.files, { sessionId });
     const items = new Map<string, Artifact>();
     for (const file of files) {
-      const absolute = this.paths.resolveStored(path.resolve(this.agents.get(file.agentId)?.workspace ?? this.paths.project, file.path));
-      const preview = this.artifact(absolute, file.agentId, sessionId);
+      const absolute = this.paths.resolveStored(file.path);
+      const preview = this.artifact(absolute, agentId, sessionId);
       if (preview) items.set(absolute, preview);
     }
     return [...items.values()];

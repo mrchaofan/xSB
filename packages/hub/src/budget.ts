@@ -8,7 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { RpcError, assistantOnly, text } from "@xsb/protocol";
 import type { ContentBlock, DeliveredAs, SessionUpdate } from "@xsb/protocol";
-import { boundedText, contentTokens, contextDirectory, contextFile, contextOverflow, contextRef, textTokens } from "./context.ts";
+import { boundedText, contentTokens, contextOverflow, contextRef, textTokens } from "./context.ts";
+import { Paths } from "./paths.ts";
 import { asPreface, handoff } from "./prompts.ts";
 import type { Renewal } from "./prompts.ts";
 import type { Input, LiveSession, PromptBatch } from "./session.ts";
@@ -21,7 +22,7 @@ const PASTE_EXCERPT_BYTES = 4000;
 /** The source was frozen in the receiving agent's workspace when the user moved it. */
 export const migrationPreface = (agentId: string, m: NonNullable<SessionRec["migratedFrom"]>): string =>
   `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
-  `to switch agent programs. The historical record is in the workspace file ${contextFile(agentId, m.ref)}. ` +
+  `to switch agent programs. The historical record is in the workspace file ${Paths.contextFile(agentId, m.ref)}. ` +
   `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
 
 /** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files. */
@@ -58,8 +59,8 @@ export class ContextBudget {
     this.size = session.rec.contextSize;
   }
 
-  private get policy() {
-    return this.session.hub.policy(this.session.agentId);
+  private get limits() {
+    return this.session.hub.limits(this.session.agentId);
   }
 
   // ---- what the model is given before the input ---------------------------------
@@ -75,7 +76,7 @@ export class ContextBudget {
    */
   standing(instructions: string, asSystemPrompt: boolean): void {
     this.standingTokens = asSystemPrompt ? textTokens(instructions) : 0;
-    if (textTokens(instructions) + this.policy.reserveTokens > this.policy.promptTokens) {
+    if (textTokens(instructions) + this.limits.contextReserveTokens > this.limits.promptTokens) {
       throw new RpcError(-32602, "The agent's standing instructions exceed the context budget. Shorten the role instructions, or configure limits.promptTokens.", { errorKind: "input_too_large" });
     }
   }
@@ -94,7 +95,7 @@ export class ContextBudget {
       if (!this.prefaces.includes(notice)) this.preface(notice);
     }
     if (retainedContext || rec.contextCheckpoint) {
-      const dir = contextDirectory(agentId);
+      const dir = Paths.contextDir(agentId);
       if (fs.existsSync(path.join(hub.paths.project, dir))) {
         const notice = `[xsb] Earlier bare context hashes refer to workspace files ${dir}/<hash>.txt. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
         if (!this.prefaces.includes(notice)) this.preface(notice);
@@ -104,19 +105,19 @@ export class ContextBudget {
 
   /** What a new backend session is told of this session's conversation (prompts.ts, `handoff`). */
   handoff(why: Renewal): string | undefined {
-    const { agentId, id, hub, rec } = this.session;
+    const { agentId, hub, rec } = this.session;
     const previous = rec.contextCheckpoint;
-    const turns = turnsSinceCleared(hub.state.store, agentId, id, !!previous);
+    const turns = turnsSinceCleared(this.session.transcript, !!previous);
     if (!turns.length && !previous) return undefined;
     const source = contextRef(hub.paths, agentId, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
     const body = handoff(why, turns);
     return body + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
-      (previous ? `\n\nThe preceding historical checkpoint is in ${contextFile(agentId, previous)}.` : "");
+      (previous ? `\n\nThe preceding historical checkpoint is in ${Paths.contextFile(agentId, previous)}.` : "");
   }
 
   /** The handoff goes in front of the next prompt, bounded. */
   carryHandoff(checkpoint: string): void {
-    this.handoffPreface = boundedText(this.session.hub.paths, this.session.agentId, checkpoint, Math.min(6000, this.policy.promptTokens / 4));
+    this.handoffPreface = boundedText(this.session.hub.paths, this.session.agentId, checkpoint, Math.min(6000, this.limits.promptTokens / 4));
     this.prefaces.push(this.handoffPreface);
   }
 
@@ -124,7 +125,7 @@ export class ContextBudget {
   pendingHandoff(): void {
     const { agentId, hub, rec } = this.session;
     if (!rec.contextHandoffPending) return;
-    this.carryHandoff(fs.readFileSync(path.join(hub.paths.project, contextFile(agentId, rec.contextHandoffPending)), "utf8"));
+    this.carryHandoff(fs.readFileSync(path.join(hub.paths.project, Paths.contextFile(agentId, rec.contextHandoffPending)), "utf8"));
   }
 
   /** The conversation is lost to the model: it is told nothing of it, neither by a handoff nor of a migration. */
@@ -143,12 +144,12 @@ export class ContextBudget {
    */
   compose(inputs: Input[], images: boolean): { content: ContentBlock[]; tokens: number } {
     const { agentId, hub, rec } = this.session;
-    const policy = this.policy;
+    const limits = this.limits;
     if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
-      const left = policy.promptTokens - policy.reserveTokens - this.standingTokens - contentTokens(inputs.flatMap((i) => i.content)) -
+      const left = limits.promptTokens - limits.contextReserveTokens - this.standingTokens - contentTokens(inputs.flatMap((i) => i.content)) -
         contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text));
       if (textTokens(this.handoffPreface) > left && rec.contextCheckpoint) {
-        const file = contextFile(agentId, rec.contextCheckpoint);
+        const file = Paths.contextFile(agentId, rec.contextCheckpoint);
         const shorter = left >= 512 ? boundedText(hub.paths, agentId,
           fs.readFileSync(path.join(hub.paths.project, file), "utf8"), left) :
           `[xsb] Historical handoff file: ${file}. Look up earlier work here when needed.`;
@@ -166,7 +167,7 @@ export class ContextBudget {
 
   /** Whether a prompt of `tokens` fits the prompt budget, with the standing instructions and the reserve. */
   fits(tokens: number): boolean {
-    return tokens + this.standingTokens + this.policy.reserveTokens <= this.policy.promptTokens;
+    return tokens + this.standingTokens + this.limits.contextReserveTokens <= this.limits.promptTokens;
   }
 
   /**
@@ -176,7 +177,7 @@ export class ContextBudget {
   dueBeforePrompt(tokens: number): Error | undefined {
     if (this.session.rec.compact) return new Error("The conversation reached its context limit at the end of its last turn.");
     if (this.prefaces.length || (this.used ?? 0) <= 0) return undefined;
-    const limit = this.limit(), reserve = this.policy.reserveTokens;
+    const limit = this.limit(), reserve = this.limits.contextReserveTokens;
     const projected = this.estimated + tokens + reserve;
     if (projected > limit) return new Error(`Before submission, projected context of ${projected} tokens exceeds the local renewal limit of ${limit} ` +
       `(estimated ${this.estimated} + input ${tokens} + reserve ${reserve}, last reported ${this.used})`);
@@ -206,10 +207,10 @@ export class ContextBudget {
    * rest from. The transcript keeps what the user sent; nothing of it is lost or rejected for its size.
    */
   private spill(content: ContentBlock[]): ContentBlock[] {
-    const policy = this.policy;
+    const limits = this.limits;
     // Room for this input: half of what the prompt budget leaves. Its largest text blocks are saved first, until
     // what remains fits; one block over the room on its own is always saved.
-    const room = Math.max(2048, Math.floor((policy.promptTokens - policy.reserveTokens - this.standingTokens) / 2));
+    const room = Math.max(2048, Math.floor((limits.promptTokens - limits.contextReserveTokens - this.standingTokens) / 2));
     const out = [...content];
     const largest = out.map((block, i) => ({ i, tokens: block.type === "text" ? textTokens(block.text ?? "") : 0 }))
       .filter((x) => x.tokens > PASTE_EXCERPT_BYTES / 2).sort((a, b) => b.tokens - a.tokens);
@@ -307,6 +308,6 @@ export class ContextBudget {
    */
   private limit(): number {
     const window = this.size === undefined ? Infinity : this.size * 0.8;
-    return Math.min(window, this.policy.sessionTokens, this.session.rec.contextRenewAt ?? Infinity);
+    return Math.min(window, this.limits.sessionTokens, this.session.rec.contextRenewAt ?? Infinity);
   }
 }

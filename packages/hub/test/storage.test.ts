@@ -33,7 +33,7 @@ test("failed clear restores the session and replays its durable boundary on rest
   assert.equal(s.rec, original);
   const restored = new Hub(h.paths.project); restored.stopping = true;
   assert.equal(restored.session(s.id).rec.backendSessionId, undefined);
-  assert.deepEqual(turnsSinceCleared(restored.state.store, s.agentId, s.id), []);
+  assert.deepEqual(turnsSinceCleared(restored.session(s.id).transcript), []);
 });
 
 test("turn settlement recovers both consumed mail and its task outcome", async t => {

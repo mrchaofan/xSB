@@ -15,7 +15,8 @@ import { LiveSession } from "../src/session.ts";
 import { State, ops } from "../src/state.ts";
 import type { MailItem } from "../src/state.ts";
 import { deferred, newId } from "../src/util.ts";
-import { contextPolicy, contextRef, textTokens } from "../src/context.ts";
+import { backendLimits } from "../src/config.ts";
+import { contextRef, textTokens } from "../src/context.ts";
 
 /** A hub over a fresh directory, or, given `reopen`, over one a previous hub left (a restart). */
 function setup(t: test.TestContext, reopen?: string) {
@@ -33,7 +34,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const hub: any = {
     state, paths, live: new Map(), stopping: false,
     agentChanged() {}, archive: { newInput() {}, refreshSoon() {} }, log() {},
-    requests: { asked: [] as any[], cancel() {}, permission(_s: unknown, _r: unknown, _signal: unknown, scope: any) { this.asked.push(scope); return Promise.resolve({ outcome: { outcome: "cancelled" } }); } }, policy: () => contextPolicy("mock"),
+    requests: { asked: [] as any[], cancel() {}, permission(_s: unknown, _r: unknown, _signal: unknown, scope: any) { this.asked.push(scope); return Promise.resolve({ outcome: { outcome: "cancelled" } }); } }, limits: () => backendLimits("mock"),
     agent: (id: string) => state.agents.get(id), role: () => ({ grants: ["dispatch", "message"], skills: [] }),
     toolServers: () => [{ from: "role", server: { name: "render" } }],
     rotateBridge() { effects.push("revoke"); }, revokePublications() {}, backends: { stop() { effects.push("stop process"); } },
@@ -181,7 +182,7 @@ test("renewal waits for a reported window and then renews at 80% of it, or at a 
     session.onBackendUpdate({ sessionUpdate: "usage_update", used, ...(size ? { size } : {}) });
     idle(); await settle();
   };
-  const policy = contextPolicy("mock");
+  const limits = backendLimits("mock");
   await turn(500_000);
   assert.equal(session.rec.renew, undefined, "no window reported: no renewal on a guess");
   await turn(376_843, 1_000_000);
@@ -189,7 +190,7 @@ test("renewal waits for a reported window and then renews at 80% of it, or at a 
   await turn(820_000, 1_000_000);
   assert.equal(session.rec.renew, true, "80% of the reported window renews");
 
-  hub.policy = () => ({ ...policy, sessionTokens: 200_000 });
+  hub.limits = () => ({ ...limits, sessionTokens: 200_000 });
   await turn(210_000, 1_000_000);
   assert.equal(session.rec.renew, true, "a sessionTokens the user lowered caps a larger window");
 });

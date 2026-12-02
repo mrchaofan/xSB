@@ -10,6 +10,7 @@
  *     wal.jsonl                        write-ahead log for multi-file changes
  *     agents/<id>/instructions.md      what this agent is (free text, user-edited)
  *     agents/<id>/sessions/<sid>.jsonl transcript of one session
+ *     agents/<id>/context/<sha>.txt    originals of what the hub shortened or handed over (context.ts)
  *     shared/                          a directory every backend session is also given (additionalDirectories)
  *     run/                             lock, pid, sockets, log of the running hub
  */
@@ -18,8 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { updateJsonFile } from "./config-files.ts";
-import { globalDir } from "./config.ts";
+import { globalDir, updateJsonFile } from "./config.ts";
 
 export type PathRef = { base: "project" | "data" | "external"; path: string };
 type ProjectIdentity = { version: 1; id: string; root: string; previousRoots: string[] };
@@ -29,6 +29,16 @@ export const DIR = ".xsb2";
 
 /** Companion executables live next to the source or bundled module. */
 export const shipped = (name: string): string => fileURLToPath(new URL(`../${name}/`, import.meta.url));
+
+function validateIdentity(value: ProjectIdentity): void {
+  if (value.version !== 1 || typeof value.id !== "string" || typeof value.root !== "string" || !path.isAbsolute(value.root) || !Array.isArray(value.previousRoots) || value.previousRoots.some(p => typeof p !== "string" || !path.isAbsolute(p))) throw new Error("Invalid project identity");
+}
+
+/** Whether the project at `root` keeps its data in `data`. */
+function dataDirIs(root: string, data: string): boolean {
+  try { return path.relative(data, fs.realpathSync.native(path.join(root, DIR))) === ""; }
+  catch { return false; }
+}
 
 export function findProject(start = process.cwd()): string | null {
   let dir = path.resolve(start);
@@ -51,50 +61,55 @@ export class Paths {
     this.dir = path.join(this.project, DIR);
   }
 
+  /**
+   * Record where the project is now (`project.json`): a project found elsewhere than it was recorded has moved
+   * (`moved`), unless it is a copy, which takes a new identity. `legacyRoot` is where a project from before
+   * `project.json` was.
+   */
   prepare(legacyRoot?: string, siblingRoots: string[] = []): void {
     if (this.dir === globalDir()) throw new Error("The global configuration directory must differ from the project data directory");
-    const file = path.join(this.dir, "project.json");
+    const file = this.identityFile;
     const read = (): ProjectIdentity => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { version: 1, id: randomUUID(), root: legacyRoot ?? this.project, previousRoots: [] };
-    const validate = (value: ProjectIdentity) => {
-      if (value.version !== 1 || typeof value.id !== "string" || typeof value.root !== "string" || !path.isAbsolute(value.root) || !Array.isArray(value.previousRoots) || value.previousRoots.some(p => typeof p !== "string" || !path.isAbsolute(p))) throw new Error("Invalid project identity");
-    };
     this.identity = updateJsonFile(file, read, value => {
-      validate(value);
+      validateIdentity(value);
       this.moved = value.root !== this.project;
       const previousRoots = [...new Set([...value.previousRoots, ...(this.moved ? [value.root] : [])])];
-      // Older releases treated copies as moves. A prior location that still owns the UUID in a
-      // separate data directory establishes a copy, even after the copy has already been opened.
-      const here = fs.realpathSync.native(this.dir);
-      const pointsTo = (root: string, data: string): boolean => {
-        try { return path.relative(data, fs.realpathSync.native(path.join(root, DIR))) === ""; }
-        catch { return false; }
-      };
-      // If the original is gone, the desktop can also name another project it is opening. Verify
-      // that directory and its on-disk UUID here, even if its own Hub has not yet updated its root.
-      const copied = [...new Set([...previousRoots, ...siblingRoots])].some(root => {
-        try {
-          const other = fs.realpathSync.native(path.join(root, DIR));
-          if (!path.relative(here, other)) return false;
-          const owner: ProjectIdentity = JSON.parse(fs.readFileSync(path.join(other, "project.json"), "utf8"));
-          validate(owner);
-          if (owner.id !== value.id) return false;
-          if (siblingRoots.includes(root)) {
-            // A copy opened just before its source may still have the original UUID on disk.
-            return ![owner.root, ...owner.previousRoots].some(origin => pointsTo(origin, here));
-          }
-          return pointsTo(owner.root, other);
-        } catch { return false; }
-      });
-      return { ...value, id: copied ? randomUUID() : value.id, root: this.project, previousRoots };
-    }, validate);
+      return { ...value, id: this.isCopy(value.id, previousRoots, siblingRoots) ? randomUUID() : value.id, root: this.project, previousRoots };
+    }, validateIdentity);
+  }
+
+  /**
+   * Older releases treated copies as moves. A prior location that still owns the UUID in a separate data directory
+   * establishes a copy, even after the copy has already been opened. If the original is gone, the desktop can also
+   * name another project it is opening: that directory and its on-disk UUID are verified here, even if its own Hub
+   * has not yet updated its root.
+   */
+  private isCopy(id: string, previousRoots: string[], siblingRoots: string[]): boolean {
+    const here = fs.realpathSync.native(this.dir);
+    return [...new Set([...previousRoots, ...siblingRoots])].some(root => {
+      try {
+        const other = fs.realpathSync.native(path.join(root, DIR));
+        if (!path.relative(here, other)) return false;
+        const owner: ProjectIdentity = JSON.parse(fs.readFileSync(path.join(other, "project.json"), "utf8"));
+        validateIdentity(owner);
+        if (owner.id !== id) return false;
+        // A copy opened just before its source may still have the original UUID on disk.
+        if (siblingRoots.includes(root)) return ![owner.root, ...owner.previousRoots].some(origin => dataDirIs(origin, here));
+        return dataDirIs(owner.root, other);
+      } catch { return false; }
+    });
+  }
+
+  private get identityFile(): string {
+    return path.join(this.dir, "project.json");
   }
 
   get projectId(): string {
-    try { return this.identity?.id ?? JSON.parse(fs.readFileSync(path.join(this.dir, "project.json"), "utf8")).id ?? this.project; }
+    try { return this.identity?.id ?? JSON.parse(fs.readFileSync(this.identityFile, "utf8")).id ?? this.project; }
     catch { return this.project; }
   }
   get previousRoots(): string[] {
-    try { return this.identity?.previousRoots ?? JSON.parse(fs.readFileSync(path.join(this.dir, "project.json"), "utf8")).previousRoots ?? []; }
+    try { return this.identity?.previousRoots ?? JSON.parse(fs.readFileSync(this.identityFile, "utf8")).previousRoots ?? []; }
     catch { return []; }
   }
 
@@ -171,4 +186,11 @@ export class Paths {
 
   // Store-relative names (the store is rooted at `.xsb2/`).
   static transcript = (agentId: string, sessionId: string): string => `agents/${agentId}/sessions/${sessionId}.jsonl`;
+
+  // Project-relative names: what a backend is given of them stays valid when the project moves.
+  static contextDir = (agentId: string): string => path.posix.join(DIR, "agents", agentId, "context");
+  static contextFile = (agentId: string, ref: string): string => {
+    if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error("Invalid context reference.");
+    return path.posix.join(Paths.contextDir(agentId), `${ref}.txt`);
+  };
 }

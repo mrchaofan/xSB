@@ -1,12 +1,18 @@
 import { Accepted, ConversationArchive, ConversationEvent, Question, RpcError, failure, isTerminal, userVisibleUpdate } from "@xsb/protocol";
 import type { AgentSpec, SessionUpdate } from "@xsb/protocol";
-import { loadProjectConfig, updateProjectConfig } from "./config.ts";
+import { projectConfig, updateProjectConfig } from "./config.ts";
 import type { Hub } from "./hub.ts";
-import { Paths } from "./paths.ts";
 import type { LiveSession } from "./session.ts";
+import type { Fold } from "./transcript.ts";
 import { ops } from "./state.ts";
 
 const WEEK = 7 * 24 * 60 * 60 * 1000;
+
+/** When the conversation last had a message. Opening history, renaming, and changing settings add no time. */
+const LAST_MESSAGE: Fold<{ at?: number }> = {
+  init: () => ({}),
+  step(last, { ts, update }) { if (update && isMessage(update)) last.at = Date.parse(ts); },
+};
 
 function isMessage(update: SessionUpdate): boolean {
   const visible = userVisibleUpdate(update);
@@ -21,7 +27,6 @@ export class Archive {
   private timer?: NodeJS.Timeout;
   private lastBlocked = new Set<string>();
   private refreshPending = false;
-  private messages = new WeakMap<LiveSession, { bytes: number; cutoff: number; latest?: number }>();
 
   constructor(hub: Hub) { this.hub = hub; }
 
@@ -102,26 +107,8 @@ export class Archive {
     return this.write(agent, archived, Date.now());
   }
 
-  private hasRecentMessage(session: LiveSession, cutoff: number): boolean {
-    const file = Paths.transcript(session.agentId, session.id);
-    const bytes = this.hub.state.store.bytes(file);
-    const cached = this.messages.get(session);
-    if (cached?.bytes === bytes) {
-      if (cached.latest !== undefined) return cached.latest >= cutoff;
-      if (cached.cutoff <= cutoff) return false;
-    }
-    let latest: number | undefined;
-    for (const { record: { ts, update } } of this.hub.state.store.readBackwardEntries(file, bytes)) {
-      const timestamp = Date.parse(ts);
-      if (timestamp < cutoff) break;
-      if (update && isMessage(update)) { latest = timestamp; break; }
-    }
-    this.messages.set(session, { bytes, cutoff, latest });
-    return latest !== undefined;
-  }
-
   sweep(at = Date.now()): { autoArchive: boolean } {
-    const autoArchive = loadProjectConfig(this.hub.paths).autoArchive ?? true;
+    const autoArchive = projectConfig(this.hub.paths).autoArchive ?? true;
     if (!autoArchive || this.hub.stopping) return { autoArchive };
     const cutoff = at - WEEK;
     const candidates = new Map<string, AgentSpec>();
@@ -136,8 +123,8 @@ export class Archive {
     for (const id of blocked) candidates.delete(id);
     for (const session of this.hub.live.values()) {
       if (!candidates.has(session.agentId)) continue;
-      // Existing transcripts are the authoritative clock. Opening history, renaming, and changing settings add no time.
-      if (Date.parse(session.rec.createdAt) >= cutoff || this.hasRecentMessage(session, cutoff)) candidates.delete(session.agentId);
+      // Existing transcripts are the authoritative clock.
+      if (Date.parse(session.rec.createdAt) >= cutoff || (session.transcript.fold(LAST_MESSAGE).at ?? -Infinity) >= cutoff) candidates.delete(session.agentId);
     }
     // No await between the eligibility snapshot and the membership commit.
     if (candidates.size) {

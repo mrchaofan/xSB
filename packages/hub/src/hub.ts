@@ -16,14 +16,13 @@ import type { HubHooks } from "./lifecycle.ts";
 import fs from "node:fs";
 import net from "node:net";
 import { Agents, Connection, Ledger, PluginPublication, RpcError, Tasks, failure, errorMessage } from "@xsb/protocol";
-import type { AgentInfo, AgentSpec, McpServer } from "@xsb/protocol";
+import type { AgentInfo, AgentSpec, Language, McpServer } from "@xsb/protocol";
 import { Store, atomicWrite, syncDirectory } from "@xsb/store";
 import { Client } from "./acp-server.ts";
 import { auditHook, auditReports } from "./audit.ts";
 import { BackendPool } from "./backends.ts";
-import { consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
-import { contextPolicy } from "./context.ts";
-
+import { adoptProjectLanguage, backendLimits, backendSpec, consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
+import type { BackendLimits } from "./config.ts";
 import { Delivery } from "./delivery.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
@@ -37,8 +36,8 @@ import { randomBytes } from "node:crypto";
 import { Paths } from "./paths.ts";
 import { Requests } from "./requests.ts";
 import { conversationPrompt, conversationRecord, isXsbText } from "./prompts.ts";
-import { contextFile, contextRef } from "./context.ts";
-import { turnsSinceCleared } from "./transcript.ts";
+import { contextRef } from "./context.ts";
+import { Transcript, turnsSinceCleared } from "./transcript.ts";
 import { Boundaries, Question } from "@xsb/protocol";
 import type { SessionUpdate } from "@xsb/protocol";
 import path from "node:path";
@@ -259,8 +258,18 @@ export class Hub {
   }
 
   /** The context limits of an agent's backend (config.ts, `BACKEND_LIMITS`): set per backend on this machine. */
-  policy(agentId: string) {
-    return contextPolicy(this.agent(agentId).backend);
+  limits(agentId: string): BackendLimits {
+    return backendLimits(this.agent(agentId).backend);
+  }
+
+  /** The project's working language: English until a client or the user has set one. */
+  get language(): Language {
+    return projectLanguage(this.paths) ?? "en";
+  }
+
+  /** A client says which language its user reads. A config file that cannot be written leaves the handshake be. */
+  adoptLanguage(language: unknown): void {
+    try { adoptProjectLanguage(this.paths, language); } catch (error) { this.log(`project language not saved: ${errorMessage(error)}`); }
   }
 
   /** What a conversation's backend session is started with that a plugin change can alter: its tools and prompt. */
@@ -307,7 +316,7 @@ export class Hub {
   systemPromptFor(agent: AgentSpec, clientMcp: McpServer[] = []): string {
     const tools = this.toolServers(clientMcp).map((t) => t.server.name).join("\n");
     const instructions = [`Working directory: ${agent.workspace}.`, this.instructions(agent.id), tools].filter(Boolean).join("\n\n");
-    return conversationPrompt(agent.name, projectLanguage(this.paths), instructions, consultationSettings(this.paths).effective);
+    return conversationPrompt(agent.name, this.language, instructions, consultationSettings(this.paths).effective);
   }
 
   /**
@@ -326,13 +335,13 @@ export class Hub {
     const spec: AgentSpec = {
       id,
       conversation: true,
-      name: title?.trim() || (projectLanguage(this.paths) === "zh-CN" ? "新会话" : "New session"),
+      name: title?.trim() || (this.language === "zh-CN" ? "新会话" : "New session"),
       description: "",
       backend,
       workspace: this.paths.project,
       createdAt: now(),
     };
-    this.backends.spec(spec);
+    backendSpec(backend, id);
     const rec: SessionRec = {
       id: sessionId,
       agentId: id,
@@ -373,6 +382,35 @@ export class Hub {
   }
 
   /**
+   * The user's choices for a main conversation (`Agents.set`). Its backend changes in place only while it has no
+   * records; one with records moves to a new conversation (`migrate`), whose model reads this one as history.
+   */
+  setAgent(agentId: string, change: { title?: string; avatar?: string; backend?: string }): void {
+    const agent = this.state.agents.get(agentId);
+    if (!agent || agent.deleted) throw RpcError.notFound(`agent ${agentId}`);
+    let next = agent;
+    if (change.avatar !== undefined) {
+      const { avatar: _, ...rest } = next;
+      next = change.avatar ? { ...rest, avatar: change.avatar } : rest;
+    }
+    if (change.backend !== undefined && change.backend !== agent.backend) {
+      backendSpec(change.backend, agentId);
+      const session = this.mainSession(agentId);
+      if (session.busy) throw turnRunning();
+      if (conversed(session.rec))
+        throw new RpcError(-32602, "This conversation has records; switching backends moves it to a new conversation.", { errorKind: "backend_started" });
+      next = { ...next, backend: change.backend };
+      // Its backend session held nothing, and the new backend opens its own. Without `conversed: false` a cleared
+      // `backendFresh` would read as records (`conversed`, for older records).
+      session.save({ conversed: false, ...(session.rec.backendSessionId ? { backendSessionId: undefined, backendFresh: undefined, backend: undefined, selectedConfig: undefined } : {}) });
+      this.backends.stop(agentId);
+    }
+    this.state.commit([ops.putAgent(next)]);
+    if (change.title !== undefined) this.mainSession(agentId).save({ title: change.title, titleEdited: true });
+    this.agentChanged(agentId);
+  }
+
+  /**
    * Move a main conversation onto another backend (`Agents.migrate`): a new conversation on it, whose model reads the
    * frozen workspace snapshot of the old one. Its first message names that file. Only the
    * main conversation moves. The old conversation stays, as it was.
@@ -380,12 +418,12 @@ export class Hub {
   migrate(agentId: string, backend: string): LiveSession {
     const agent = this.agent(agentId);
     const old = this.mainSession(agentId);
-    if (old.busy) throw new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
-    this.backends.spec({ ...agent, backend });
+    if (old.busy) throw turnRunning();
+    backendSpec(backend, agentId);
     const title = old.rec.title ?? agent.name;
     const prior = old.migrationSource();
-    const earlier = prior ? fs.readFileSync(path.join(this.paths.project, contextFile(agentId, prior.ref)), "utf8") : undefined;
-    const record = conversationRecord(title, agent.backend, turnsSinceCleared(this.state.store, agentId, old.id), earlier);
+    const earlier = prior ? fs.readFileSync(path.join(this.paths.project, Paths.contextFile(agentId, prior.ref)), "utf8") : undefined;
+    const record = conversationRecord(title, agent.backend, turnsSinceCleared(old.transcript), earlier);
     const nextId = newId("chat");
     const { ref } = contextRef(this.paths, nextId, record);
     const created = this.createConversation(backend, title, undefined, {
@@ -475,7 +513,7 @@ export class Hub {
   /** A record an earlier version let be named after xsb's own words is named again, as it was first: after the user's. */
   private titled(rec: SessionRec): SessionRec {
     if (rec.titleEdited || !rec.title || !isXsbText(rec.title)) return rec;
-    const said = turnsSinceCleared(this.state.store, rec.agentId, rec.id).flatMap((turn) => turn.inputs);
+    const said = turnsSinceCleared(new Transcript(this.state.store, rec.agentId, rec.id)).flatMap((turn) => turn.inputs);
     const first = said.find((input) => input.origin.kind === "user" && input.text.trim() && !isXsbText(input.text));
     const named = { ...rec, title: first?.text.trim().slice(0, 64) };
     this.state.commit([ops.putSession(named)]);
@@ -540,6 +578,8 @@ export class Hub {
     this.publicationTokens.delete(token);
   }
 }
+
+const turnRunning = () => new RpcError(-32602, "The conversation's current turn has not ended; switch its backend once it has.", { errorKind: "turn_running" });
 
 /** Bytes a file or folder takes, 0 if it is not there. */
 function sizeOf(file: string): number {

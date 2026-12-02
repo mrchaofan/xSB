@@ -41,8 +41,9 @@ test("clicking a file registers a preview without adding it to Files, and docume
   fs.writeFileSync(file, "# Hello");
   fs.writeFileSync(sibling, "# Next");
   const peer = { onNotification() {}, onRequest() {}, closed: new Promise(() => {}), close() {},
-    request(method: string) { assert.equal(method, History.files); return { files: [{ path: sibling, agentId: "reviewer" }] }; } };
+    request(method: string) { assert.equal(method, History.files); return { files: [{ path: sibling }] }; } };
   const ws = new Workspace(new Paths(project), peer as any, String, () => {});
+  (ws as any).agents.set("reviewer", { id: "reviewer", mainSessionId: "owner" });
   t.after(() => ws.close());
   const artifact = ws.openArtifact("docs/%E6%96%87%E6%A1%A3%20a.md:12", "writer");
   assert.equal(artifact.id, file);

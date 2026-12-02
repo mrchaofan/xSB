@@ -21,7 +21,6 @@ import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
 import type { Hub } from "./hub.ts";
 import type { LiveSession, RequestScope } from "./session.ts";
-import { Paths } from "./paths.ts";
 import { deferred, newId, type Deferred } from "./util.ts";
 
 const validator = new Ajv({ strict: false, validateFormats: false });
@@ -248,8 +247,7 @@ export class Requests {
       // A pre-index transcript is scanned once. Only the latest state of each native form matters.
       const open: Question[] = [];
       const seen = new Set<string>();
-      const file = Paths.transcript(session.agentId, session.id);
-      for (const { record } of state.store.readBackwardEntries(file, state.store.completeBytes(file))) {
+      for (const { record } of session.transcript.backward()) {
         const q = record.update?._meta?.[Question.key] as Question | undefined;
         if (q?.source !== "acp" || seen.has(q.id)) continue;
         seen.add(q.id);

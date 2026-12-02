@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { boundedText, contentTokens, contextFile, contextOverflow, contextRef, textTokens } from "../src/context.ts";
+import { boundedText, contentTokens, contextOverflow, contextRef, textTokens } from "../src/context.ts";
 import { Paths } from "../src/paths.ts";
 
 test("bounded excerpts point to the exact original in the receiving agent's workspace files", (t) => {
@@ -17,9 +17,9 @@ test("bounded excerpts point to the exact original in the receiving agent's work
     assert.match(envelope.context_ref, /^\.xsb2\/agents\/a\/context\/[0-9a-f]{64}\.txt$/);
     assert.equal(fs.readFileSync(path.join(dir, envelope.context_ref), "utf8"), body);
     const ref = path.basename(envelope.context_ref, ".txt");
-    assert.equal(fs.existsSync(path.join(dir, contextFile("b", ref))), false);
+    assert.equal(fs.existsSync(path.join(dir, Paths.contextFile("b", ref))), false);
   }
-  assert.throws(() => contextFile("a", "../../secret"), /Invalid/);
+  assert.throws(() => Paths.contextFile("a", "../../secret"), /Invalid/);
 });
 
 test("small content is unchanged and references are stable", (t) => {

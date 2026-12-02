@@ -3,8 +3,7 @@ import { Discarded, History, OriginExt, RpcError, fileChanges, fileEditInput, fi
 import type { ContentBlock, FileChange, HistoryImage, OriginMeta, SessionUpdate } from "@xsb/protocol";
 import type { Hub } from "./hub.ts";
 import type { LiveSession } from "./session.ts";
-import type { Store } from "@xsb/store";
-import { Paths } from "./paths.ts";
+import type { Fold, Transcript } from "./transcript.ts";
 
 /** Codex image generation can report a local savedPath alongside its inline image or file id. */
 function savedOutput(output: unknown): string | undefined {
@@ -63,83 +62,53 @@ type FileCall = {
   savedPath?: string | null;
   completedAt?: { ts: string; order: number };
 };
-type ToolEvent = Omit<FileCall, "completedAt"> & { id: string; ts: string; order: number };
-type SessionFiles = { bytes: number; calls: Map<string, FileCall> };
-const bySession = new WeakMap<LiveSession, SessionFiles>();
 
-/** Read only the transcript tail since the last request. Keep file metadata in memory,
- * never patch text, terminal output or inline image data. The transcript remains authoritative.
- */
-function sessionFiles(session: LiveSession, store: Store) {
-  const file = Paths.transcript(session.agentId, session.id);
-  const size = store.bytes(file);
-  let cache = bySession.get(session);
-  if (!cache || size < cache.bytes) {
-    cache = { bytes: 0, calls: new Map() };
-    bySession.set(session, cache);
-  }
-  if (size === cache.bytes) return cache.calls.values();
-  const tail: ToolEvent[] = [];
-  for (const { record, offset } of store.readBackwardEntries(file, size)) {
-    if (offset < cache.bytes) break;
+/** File metadata of each tool call, never text, terminal output or inline image data. The transcript stays authoritative. */
+const FILE_CALLS: Fold<Map<string, FileCall>> = {
+  init: () => new Map(),
+  step(calls, record, offset) {
     const u = record.update;
-    if ((u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update") || typeof u.toolCallId !== "string") continue;
-    if (u.status === undefined && u.name === undefined && u.rawInput === undefined && u.content === undefined && u.rawOutput === undefined) continue;
-    tail.push({
-      id: u.toolCallId, status: u.status, name: u.name,
-      input: u.rawInput === undefined ? undefined : fileEditInput(u.rawInput) ?? null,
-      changes: u.content === undefined ? undefined : fileChanges(u.content),
-      savedPath: u.rawOutput === undefined ? undefined : savedOutput(u.rawOutput) ?? null,
-      ts: record.ts ?? "", order: record.toolOrder ?? offset,
-    });
-  }
-  for (const event of tail.reverse()) {
-    const call: FileCall = cache.calls.get(event.id) ?? {};
-    if (event.status !== undefined && event.status !== call.status) {
-      call.status = event.status;
-      call.completedAt = event.status === "completed" ? { ts: event.ts, order: event.order } : undefined;
+    if ((u?.sessionUpdate !== "tool_call" && u?.sessionUpdate !== "tool_call_update") || typeof u.toolCallId !== "string") return;
+    const call = calls.get(u.toolCallId) ?? {};
+    if (u.status !== undefined && u.status !== call.status) {
+      call.status = u.status;
+      call.completedAt = u.status === "completed" ? { ts: record.ts ?? "", order: record.toolOrder ?? offset } : undefined;
     }
-    if (event.name !== undefined) call.name = event.name;
-    if (event.input !== undefined) call.input = event.input;
-    if (event.changes !== undefined) call.changes = event.changes;
-    if (event.savedPath !== undefined) call.savedPath = event.savedPath;
-    cache.calls.set(event.id, call);
-  }
-  cache.bytes = size;
-  return cache.calls.values();
-}
+    if (u.name !== undefined) call.name = u.name;
+    if (u.rawInput !== undefined) call.input = fileEditInput(u.rawInput) ?? null;
+    if (u.content !== undefined) call.changes = fileChanges(u.content);
+    if (u.rawOutput !== undefined) call.savedPath = savedOutput(u.rawOutput) ?? null;
+    calls.set(u.toolCallId, call);
+  },
+};
 
-export function historyFiles(hub: Hub, session: LiveSession) {
-  const completed: { ts: string; order: number; agentId: string; changes?: FileChange[]; savedPath?: string | null }[] = [];
-  for (const call of sessionFiles(session, hub.state.store)) {
-    if (!call.completedAt) continue;
+/** The files a conversation's completed tool calls left in its workspace, in the order they were last written. */
+export function historyFiles(hub: Hub, session: LiveSession): { files: { path: string }[] } {
+  const completed = [...session.transcript.fold(FILE_CALLS).values()].flatMap((call) => {
     const savedPath = call.savedPath ?? (call.changes?.length ? undefined : fileEditPath(call.name, call.input));
-    if (call.changes?.length || savedPath)
-      completed.push({ ...call.completedAt, agentId: session.agentId, changes: call.changes, savedPath });
-  }
-  completed.sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
-  const files = new Map<string, string>();
-  for (const { changes, savedPath, agentId } of completed) {
-    const workspace = hub.agent(agentId).workspace;
-    const resolve = (target: string) => hub.paths.resolveStored(path.resolve(workspace, target));
+    return call.completedAt && (call.changes?.length || savedPath) ? [{ ...call.completedAt, changes: call.changes, savedPath }] : [];
+  }).sort((a, b) => a.ts.localeCompare(b.ts) || a.order - b.order);
+  const workspace = hub.agent(session.agentId).workspace;
+  const resolve = (target: string) => hub.paths.resolveStored(path.resolve(workspace, target));
+  const files = new Set<string>();
+  for (const { changes, savedPath } of completed) {
     for (const change of changes ?? []) {
-      const file = resolve(change.path);
       if (change.operation === "move") files.delete(resolve(change.oldPath));
-      if (change.operation === "delete") files.delete(file);
-      else files.set(file, agentId);
+      if (change.operation === "delete") files.delete(resolve(change.path));
+      else files.add(resolve(change.path));
     }
-    if (savedPath) files.set(resolve(savedPath), agentId);
+    if (savedPath) files.add(resolve(savedPath));
   }
-  return { files: [...files].map(([path, agentId]) => ({ path, agentId })) };
+  return { files: [...files].map((file) => ({ path: file })) };
 }
 
 /** Page by logical turns. An owned run can start and produce output before its input receipt arrives. */
-export function historyPage(store: Store, agentId: string, sessionId: string, before?: number, turns = 10) {
+export function historyPage(transcript: Transcript, sessionId: string, before?: number, turns = 10) {
   const reversed: SessionUpdate[] = [];
   const owners = new Set<string>();
   const turnsWithEntries = new Set<string>();
   let first: { offset: number; length: number } | undefined;
-  for (const { offset, record } of store.readBackwardEntries(Paths.transcript(agentId, sessionId), before)) {
+  for (const { offset, record } of transcript.backward(before)) {
     const update = historyUpdate(record.update, sessionId, offset);
     // Plans that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
     if (!update || update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") continue;
@@ -165,9 +134,9 @@ export function historyPage(store: Store, agentId: string, sessionId: string, be
   return { updates: reversed.reverse(), cursor: null };
 }
 
-export function historyImage(store: Store, agentId: string, ref: HistoryImage): ContentBlock {
+export function historyImage(transcript: Transcript, ref: HistoryImage): ContentBlock {
   if (!Number.isSafeInteger(ref.offset) || ref.offset < 0 || !Number.isSafeInteger(ref.index) || ref.index < -1) throw RpcError.invalidParams("invalid image reference");
-  const update = store.readAt(Paths.transcript(agentId, ref.sessionId), ref.offset)?.update;
+  const update = transcript.at(ref.offset)?.update;
   const view = update && userVisibleUpdate(update);
   const original = update?._meta?.[Discarded.key] as Discarded | undefined;
   const discarded = view?._meta?.[Discarded.key] as Discarded | undefined;

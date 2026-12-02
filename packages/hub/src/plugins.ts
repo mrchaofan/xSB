@@ -23,18 +23,17 @@
  *
  * Settings live in the config files (config.ts): `plugins.<name>.enabled: false` turns one off on this machine or in
  * a project. A project's plugins travel with its folder and may come from someone else: they start once this
- * machine approved them (`approvedPlugins`, fingerprints of what they start).
+ * machine approved them (trust.json, config.ts: fingerprints of what they start).
  *
  * Nothing here throws on what it finds: a missing folder is none, a broken plugin is listed with its problem and
  * left out, an unreadable config file is read as empty. Changing a setting in a config file that cannot be read is
- * refused, so that what the user wrote in it is not overwritten (config.ts, `updateJson`).
+ * refused, so that what the user wrote in it is not overwritten (config.ts, `writeConfig`).
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@xsb/protocol";
-import { globalDir, globalConfiguration, projectConfig, updateGlobalConfig, updateProjectConfig } from "./config.ts";
-import { approvedFingerprints, recordPluginApproval } from "./trust.ts";
+import { approvedFingerprints, globalDir, globalConfiguration, projectConfig, recordPluginApproval, updateGlobalConfig, updateProjectConfig } from "./config.ts";
 import { shipped, type Paths } from "./paths.ts";
 
 export type PluginScope = "builtin" | "global" | "project";
@@ -130,12 +129,10 @@ function serversOf(p: Found): McpServer[] {
   });
 }
 
-/** Plugins turned off in a config, whatever shape a hand edit left it in. */
-const offIn = (config: { plugins?: unknown }): Set<string> => {
-  const set = config.plugins && typeof config.plugins === "object" ? config.plugins as Record<string, { enabled?: unknown }> : {};
-  return new Set(Object.entries(set).filter(([, v]) => v && typeof v === "object" && v.enabled === false).map(([name]) => name));
-};
-/** The machine's approved fingerprints, whatever shape a hand edit left them in. */
+/** Plugins turned off in a config (config.ts has checked their shape). */
+const offIn = (config: { plugins?: Record<string, { enabled?: boolean }> }): Set<string> =>
+  new Set(Object.entries(config.plugins ?? {}).filter(([, v]) => v.enabled === false).map(([name]) => name));
+/** The machine's approved fingerprints from before trust.json, whatever shape a hand edit left them in. */
 const approvedIn = (config: { approvedPlugins?: unknown }): Set<string> =>
   new Set(Array.isArray(config.approvedPlugins) ? config.approvedPlugins.filter((x): x is string => typeof x === "string") : []);
 

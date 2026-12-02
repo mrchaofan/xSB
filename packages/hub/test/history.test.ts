@@ -14,6 +14,7 @@ import { Hub } from "../src/hub.ts";
 import { initProject } from "../src/config.ts";
 import { ops } from "../src/state.ts";
 import { historyPage, historyImage, historyFiles, historyUpdate } from "../src/history.ts";
+import { Transcript } from "../src/transcript.ts";
 
 test("history pages keep multi-block messages intact and fetch normal and discarded images on demand", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-"));
@@ -33,7 +34,7 @@ test("history pages keep multi-block messages intact and fetch normal and discar
     const all: any[] = [];
     let before: number | undefined;
     do {
-      const page = historyPage(store, "a", "s", before);
+      const page = historyPage(new Transcript(store, "a", "s"), "s", before);
       assert.ok(JSON.stringify(page).length < 15000);
       all.unshift(...page.updates);
       if (page.cursor === null) break;
@@ -43,15 +44,15 @@ test("history pages keep multi-block messages intact and fetch normal and discar
     assert.equal(all.length, updates.length);
     assert.deepEqual(all.filter(u => u.sessionUpdate === "user_message_chunk" && u.content.type === "text").map(u => u.content.text), updates.filter(u => u.sessionUpdate === "user_message_chunk" && u.content.type === "text").map(u => u.content.text));
     const ref = all.find(u => u.content?.type === "image").content._meta[History.imageKey];
-    assert.deepEqual(historyImage(store, "a", ref), image);
+    assert.deepEqual(historyImage(new Transcript(store, "a", "s"), ref), image);
     const visibleImages = all.at(-1)._meta[Discarded.key].content;
     assert.equal(visibleImages.length, 1);
     const discarded = visibleImages[0]._meta[History.imageKey];
     assert.equal(discarded.index, 1, "references address the original stored block");
-    assert.deepEqual(historyImage(store, "a", discarded), image);
-    assert.throws(() => historyImage(store, "a", { ...discarded, index: 0 }), /history image/);
-    assert.throws(() => historyImage(store, "a", { ...ref, offset: -1 }));
-    assert.throws(() => historyImage(store, "a", { ...ref, offset: 0 }));
+    assert.deepEqual(historyImage(new Transcript(store, "a", "s"), discarded), image);
+    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...discarded, index: 0 }), /history image/);
+    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...ref, offset: -1 }));
+    assert.throws(() => historyImage(new Transcript(store, "a", "s"), { ...ref, offset: 0 }));
     const records = [...store.readBackwardEntries(file, undefined, 7)];
     assert.equal(records.length, updates.length);
     assert.deepEqual(records.map(r => store.readAt(file, r.offset)), records.map(r => r.record));
@@ -70,10 +71,10 @@ test("history pagination counts visible inputs across runs of model-only deliver
   append("recent", "mixed in hidden block", true);
   append("recent", "second block");
   for (let i = 0; i < 4; i++) append("tail-" + i, "second hidden run", true);
-  const page = historyPage(store, "a", "s", undefined, 1);
+  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
   assert.deepEqual(page.updates.map(u => u.content.text), ["first block", "second block"]);
   assert.notEqual(page.cursor, null);
-  const older = historyPage(store, "a", "s", page.cursor!, 1);
+  const older = historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1);
   assert.deepEqual(older.updates.map(u => u.content.text), ["older user input"]);
   assert.equal(older.cursor, null);
 });
@@ -100,11 +101,11 @@ test("history pages keep all inputs and runs of a turn together, including outpu
     event(run("r4", "t3")), event(run("r4", "t3", "idle")), // no visible input or output
   ];
   for (const update of [...oldest, ...older, ...recent]) store.append(file, { update }, false);
-  const page = historyPage(store, "a", "s", undefined, 1);
+  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
   assert.deepEqual(page.updates, recent);
-  const previous = historyPage(store, "a", "s", page.cursor!, 1);
+  const previous = historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1);
   assert.deepEqual(previous.updates, older, "a turn with only visible output still counts");
-  assert.deepEqual(historyPage(store, "a", "s", previous.cursor!, 1), { updates: oldest, cursor: null });
+  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", previous.cursor!, 1), { updates: oldest, cursor: null });
 });
 
 test("legacy steered input stays on the page of its opening message", t => {
@@ -117,9 +118,9 @@ test("legacy steered input stays on the page of its opening message", t => {
   const older = [input("older"), output("old reply"), input("old steer", true), output("old conclusion")];
   const recent = [input("newer"), output("new reply"), input("new steer", true), output("new conclusion")];
   for (const update of [...older, ...recent]) store.append(file, { update }, false);
-  const page = historyPage(store, "a", "s", undefined, 1);
+  const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
   assert.deepEqual(page.updates, recent);
-  assert.deepEqual(historyPage(store, "a", "s", page.cursor!, 1), { updates: older, cursor: null });
+  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1), { updates: older, cursor: null });
 });
 
 test("a plain ACP subscriber sees only the user-facing part of a system input live, on replay and in paged history", async t => {
@@ -190,17 +191,17 @@ test("successful native file changes across a conversation survive paging, renam
     main.feed.emit(event("failed", { status: "failed", content: diff([{ operation: "modify", path: cover }]) }));
     assert.deepEqual(files(), []);
     main.feed.emit(event("write", { status: "completed" }));
-    assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
+    assert.deepEqual(files(), [{ path: report }]);
     for (const id of ["edit", "edit-again"]) {
       main.feed.emit(event(id, { name: "Edit", status: "completed", content: diff([{ operation: "modify", path: "report.md" }]) }));
-      assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
+      assert.deepEqual(files(), [{ path: report }]);
     }
 
     main.feed.emit(event("rename", { status: "completed", content: diff([{ operation: "move", oldPath: "report.md", path: "final.md" }]) }));
     main.feed.emit(event("write", { status: "completed" })); // A repeated terminal update must not resurrect the old path.
     for (let i = 0; i < 14; i++)
       main.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m" + i, content: { type: "text", text: "later message" } });
-    assert.deepEqual(files(), [{ path: final, agentId: main.agentId }]);
+    assert.deepEqual(files(), [{ path: final }]);
     main.feed.emit(event("delete", { status: "completed", content: diff([{ operation: "delete", path: final }]) }));
     assert.deepEqual(files(), []);
 
@@ -210,7 +211,7 @@ test("successful native file changes across a conversation survive paging, renam
     main.feed.emit(event("inline-image", { status: "completed", rawOutput: { status: "completed", result: "base64" } }));
     main.feed.emit(event("preview", { content: diff([{ operation: "add", path: final }]) }));
     main.feed.emit(event("preview", { status: "completed", content: null }));
-    assert.deepEqual(files(), [{ path: cover, agentId: main.agentId }]);
+    assert.deepEqual(files(), [{ path: cover }]);
 
     const notebook = path.join(dir, "work.ipynb");
     main.feed.emit(event("notebook", { name: "NotebookEdit", status: "in_progress" }));
@@ -222,7 +223,7 @@ test("successful native file changes across a conversation survive paging, renam
     main.feed.emit(event("fill", { name: "Edit", status: "completed" }));
     main.feed.emit(event("unchanged", { name: "Write", status: "completed", rawInput: { file_path: report } }));
     main.feed.emit(event("read-notebook", { name: "Read", status: "completed", rawInput: { notebook_path: report } }));
-    assert.deepEqual(files(), [cover, notebook, final].map(path => ({ path, agentId: main.agentId })));
+    assert.deepEqual(files(), [cover, notebook, final].map(path => ({ path })));
     const restarted = new Hub(dir);
     assert.deepEqual(historyFiles(restarted, restarted.session(main.id)).files, files());
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -257,7 +258,7 @@ test("desktop history subscribers receive legacy tool starts live and in pages, 
   const page = await client.request<HistoryPage>(History.page, { sessionId: session.id });
   assert.deepEqual(live, [{ ...start, rawInput: target }, end]);
   assert.deepEqual(page.updates.filter(u => u.toolCallId === "edit"), live);
-  assert.deepEqual(historyFiles(hub, session).files, [{ path: path.join(dir, "notes.ipynb"), agentId: session.agentId }]);
+  assert.deepEqual(historyFiles(hub, session).files, [{ path: path.join(dir, "notes.ipynb") }]);
 });
 
 test("desktop subscribes without reading histories, pages the visible chat and receives live images as references", async t => {
