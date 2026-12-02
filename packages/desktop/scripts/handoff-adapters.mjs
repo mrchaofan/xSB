@@ -30,7 +30,8 @@ export function handoffAdapter(name) {
   };
   const seen = new Set();
   return { name: `xsb-handoff-${name}`, transform(code, id) {
-    const file = Object.keys(files).find(file => id.endsWith(`/@agentclientprotocol/${name}/dist/${file}`));
+    const modulePath = id.replaceAll('\\', '/');
+    const file = Object.keys(files).find(file => modulePath.endsWith(`/@agentclientprotocol/${name}/dist/${file}`));
     if (!file) return;
     for (const [before, after] of files[file]) {
       if (code.split(before).length !== 2) throw Error(`Review ${name}/${file}: upstream handoff integration point changed (${before.trim()})`);
