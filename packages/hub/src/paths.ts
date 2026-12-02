@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { globalDir, updateJsonFile } from "./config.ts";
 
 export type PathRef = { base: "project" | "data" | "external"; path: string };
-type ProjectIdentity = { version: 1; id: string; root: string; previousRoots: string[] };
+type ProjectIdentity = { version: 2; id: string; root: string; previousRoots: string[] };
 
 /** The project's own directory. Machine settings stay in `~/.xsb2_global` (config.ts, `globalDir`). */
 export const DIR = ".xsb2";
@@ -30,8 +30,12 @@ export const DIR = ".xsb2";
 /** Companion executables live next to the source or bundled module. */
 export const shipped = (name: string): string => fileURLToPath(new URL(`../${name}/`, import.meta.url));
 
+/** Another project's identity is read whatever release wrote it: its id and roots mean the same in each version. */
+const isIdentity = (value: ProjectIdentity): boolean => typeof value.id === "string" && typeof value.root === "string" && path.isAbsolute(value.root) &&
+  Array.isArray(value.previousRoots) && value.previousRoots.every(p => typeof p === "string" && path.isAbsolute(p));
+
 function validateIdentity(value: ProjectIdentity): void {
-  if (value.version !== 1 || typeof value.id !== "string" || typeof value.root !== "string" || !path.isAbsolute(value.root) || !Array.isArray(value.previousRoots) || value.previousRoots.some(p => typeof p !== "string" || !path.isAbsolute(p))) throw new Error("Invalid project identity");
+  if (value.version !== 2 || !isIdentity(value)) throw new Error("Invalid project identity");
 }
 
 /** Whether the project at `root` keeps its data in `data`. */
@@ -63,36 +67,33 @@ export class Paths {
 
   /**
    * Record where the project is now (`project.json`): a project found elsewhere than it was recorded has moved
-   * (`moved`), unless it is a copy, which takes a new identity. `legacyRoot` is where a project from before
-   * `project.json` was.
+   * (`moved`), unless it is a copy, which takes a new identity. `siblingRoots`: other projects the desktop is opening.
    */
-  prepare(legacyRoot?: string, siblingRoots: string[] = []): void {
+  prepare(siblingRoots: string[] = []): void {
     if (this.dir === globalDir()) throw new Error("The global configuration directory must differ from the project data directory");
     const file = this.identityFile;
-    const read = (): ProjectIdentity => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { version: 1, id: randomUUID(), root: legacyRoot ?? this.project, previousRoots: [] };
+    const read = (): ProjectIdentity => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { version: 2, id: randomUUID(), root: this.project, previousRoots: [] };
     this.identity = updateJsonFile(file, read, value => {
       validateIdentity(value);
       this.moved = value.root !== this.project;
       const previousRoots = [...new Set([...value.previousRoots, ...(this.moved ? [value.root] : [])])];
-      return { ...value, id: this.isCopy(value.id, previousRoots, siblingRoots) ? randomUUID() : value.id, root: this.project, previousRoots };
+      return { ...value, id: this.isCopy(value.id, this.moved ? [value.root] : [], siblingRoots) ? randomUUID() : value.id, root: this.project, previousRoots };
     }, validateIdentity);
   }
 
   /**
-   * Older releases treated copies as moves. A prior location that still owns the UUID in a separate data directory
-   * establishes a copy, even after the copy has already been opened. If the original is gone, the desktop can also
-   * name another project it is opening: that directory and its on-disk UUID are verified here, even if its own Hub
-   * has not yet updated its root.
+   * Whether this project is a copy of one at `roots` or `siblingRoots`: one that still owns the id in a separate data
+   * directory. The desktop can name another project it is opening (`siblingRoots`): that directory and its on-disk id
+   * are checked even if its own Hub has not yet updated its root.
    */
-  private isCopy(id: string, previousRoots: string[], siblingRoots: string[]): boolean {
+  isCopy(id: string, roots: string[], siblingRoots: string[]): boolean {
     const here = fs.realpathSync.native(this.dir);
-    return [...new Set([...previousRoots, ...siblingRoots])].some(root => {
+    return [...new Set([...roots, ...siblingRoots])].some(root => {
       try {
         const other = fs.realpathSync.native(path.join(root, DIR));
         if (!path.relative(here, other)) return false;
         const owner: ProjectIdentity = JSON.parse(fs.readFileSync(path.join(other, "project.json"), "utf8"));
-        validateIdentity(owner);
-        if (owner.id !== id) return false;
+        if (!isIdentity(owner) || owner.id !== id) return false;
         // A copy opened just before its source may still have the original UUID on disk.
         if (siblingRoots.includes(root)) return ![owner.root, ...owner.previousRoots].some(origin => dataDirIs(origin, here));
         return dataDirIs(owner.root, other);

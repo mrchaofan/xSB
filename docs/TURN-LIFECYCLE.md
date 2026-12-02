@@ -50,7 +50,7 @@ xSB 以可观察的**插入回执**为边界：ACP `session/prompt` 确认插入
 
 写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；turn 失败、连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对结果。之后若出现真实插入证据，仍可升级为 inserted。
 
-重启时（`Delivery.restart` → `Kernel.restart`，一个事务），后端已经收进对话的输入（inserted、seen、inserted_unprocessed）原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不再交给会话：发出过的记 `insertion_uncertain`，其余记丢弃，对话记录写 `dev.xsb/discarded`（原因 `interrupted`）。退出时用户选择不续跑的，结算相同，只是原因记 `abandoned`、未结束的任务记为 `interrupted`（停止方用户）。中枢停止期间不开始任何 turn、不启动任何后端进程。
+重启时（`Delivery.restart` → `Kernel.restart`，一个事务），后端已经收进对话的输入（inserted、inserted_unprocessed）原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不再交给会话：发出过的记 `insertion_uncertain`，其余记丢弃，对话记录写 `dev.xsb/discarded`（原因 `interrupted`）。退出时用户选择不续跑的，结算相同，只是原因记 `abandoned`、未结束的任务记为 `interrupted`（停止方用户）。中枢停止期间不开始任何 turn、不启动任何后端进程。
 
 turn 因非取消原因失败时，同样不重放：已发出、未回执的输入记为 `insertion_uncertain`，对话记录写 `dev.xsb/discarded`（原因 `uncertain`），所载任务按“插入未确认”失败；没发出的输入记为丢弃。后端可能仍持有那份未回执的输入并在之后执行，而失败的 turn 没有等来对应的 idle，下一 turn 无法把这段执行和自己的区分开。所以此时 Hub 取消旧工作、撤销旧 bridge、关闭旧进程，下一 turn 在新进程用保存的 backendSessionId 恢复后端会话；恢复失败则写上下文未恢复边界，不从旧用户历史重建输入。停止和失败中，只有这种情况和停止超时会替换后端进程（上下文换新、清空上下文本来就开新的后端会话）。Hub 关闭后端进程时（`BackendBinding.retire`，发 `session.unbound`），该进程的后台工作随之从列表移除。
 

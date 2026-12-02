@@ -258,25 +258,23 @@ export const Tasks = {
  *
  *   notify     _dev.xsb/messages/update { entry: LedgerEntry }   (hub -> observers)
  *
- *   inboxed               kept for the agent; comes with its next turn            (a notification that wakes nobody)
- *   queued                waits in xsb behind the running turn; the model knows nothing of it
  *   submitted             routed/submitted; no insertion receipt yet
  *   inserted              accepted by the backend conversation, not proof of model execution
- *   seen                  legacy confirmed/consumed state; not proof that a model read it
  *   inserted_unprocessed  insertion confirmed; execution ended interrupted, without a model-read guarantee
  *   discarded_unseen      delivery revoked/declined or old unsent input interrupted; not automatically retried
  *   insertion_uncertain   offered before a connection/power failure; insertion could not be confirmed
  *
  * The signals are ACP v2's: "inserted" is the answer to `session/prompt` (its insertion), "discarded_unseen" the
- * -32800 of a prompt cancelled before it; legacy "seen" is retained for compatibility. Current output or idle never advances input confirmation.
+ * -32800 of a prompt cancelled before it. Current output or idle never advances input confirmation.
  */
-export type LedgerState = "inboxed" | "queued" | "submitted" | "inserted" | "seen" | "inserted_unprocessed" | "discarded_unseen" | "insertion_uncertain";
+export type LedgerState = "submitted" | "inserted" | "inserted_unprocessed" | "discarded_unseen" | "insertion_uncertain";
 export type LedgerEntry = { messageId: string; agentId: string; sessionId: string; from: Origin; taskId?: string; state: LedgerState; ts: string; discardReason?: DiscardReason; offered?: { backendSessionId: string; key: string } };
 export const Ledger = {
   update: `_${NS}/messages/update`,
   /**
-   * What became of messages, by id: `_dev.xsb/messages/status { messageIds }` -> `{ states: { [id]: LedgerState | "unknown" } }`.
-   * "unknown": xsb never accepted it (a client may then send it again under the same id).
+   * What became of messages, by id: `_dev.xsb/messages/status { messageIds }` -> `{ states: { [id]: LedgerState | "inboxed" | "unknown" } }`.
+   * "inboxed": accepted, waiting in xsb, not yet given to the backend. "unknown": xsb never accepted it (a client may
+   * then send it again under the same id).
    */
   status: `_${NS}/messages/status`,
 } as const;

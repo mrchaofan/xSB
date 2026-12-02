@@ -41,7 +41,7 @@ import type { Hub } from "./hub.ts";
 import { conversationTitle, isXsbText } from "./prompts.ts";
 import { RunTracker } from "./runs.ts";
 import type { InsertionWindow } from "./runs.ts";
-import { Transcript, boundaryOf, taskRecord } from "./transcript.ts";
+import { Transcript, taskRecord } from "./transcript.ts";
 import type { MailItem, SessionRec } from "./state.ts";
 import { ops } from "./state.ts";
 import type { Deferred } from "./util.ts";
@@ -216,21 +216,6 @@ export class LiveSession {
   source(turnId: string | null = this.current?.id ?? null): ExecutionSource {
     return { agentId: this.agentId, sessionId: this.id, turnId,
       backendSessionId: this.rec.backendSessionId, contextEpoch: this.rec.contextEpoch ?? 0 };
-  }
-
-  /** Older releases retained the source across clear and failed resume. Check only when using it. */
-  migrationSource(): SessionRec["migratedFrom"] {
-    const moved = this.rec.migratedFrom;
-    if (!moved || moved.pending === false) return moved;
-    for (const { record: { update } } of this.transcript.backward()) {
-      const kind = boundaryOf(update)?.kind;
-      if (kind === "migrated") break;
-      if (kind === "cleared" || kind === "not_restored") {
-        this.save({ migratedFrom: undefined });
-        return undefined;
-      }
-    }
-    return moved;
   }
 
   save(patch: Partial<SessionRec>, record?: Op): void {
@@ -731,7 +716,7 @@ export class LiveSession {
     this.composer.clear(true);
     const turn = this.begin([first], false);
     if (this.rec.contextExecution?.messageId === first.messageId) {
-      if (["inserted", "seen"].includes(this.hub.state.ledger.get(first.messageId)?.state ?? "")) first.outcome = "inserted";
+      if (this.hub.state.ledger.get(first.messageId)?.state === "inserted") first.outcome = "inserted";
       return this.end({ stopReason: "error", failure: new RpcError(-32603,
         "This interrupted input had already produced output or invoked tools. Verify its results before continuing; xSB did not replay it.", { errorKind: "execution_uncertain" }) });
     }
@@ -864,7 +849,7 @@ export class LiveSession {
     if (this.runs.current?.turnId === turn.id) batch.runId = this.runs.current.id;
     if (this.rec.contextHandoffPending) this.save({ contextHandoffPending: undefined });
     const moved = this.rec.migratedFrom;
-    if (moved && moved.pending !== false && batch.prefaces.includes(migrationPreface(this.agentId, moved))) {
+    if (moved?.pending && batch.prefaces.includes(migrationPreface(this.agentId, moved))) {
       this.save({ migratedFrom: { ...moved, pending: false } });
     }
     for (const input of batch.inputs) {

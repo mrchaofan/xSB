@@ -240,36 +240,16 @@ export class Requests {
 
   /** A request cannot survive the process that owned its original JSON-RPC id. */
   restart(): void {
-    const { state } = this.hub;
-    const legacy = new Map<string, Question[]>();
     for (const session of this.hub.live.values()) {
-      if (session.rec.openForms) continue;
-      // A pre-index transcript is scanned once. Only the latest state of each native form matters.
-      const open: Question[] = [];
-      const seen = new Set<string>();
-      for (const { record } of session.transcript.backward()) {
-        const q = record.update?._meta?.[Question.key] as Question | undefined;
-        if (q?.source !== "acp" || seen.has(q.id)) continue;
-        seen.add(q.id);
-        if (q.state === "open") open.push(q);
-      }
-      legacy.set(session.id, open.reverse());
-    }
-    if (legacy.size) {
-      state.indexOpenForms(legacy);
-      for (const id of legacy.keys()) this.hub.session(id).rec = state.sessions.get(id)!;
-    }
-    for (const session of this.hub.live.values()) {
-      for (const q of session.rec.openForms!) this.record(session, { ...q, state: "cancelled" });
+      for (const q of session.rec.openForms) this.record(session, { ...q, state: "cancelled" });
     }
   }
 
   /** A native form's card, as it stands, in the transcript; the session's index of open forms follows with it. */
   private record(session: LiveSession, question: Question): void {
-    const indexed = this.hub.state.sessions.get(session.id);
-    const openForms = indexed?.openForms && [...indexed.openForms.filter(form => form.id !== question.id), ...(question.state === "open" ? [question] : [])];
-    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: question } }, undefined,
-      openForms ? { openForms, updatedAt: indexed!.updatedAt } : undefined);
+    const indexed = this.hub.state.sessions.get(session.id) ?? session.rec;
+    const openForms = [...indexed.openForms.filter(form => form.id !== question.id), ...(question.state === "open" ? [question] : [])];
+    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: question } }, undefined, { openForms, updatedAt: indexed.updatedAt });
   }
 
   private ask<A>(spec: Ask<A>, signal = new AbortController().signal): Promise<A> {

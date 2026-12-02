@@ -86,7 +86,7 @@ test("handoff respects cleared boundaries and keeps steered inputs and tool upda
 test("an oversized latest input still hands off the recent decision without enlarging the history budget", () => {
   const text = handoff("renewed", [{
     at: "2026-01-01T00:00:00Z",
-    inputs: [{ origin: { kind: "user" }, text: `Use the selected image.\n${"asset contents\n".repeat(5000)}` }],
+    inputs: [{ text: `Use the selected image.\n${"asset contents\n".repeat(5000)}` }],
     tools: ["Read image\n" + "command details\n".repeat(5000)],
     reply: "Selected image registered; proceed to editing.",
   }]);

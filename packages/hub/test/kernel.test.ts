@@ -174,7 +174,7 @@ const settle = () => hooks.settled();
   kernel.turnEnded({ stopReason: "cancelled", inserted: ["m1"] }, () => "");
   assert.equal(state.ledger.get("m1")!.state, "inserted_unprocessed");
   assert.equal(state.ledger.get("m2")!.state, "discarded_unseen", "-32800: it never got in");
-  kernel.mark("m1", "queued");
+  kernel.mark("m1", "submitted");
   assert.equal(state.ledger.get("m1")!.state, "inserted_unprocessed", "never back");
   kernel.receipt("m3", about, "inserted");
   kernel.turnEnded({ stopReason: "end_turn", failure: "backend gone", inserted: ["m3"] }, () => "");

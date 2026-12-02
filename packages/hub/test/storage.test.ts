@@ -9,6 +9,7 @@ import { Paths } from "../src/paths.ts";
 import { hubSocket, readHubInfo, stopHub } from "../src/daemon.ts";
 import { State, ops, F } from "../src/state.ts";
 import { turnsSinceCleared } from "../src/transcript.ts";
+import { migrateFiles } from "../src/migrate.ts";
 
 function scratch(t: test.TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-storage-"));
@@ -80,7 +81,7 @@ test("compaction preserves pending mail, deduplication and transcript offsets", 
   const h = hub(t), s = h.createConversation();
   s.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
   const file = `agents/${s.agentId}/sessions/${s.id}.jsonl`, transcript = h.state.store.read(file);
-  h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "one" }], ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
+  h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "one" }], ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "inserted", ts: "now" })]);
   h.state.compact();
   assert.equal(h.state.store.deltaBytes(F.agents), 0);
   h.state.commit([ops.enqueue({ id: "later", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "two" }], ts: "later" })]);
@@ -88,7 +89,7 @@ test("compaction preserves pending mail, deduplication and transcript offsets", 
   assert.equal(after.state.store.deltaBytes(F.agents), 0);
   assert.ok(after.state.store.deltaBytes(F.mailbox) > 0);
   assert.deepEqual(after.state.store.read(file), transcript);
-  assert.equal(after.state.ledger.get("consumed")?.state, "seen");
+  assert.equal(after.state.ledger.get("consumed")?.state, "inserted");
   assert.deepEqual([...after.state.mail.keys()], ["mail", "later"]);
 });
 
@@ -131,11 +132,12 @@ test("full project copies get their own stable identity, including copies previo
     if (opened) {
       const file = path.join(copy.dir, "project.json");
       const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-      fs.writeFileSync(file, JSON.stringify({ ...saved, root: copy.project, previousRoots: [original.project] }));
+      fs.writeFileSync(file, JSON.stringify({ ...saved, version: 1, root: copy.project, previousRoots: [original.project] }));
     }
     // A window started opening the copy first, but has not yet updated its UUID when the source opens.
-    original.prepare(undefined, [copy.project]);
+    original.prepare([copy.project]);
     assert.equal(original.projectId, originalId);
+    migrateFiles(copy, new Store(copy.dir), () => {});
     copy.prepare();
     assert.notEqual(copy.projectId, original.projectId);
     assert.equal(copy.resolveStored(path.join(original.project, "report.txt")), path.join(copy.project, "report.txt"));
@@ -180,7 +182,7 @@ test("relocation preserves the UUID through path aliases and reuse of the old di
   first.prepare();
   const alias = new Paths(path.join(dir, "alias"));
   fs.symlinkSync(first.project, alias.project, "junction");
-  alias.prepare(undefined, [first.project]);
+  alias.prepare([first.project]);
   assert.equal(alias.projectId, first.projectId);
   first.prepare();
   assert.equal(first.projectId, alias.projectId);
@@ -188,7 +190,7 @@ test("relocation preserves the UUID through path aliases and reuse of the old di
   const moved = new Paths(path.join(dir, "moved"));
   fs.renameSync(first.project, moved.project);
   const unrelated = new Paths(first.project); unrelated.prepare();
-  moved.prepare(undefined, [unrelated.project]);
+  moved.prepare([unrelated.project]);
   assert.equal(moved.projectId, first.projectId);
   assert.notEqual(moved.projectId, unrelated.projectId);
 });

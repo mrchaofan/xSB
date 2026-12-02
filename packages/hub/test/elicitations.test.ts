@@ -9,7 +9,8 @@ import { Agents, BackgroundRequest, ConversationArchive, Boundaries, Connection,
 import type { ElicitationResponse, PermissionResponse } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
-import { ops } from "../src/state.ts";
+import { F } from "../src/state.ts";
+import { Store } from "@xsb/store";
 
 const form = { message: "Choose storage", requestedSchema: {
   type: "object", properties: { question_0: { type: "string", oneOf: [{ const: "sqlite", title: "SQLite" }, { const: "pg", title: "Postgres" }] } }, required: ["question_0"],
@@ -43,9 +44,12 @@ test("restart scans legacy form history once and closes only outstanding cards",
   const legacy = before.createConversation(), indexed = before.createConversation();
   before.createConversation();
   const archived = { ...legacy.rec, id: "historical", main: false, openForms: undefined };
-  before.state.commit([ops.putSession(archived)]);
-  // A native form's card goes into the transcript with the session's index of open forms (Requests).
-  const card = (session: typeof legacy, q: Question) => (before.requests as any).record(session, q);
+  before.state.commit([{ file: F.sessions, rec: { op: "put", session: archived } }]);
+  // A native form's card goes into the transcript with the session's index of open forms (Requests); a release from
+  // before the index recorded the card alone.
+  const card = (session: typeof legacy, q: Question) => session === legacy
+    ? session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: q } })
+    : (before.requests as any).record(session, q);
   const outstanding: Question = { id: "pending", state: "open", source: "acp", turnId: "t", delivery: "async",
     questions: [{ question: "Which?", kind: "text" }] };
   const answered: Question = { ...outstanding, id: "answered" };
@@ -60,12 +64,13 @@ test("restart scans legacy form history once and closes only outstanding cards",
   before.state.compact();
   await before.shutdown();
 
+  const fullReads = t.mock.method(Store.prototype, "read");
+  const scans = t.mock.method(Store.prototype, "readBackwardEntries");
+  const snapshots = t.mock.method(Store.prototype, "compact");
   for (let start = 0; start < 2; start++) {
+    for (const mock of [fullReads, scans, snapshots]) mock.mock.resetCalls();
     const hub = new Hub(dir);
     const store = hub.state.store;
-    const fullReads = t.mock.method(store, "read");
-    const scans = t.mock.method(store, "readBackwardEntries");
-    const snapshots = t.mock.method(store, "compact");
     try {
       await hub.start();
       assert.deepEqual(fullReads.mock.calls.filter(call => call.arguments[0].includes("/sessions/")), []);
@@ -207,10 +212,6 @@ test("the backend receives no built-in ask server and retired answers expire", a
 
   const answer = { questionId: "retired", answers: ["Old answer"] };
   await assert.rejects(client.request("_dev.xsb/questions/answer", { sessionId: session.id, answer }), e => (e as { code: number }).code === -32601);
-  for (const stale of [answer, null]) {
-    await assert.rejects(client.request("session/prompt", { sessionId: session.id, prompt: [{ type: "text", text: "Old answer" }],
-      _meta: { "dev.xsb/answer": stale } }), /expired/);
-  }
   assert.equal(session.current, undefined);
 });
 

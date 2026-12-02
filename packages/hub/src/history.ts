@@ -1,6 +1,6 @@
 import path from "node:path";
-import { Discarded, History, OriginExt, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
-import type { ContentBlock, FileChange, HistoryImage, OriginMeta, SessionUpdate } from "@xsb/protocol";
+import { Discarded, History, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import type { ContentBlock, FileChange, HistoryImage, SessionUpdate } from "@xsb/protocol";
 import type { Hub } from "./hub.ts";
 import type { LiveSession } from "./session.ts";
 import type { Fold, Transcript } from "./transcript.ts";
@@ -113,10 +113,8 @@ export function historyPage(transcript: Transcript, sessionId: string, before?: 
     // Plans that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
     if (!update || update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") continue;
     const input = update.sessionUpdate === "user_message_chunk";
-    const origin = input ? update._meta?.[OriginExt.key] as OriginMeta | undefined : undefined;
     const turn = historyTurn(update);
-    // Old transcripts only marked steered inputs. All blocks of an opening message share one key.
-    const owner = turn ? `turn:${turn.id}` : input && !origin?.steered ? `input:${update.messageId}` : undefined;
+    const owner = turn && `turn:${turn.id}`;
     if (turn?.record === "entry") turnsWithEntries.add(turn.id);
     // A turn whose input was model-only can still have visible output. Empty runs don't fill a page.
     const runStarted = turn?.record === "run" && turnsWithEntries.has(turn.id);

@@ -132,9 +132,6 @@ function serversOf(p: Found): McpServer[] {
 /** Plugins turned off in a config (config.ts has checked their shape). */
 const offIn = (config: { plugins?: Record<string, { enabled?: boolean }> }): Set<string> =>
   new Set(Object.entries(config.plugins ?? {}).filter(([, v]) => v.enabled === false).map(([name]) => name));
-/** The machine's approved fingerprints from before trust.json, whatever shape a hand edit left them in. */
-const approvedIn = (config: { approvedPlugins?: unknown }): Set<string> =>
-  new Set(Array.isArray(config.approvedPlugins) ? config.approvedPlugins.filter((x): x is string => typeof x === "string") : []);
 
 /**
  * What a project plugin was approved as: its `.mcp.json` and the files of its folder that its servers are started
@@ -160,7 +157,7 @@ const fingerprint = (p: Found, paths?: Paths) => {
 function survey(paths?: Paths): { found: Found; view: PluginView }[] {
   const configuration = globalConfiguration(), global = configuration.config;
   const offGlobal = offIn(global), offProject = paths ? offIn(projectConfig(paths)) : new Set<string>();
-  const approved = approvedFingerprints(approvedIn(global));
+  const approved = approvedFingerprints();
   const found = (["builtin", "global", "project"] as const).flatMap((scope) => scan(scope, paths));
   const last = new Map(found.filter((p) => !p.problem).map((p) => [p.name, p]));
   return found.map((p) => {

@@ -55,14 +55,12 @@ export const DEFAULT_BACKEND = "claude";
  *                            none: it renews at 80% of the window its backend reports (budget.ts, `limit`)
  *   promptTokens             the hub's estimated budget for standing instructions, input and handoff together
  *   contextReserveTokens     headroom kept within it for output, backend additions and estimation error
- *   toolOutputTokens         the estimated budget of one tool response or result the hub controls
  *   contextRecoveryAttempts  safe retries of a context refusal with no observed execution, per input; 0 disables
  */
 export const BACKEND_LIMITS = {
   sessionTokens: { default: 2_000_000, min: 10_000, max: 2_000_000 },
   promptTokens: { default: 32_000, min: 4_000, max: 2_000_000 },
   contextReserveTokens: { default: 8_192, min: 1_024, max: 200_000 },
-  toolOutputTokens: { default: 4_000, min: 500, max: 200_000 },
   contextRecoveryAttempts: { default: 1, min: 0, max: 3 },
 } as const;
 export type BackendLimits = Record<keyof typeof BACKEND_LIMITS, number>;
@@ -77,12 +75,10 @@ type GlobalConfig = {
   backendLimits?: Record<string, Partial<BackendLimits>>;
   /** Plugins turned off on this machine (plugins.ts). */
   plugins?: PluginSettings;
-  /** Fingerprints of project plugins approved before trust.json (plugins.ts). */
-  approvedPlugins?: string[];
 };
 
 type ProjectConfig = {
-  version: 1 | 2;
+  version: 2;
   /** Set once from the first client that says which language its user reads (`LanguageExt`); the user's to edit. */
   language?: Language;
   /** Archive main conversations after seven days without messages. Enabled by default. */
@@ -168,7 +164,6 @@ const MACHINE: Schema = {
     backends: (value, problem) => object(value)
       ? Object.fromEntries(Object.entries(value).filter(([name, spec]) => isBackendSpec(spec) || problem(`Backend ${name}: invalid command or arguments`)))
       : problem("Invalid backends configuration"),
-    // Names that are no limit are not the hub's to judge, and are left as they are.
     backendLimits: (value, problem) => {
       if (!object(value)) return problem("Invalid backend limits");
       return Object.fromEntries(Object.entries(value).flatMap(([backend, limits]) => {
@@ -176,8 +171,8 @@ const MACHINE: Schema = {
           problem(`Backend ${backend}: invalid limits`);
           return [];
         }
-        const valid = Object.fromEntries(Object.entries(limits).filter(([name, v]) =>
-          !Object.hasOwn(BACKEND_LIMITS, name) || inRange(BACKEND_LIMITS[name as keyof BackendLimits], v) || problem(`Invalid ${name} for ${backend}`)));
+        const valid = Object.fromEntries(Object.entries(limits).filter(([name, v]) => !Object.hasOwn(BACKEND_LIMITS, name)
+          ? problem(`Unknown limit ${name} for ${backend}`) : inRange(BACKEND_LIMITS[name as keyof BackendLimits], v) || problem(`Invalid ${name} for ${backend}`)));
         if ((valid.contextReserveTokens ?? BACKEND_LIMITS.contextReserveTokens.default) >= (valid.promptTokens ?? BACKEND_LIMITS.promptTokens.default)) {
           delete valid.contextReserveTokens;
           delete valid.promptTokens;
@@ -190,7 +185,7 @@ const MACHINE: Schema = {
 };
 
 const PROJECT: Schema = {
-  versions: [1, 2],
+  versions: [2],
   initial: { version: 2 },
   fields: {
     consultUser,
@@ -402,11 +397,14 @@ export function findCommand(command: string, searchPath = process.env.PATH ?? ""
 
 // ---- plugin trust --------------------------------------------------------------
 
-export const pluginApprovals = (): PluginApproval[] => readConfig<Trust>(TRUST, trustPath()).config.approvals ?? [];
+/** What trust.json records. One that cannot be read approves nothing: no earlier copy of it stands in. */
+export function pluginApprovals(): PluginApproval[] {
+  try { return clean(TRUST, readJson(trustPath(), TRUST.initial)).config.approvals ?? []; } catch { return []; }
+}
 
-/** Fingerprints approved now: the machine's older `approvedPlugins`, then trust.json's approvals and revocations in order. */
-export function approvedFingerprints(legacy: Iterable<string>): Set<string> {
-  const approved = new Set(legacy);
+/** Fingerprints approved now: trust.json's approvals and revocations in order. */
+export function approvedFingerprints(): Set<string> {
+  const approved = new Set<string>();
   for (const record of pluginApprovals()) {
     if (record.revokedAt) approved.delete(record.fingerprint);
     else approved.add(record.fingerprint);
@@ -414,8 +412,9 @@ export function approvedFingerprints(legacy: Iterable<string>): Set<string> {
   return approved;
 }
 
-const recordTrust = (approval: PluginApproval): void => void writeConfig<Trust>(TRUST, trustPath(), (trust) =>
-  ({ version: 1, approvals: [...(trust.approvals ?? []).filter((a) => a.fingerprint !== approval.fingerprint), approval] }));
+export const updateTrust = (change: (trust: Trust) => Trust): Trust => writeConfig(TRUST, trustPath(), change);
+const recordTrust = (approval: PluginApproval): void => void updateTrust((trust) =>
+  ({ ...trust, approvals: [...(trust.approvals ?? []).filter((a) => a.fingerprint !== approval.fingerprint), approval] }));
 export const recordPluginApproval = (project: string, plugin: string, fingerprint: string): void =>
   recordTrust({ project, plugin, fingerprint, approvedAt: new Date().toISOString() });
 export const revokePluginApproval = (fingerprint: string): void =>

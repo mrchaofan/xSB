@@ -26,7 +26,7 @@ function setup(t: test.TestContext, reopen?: string) {
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
   if (!reopen) for (const to of [A, B, C]) state.commit([
     ops.putAgent({ id: to.agentId, name: to.agentId, description: "", backend: "mock", workspace: dir, createdAt: "" }),
-    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, createdAt: "", updatedAt: "" }),
+    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, conversed: false, openForms: [], createdAt: "", updatedAt: "" }),
   ]);
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter(_point, _event, error) { throw error; } });
   const effects: string[] = [], prompts: string[] = [];
@@ -321,11 +321,11 @@ test("handoff content yields budget to the new instructions without losing its r
   assert.ok(prompts[0].includes(task.instructions), "new instructions are intact");
 });
 
-test("a migrated conversation that saw the old tool learns its file on resume, once inserted", async t => {
+test("a migrated conversation learns its file on resume, confirmed once inserted", async t => {
   const { session, hub, idle, prompts, settle } = setup(t);
   const { ref, relativeFile } = contextRef(hub.paths, session.agentId, "older decision");
   const backend = await session.binding.ensure();
-  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old" };
+  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true };
   session.save({ migratedFrom: moved });
   hub.systemPromptFor = () => "agent instructions";
   hub.toolsKeyFor = () => "";
@@ -344,7 +344,7 @@ test("a migrated conversation that saw the old tool learns its file on resume, o
   assert.ok(prompts[0].includes(relativeFile));
   assert.ok(prompts[0].includes(path.posix.dirname(relativeFile) + "/<hash>.txt"), "old bare references resolve inside this agent's directory");
   assert.ok(!prompts[0].includes("older decision"));
-  assert.equal(session.rec.migratedFrom?.pending, undefined);
+  assert.equal(session.rec.migratedFrom?.pending, true);
   receipt.resolve("received");
   await first.inserted.promise;
   assert.equal(session.rec.migratedFrom?.pending, false);
@@ -366,21 +366,12 @@ test("a migrated conversation that saw the old tool learns its file on resume, o
   assert.ok(!prompts.at(-1)!.includes(relativeFile), "failed resume never reintroduces the old history");
 });
 
-test("a clear retires the migrated snapshot, including clears recorded by older Hubs", t => {
-  const { session, hub, state } = setup(t);
+test("a clear retires the migrated snapshot", t => {
+  const { session, hub } = setup(t);
   const { ref } = contextRef(hub.paths, session.agentId, "before the clear");
-  const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old" };
-  session.save({ migratedFrom: { ...moved, pending: true } });
+  session.save({ migratedFrom: { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old", pending: true } });
   session.clear();
   assert.equal(session.rec.migratedFrom, undefined);
-  // Old releases kept the source in the session record even after the transcript boundary.
-  for (const kind of ["cleared", "not_restored"]) {
-    const file = Paths.transcript(session.agentId, session.id);
-    session.save({ migratedFrom: moved }, { file, rec: { update: { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: { kind } } } } });
-    const reopened = new LiveSession(hub, state.sessions.get(session.id)!);
-    assert.equal(reopened.migrationSource(), undefined);
-    assert.equal(state.sessions.get(session.id)!.migratedFrom, undefined);
-  }
 });
 
 test("a late receipt from the refused binding cannot land the replacement's input", async (t) => {
@@ -1066,7 +1057,7 @@ test("sending the same message again (its answer was lost) reaches the model onc
   assert.equal(prompts.filter((p) => p.includes("ONCE")).length, 1);
   const status = hub.delivery.status(["d1", "never-sent"]);
   assert.equal(status["never-sent"], "unknown");
-  assert.ok(["inserted", "seen"].includes(status.d1));
+  assert.equal(status.d1, "inserted");
   // Recorded as waiting first, then as in the conversation, under the same id: a reader sees it waiting until it is in.
   const updates = metas(state, B);
   const accepted = updates.findIndex((u) => u._meta?.["dev.xsb/accepted"]?.messageId === "d1");

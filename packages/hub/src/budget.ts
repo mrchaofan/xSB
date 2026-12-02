@@ -89,7 +89,7 @@ export class ContextBudget {
   /** What a bound backend session is told of the context it continues: a migration's source, the context folder. */
   notices(retainedContext: boolean): void {
     const { agentId, hub, rec } = this.session;
-    const moved = this.session.migrationSource();
+    const moved = this.session.rec.migratedFrom;
     if (moved) {
       const notice = migrationPreface(agentId, moved);
       if (!this.prefaces.includes(notice)) this.preface(notice);

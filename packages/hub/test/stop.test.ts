@@ -19,7 +19,7 @@ function setup(t: test.TestContext, cleanup = true) {
   const A = { agentId: "a", sessionId: "sa" }, B = { agentId: "b", sessionId: "sb" }, C = { agentId: "c", sessionId: "sc" };
   for (const to of [A, B, C]) state.commit([
     ops.putAgent({ id: to.agentId, name: to.agentId, description: "", backend: "mock", workspace: dir, createdAt: "" }),
-    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, createdAt: "", updatedAt: "" }),
+    ops.putSession({ id: to.sessionId, agentId: to.agentId, main: true, conversed: false, openForms: [], createdAt: "", updatedAt: "" }),
   ]);
   const hooks = new Hooks<any, any>({ log() {}, vetoed() {}, deadLetter() {} });
   const kernel = new Kernel(state, hooks);

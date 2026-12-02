@@ -7,13 +7,14 @@
 import { Boundaries, ConversationEvent, InsertionTrace, OriginExt, RunExt } from "@xsb/protocol";
 import type { BackendRun, Boundary, ContentBlock, OriginMeta } from "@xsb/protocol";
 import type { Store } from "@xsb/store";
+import { currentRecord, legacySender } from "./migrate.ts";
 import { Paths } from "./paths.ts";
 
 type TranscriptRecord = { ts: string; update: any; [key: string]: any };
 /** A view of the whole transcript, oldest record first, that `Transcript.fold` keeps current. */
 export type Fold<T> = { init(): T; step(state: T, record: TranscriptRecord, offset: number): void };
 
-/** Every read of a session's transcript goes through here. */
+/** Every read of a session's transcript goes through here, and gets records in the current format (migrate.ts). */
 export class Transcript {
   readonly file: string;
   private store: Store;
@@ -26,13 +27,14 @@ export class Transcript {
   }
 
   /** Complete records from the last to the first; `before` excludes that byte and everything after it. */
-  backward(before = this.bytes): Generator<{ offset: number; record: TranscriptRecord }> {
-    return this.store.readBackwardEntries(this.file, before) as Generator<{ offset: number; record: TranscriptRecord }>;
+  *backward(before = this.bytes): Generator<{ offset: number; record: TranscriptRecord }> {
+    for (const { offset, record } of this.store.readBackwardEntries(this.file, before)) yield { offset, record: currentRecord(record as TranscriptRecord) };
   }
 
   /** The record at `offset`, as a history image reference names it. */
   at(offset: number): TranscriptRecord | undefined {
-    return this.store.readAt(this.file, offset) as TranscriptRecord | undefined;
+    const record = this.store.readAt(this.file, offset) as TranscriptRecord | undefined;
+    return record && currentRecord(record);
   }
 
   /** The end of the last complete record: what a reader that starts now has seen. */
@@ -60,7 +62,8 @@ export class Transcript {
 /** One turn as a handoff tells it: what came in, the tools that ran, and what the agent said last. */
 export type PastTurn = {
   at: string;
-  inputs: { origin: OriginMeta; text: string }[];
+  /** `from`: who said it, if not the user (`legacySender`). */
+  inputs: { from?: string; text: string }[];
   tools: string[];
   reply: string;
   /** Backend output without a turn owner remains a separate piece of history. */
@@ -119,7 +122,7 @@ function readBack(transcript: Transcript, until: (update: any) => boolean): Tran
 }
 
 type Entry =
-  | { kind: "input"; id: string; origin: OriginMeta; text: string }
+  | { kind: "input"; id: string; from?: string; text: string }
   | { kind: "said"; id: string; text: string }
   | { kind: "tool"; id: string; title: string; status: string };
 type Turn = { at: string; entries: Entry[]; run?: BackendRun };
@@ -145,10 +148,10 @@ function turnsOf(records: TranscriptRecord[]): Turn[] {
     const turn = turns.at(-1), last = turn?.entries.at(-1);
     switch (update?.sessionUpdate) {
       case "user_message_chunk": {
-        const origin: OriginMeta = update._meta?.[OriginExt.key] ?? { kind: "user" };
+        const origin: OriginMeta = update._meta[OriginExt.key];
         const id = String(update.messageId), piece = said(update.content);
         if (last?.kind === "input" && last.id === id) last.text += `\n${piece}`;
-        else ((origin.steered && turn && !turn.run) ? turn : open(ts)).entries.push({ kind: "input", id, origin, text: piece });
+        else ((origin.steered && turn && !turn.run) ? turn : open(ts)).entries.push({ kind: "input", id, from: legacySender(origin), text: piece });
         break;
       }
       case "agent_message_chunk":
@@ -187,7 +190,7 @@ export function turnsSinceCleared(transcript: Transcript, stopAtRenewal = false)
     return boundary?.kind === "cleared" || boundary?.kind === "not_restored" || (stopAtRenewal && !!boundary?.handoff);
   });
   return turnsOf(records).flatMap(({ at, entries, run }) => {
-    const inputs = entries.flatMap((e) => e.kind === "input" ? [{ origin: e.origin, text: e.text }] : []);
+    const inputs = entries.flatMap((e) => e.kind === "input" ? [{ ...(e.from && { from: e.from }), text: e.text }] : []);
     if (!inputs.length && !run) return [];
     return [{
       at, inputs,
@@ -204,12 +207,6 @@ const RECORD_LIMIT = 12_000;
 const SHORT = 300;
 /** How much is kept of an input other than the user's: its first line, at most this long. */
 const LINE = 160;
-
-/** Who an input other than the user's came from, as a record names it. */
-function sourceOf(origin: OriginMeta): string {
-  const who = origin.kind === "agent" ? origin.agentId : origin.kind === "system" ? "xsb" : origin.kind;
-  return origin.role === "task_result" ? `task results for ${who}` : origin.role === "task" ? `task from ${who}` : `message from ${who}`;
-}
 
 const firstLine = (s: string): string => {
   const line = s.trim().split("\n")[0];
@@ -256,7 +253,7 @@ export function taskRecord(transcript: Transcript, taskId: string, limit = RECOR
         return shorten && e !== lastSaid && text.length > SHORT ? `${text.slice(0, SHORT)}…` : text;
       }
       case "input":
-        return e.origin.kind === "user" ? `[the user] ${e.text.trim()}` : `[${sourceOf(e.origin)}] ${firstLine(e.text)}`;
+        return e.from ? `[${e.from}] ${firstLine(e.text)}` : `[the user] ${e.text.trim()}`;
       case "tool":
         return withTools ? `[tool] ${e.title || "(untitled)"}${e.status ? `: ${e.status}` : ""}` : undefined;
     }

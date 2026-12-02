@@ -8,7 +8,7 @@ import { PluginPublication, ToolContext, type McpServer } from "@xsb/protocol";
 import type { Backend } from "../src/backend.ts";
 import { Hub } from "../src/hub.ts";
 import { Paths } from "../src/paths.ts";
-import { initProject } from "../src/config.ts";
+import { initProject, pluginApprovals } from "../src/config.ts";
 import { activePlugins, approvePlugin, listPlugins, pluginRoot, setPluginEnabled } from "../src/plugins.ts";
 
 function setup(t: test.TestContext) {
@@ -103,6 +103,22 @@ test("turned off on this machine or in the project; a project plugin changed aft
   assert.ok(!active(paths).includes("render"));
 });
 
+test("a trust file that cannot be read approves nothing, whatever it approved before", (t) => {
+  const { paths, put } = setup(t);
+  put("project", "render");
+  approvePlugin(paths, "render");
+  assert.ok(active(paths).includes("render"));
+  const trust = path.join(process.env.XSB_HOME!, "trust.json");
+  for (const damaged of ["{ broken", JSON.stringify({ version: 1, approvals: [{ fingerprint: 5 }] }), JSON.stringify({ version: 9, approvals: [] })]) {
+    fs.writeFileSync(trust, damaged);
+    assert.ok(!active(paths).includes("render"), damaged);
+    assert.equal(listPlugins(paths).find((p) => p.name === "render")?.approved, false);
+    assert.deepEqual(pluginApprovals(), []);
+  }
+  assert.throws(() => approvePlugin(paths, "render"), "a damaged trust file is not overwritten");
+  assert.equal(fs.readFileSync(trust, "utf8"), JSON.stringify({ version: 9, approvals: [] }));
+});
+
 test("nothing it finds breaks it: missing folders, broken plugins and config files are skipped and told", (t) => {
   const { paths, roots, put } = setup(t);
   assert.deepEqual(listPlugins(paths).filter((v) => v.scope !== "builtin"), [], "no folders, no plugins");
@@ -124,7 +140,7 @@ test("nothing it finds breaks it: missing folders, broken plugins and config fil
   assert.deepEqual(active(paths), ["good"]);
   fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), "{ broken");
   assert.deepEqual(active(paths), ["good"], "an unreadable config file turns nothing off");
-  fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), JSON.stringify({ version: 1, approvedPlugins: 5, plugins: null }));
+  fs.writeFileSync(path.join(process.env.XSB_HOME!, "config.json"), JSON.stringify({ version: 1, plugins: null }));
   assert.deepEqual(active(paths), ["good"], "nor does one of the wrong shape");
   fs.rmSync(roots.global, { recursive: true, force: true });
   assert.deepEqual(active(paths), [], "a deleted folder is no plugin, and no error");

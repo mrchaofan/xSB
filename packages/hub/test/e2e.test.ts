@@ -281,14 +281,13 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await prompt(next, "!echo");
   assert.doesNotMatch(said.get(next)!.slice(before), /continues an earlier one/);
 
-  // Older versions cleared pending after delivering the name of the former MCP tool.
-  migrated.save({ migratedFrom: { ...migrated.rec.migratedFrom!, pending: undefined } });
+  // A new backend process is told again where the history is.
   hub.backends.stop(moved.id);
-  const beforeUpgrade = said.get(next)!.length;
+  const beforeRebind = said.get(next)!.length;
   await prompt(next, "!echo");
-  const upgraded = said.get(next)!.slice(beforeUpgrade);
+  const rebound = said.get(next)!.slice(beforeRebind);
   assert.equal(migrated.rec.migratedFrom?.pending, false);
-  assert.match(await readOfferedHistory(migrated, upgraded), /REMEMBER-THE-RED-COAT/);
+  assert.match(await readOfferedHistory(migrated, rebound), /REMEMBER-THE-RED-COAT/);
   assert.equal(hub.agent(talked.agentId).backend, "mock", "the old conversation stays as it was");
   console.log("ok backend switch: in place without records, a new conversation with them");
 }

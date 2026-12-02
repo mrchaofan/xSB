@@ -15,6 +15,7 @@ import { initProject } from "../src/config.ts";
 import { ops } from "../src/state.ts";
 import { historyPage, historyImage, historyFiles, historyUpdate } from "../src/history.ts";
 import { Transcript } from "../src/transcript.ts";
+import { currentRecord } from "../src/migrate.ts";
 
 test("history pages keep multi-block messages intact and fetch normal and discarded images on demand", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-history-"));
@@ -118,9 +119,12 @@ test("legacy steered input stays on the page of its opening message", t => {
   const older = [input("older"), output("old reply"), input("old steer", true), output("old conclusion")];
   const recent = [input("newer"), output("new reply"), input("new steer", true), output("new conclusion")];
   for (const update of [...older, ...recent]) store.append(file, { update }, false);
+  // Each opening message stands for its turn (migrate.ts, `currentRecord`); a steered one stays without.
+  const read = (updates: object[]) => updates.map(update => currentRecord({ update }).update);
   const page = historyPage(new Transcript(store, "a", "s"), "s", undefined, 1);
-  assert.deepEqual(page.updates, recent);
-  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1), { updates: older, cursor: null });
+  assert.deepEqual(page.updates, read(recent));
+  assert.equal((page.updates[0]._meta?.[OriginExt.key] as { turnId?: string }).turnId, "newer");
+  assert.deepEqual(historyPage(new Transcript(store, "a", "s"), "s", page.cursor!, 1), { updates: read(older), cursor: null });
 });
 
 test("a plain ACP subscriber sees only the user-facing part of a system input live, on replay and in paged history", async t => {

@@ -35,16 +35,17 @@ import type { Publisher } from "./publications.ts";
 import { randomBytes } from "node:crypto";
 import { Paths } from "./paths.ts";
 import { Requests } from "./requests.ts";
-import { conversationPrompt, conversationRecord, isXsbText } from "./prompts.ts";
+import { conversationPrompt, conversationRecord } from "./prompts.ts";
 import { contextRef } from "./context.ts";
-import { Transcript, turnsSinceCleared } from "./transcript.ts";
-import { Boundaries, Question } from "@xsb/protocol";
+import { turnsSinceCleared } from "./transcript.ts";
+import { migrateFiles, migrateState } from "./migrate.ts";
+import { Boundaries } from "@xsb/protocol";
 import type { SessionUpdate } from "@xsb/protocol";
 import path from "node:path";
 import type { ToolOrigin } from "./prompts.ts";
 import { LiveSession } from "./session.ts";
 import type { MailItem, SessionRec } from "./state.ts";
-import { State, conversed, ops } from "./state.ts";
+import { State, ops } from "./state.ts";
 import { newId, now } from "./util.ts";
 
 /** How long deleting a conversation waits for its stopped turns to end: past a session's own 10 s stop timeout. */
@@ -77,13 +78,13 @@ export class Hub {
   constructor(project: string, siblingRoots: string[] = []) {
     this.paths = new Paths(project);
     const store = new Store(this.paths.dir);
-    const legacy = fs.existsSync(path.join(this.paths.dir, "project.json")) ? undefined : store.read("conversations/agents.jsonl").map(r => r.agent).find(a => a?.conversation && typeof a.workspace === "string")?.workspace;
-    this.paths.prepare(legacy, siblingRoots);
+    migrateFiles(this.paths, store, (line) => this.log(line));
+    this.paths.prepare(siblingRoots);
     this.state = new State(store, this.paths);
     this.state.load();
+    migrateState(this.paths, this.state);
     this.resumeCleanup();
-    const movedBindings = [...this.state.sessions.values()].filter(rec => rec.backendSessionId &&
-      (rec.backendWorkspace ? rec.backendWorkspace !== this.state.agents.get(rec.agentId)?.workspace : this.paths.moved || this.paths.previousRoots.length > 0));
+    const movedBindings = [...this.state.sessions.values()].filter(rec => rec.backendSessionId && rec.backendWorkspace !== this.state.agents.get(rec.agentId)?.workspace);
     if (movedBindings.length) this.state.commit(movedBindings.map(rec => ops.putSession({ ...rec, backendSessionId: undefined, backendFresh: undefined, renew: "project_moved", used: undefined })));
     this.backends = new BackendPool((line) => this.log(line), {
       url: (backend, request, signal) => this.requests.url(backend, request, signal),
@@ -107,7 +108,7 @@ export class Hub {
     hooks.on("acp.turn_changed", () => this.archive.refreshSoon());
     hooks.on("session.background_changed", () => this.archive.refreshSoon());
     // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
-    for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, this.titled(rec)));
+    for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, rec));
     this.state.store.onFailure = error => { void this.storageFailed(error); };
     this.state.onMaintenanceNeeded = () => {
       if (this.maintenanceScheduled || this.stopping) return;
@@ -130,14 +131,6 @@ export class Hub {
   async start(): Promise<void> {
     fs.mkdirSync(this.paths.run, { recursive: true });
     fs.mkdirSync(this.paths.shared, { recursive: true });
-    // A saved question ID belongs to the retired MCP call. Close its historical card once.
-    for (const session of this.live.values()) {
-      const id = session.rec.question;
-      if (id) this.state.atomic(() => {
-        session.save({ question: undefined });
-        session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "cancelled" } } });
-      });
-    }
     this.requests.restart();
     await this.listen(this.paths.socket("acp"), (socket) => {
       const client = new Client(this, new Connection(socket, socket, "client"));
@@ -227,7 +220,7 @@ export class Hub {
       ...(rec?.title && { name: rec.title }),
       state,
       mainSessionId: rec?.id,
-      ...(rec && conversed(rec) ? { conversed: true } : {}),
+      ...(rec?.conversed ? { conversed: true } : {}),
       ...(rec?.promptedAt ? { promptedAt: rec.promptedAt } : {}),
       ...(asking ? { asking: true } : {}),
       ...(background ? { background } : {}),
@@ -397,12 +390,11 @@ export class Hub {
       backendSpec(change.backend, agentId);
       const session = this.mainSession(agentId);
       if (session.busy) throw turnRunning();
-      if (conversed(session.rec))
+      if (session.rec.conversed)
         throw new RpcError(-32602, "This conversation has records; switching backends moves it to a new conversation.", { errorKind: "backend_started" });
       next = { ...next, backend: change.backend };
-      // Its backend session held nothing, and the new backend opens its own. Without `conversed: false` a cleared
-      // `backendFresh` would read as records (`conversed`, for older records).
-      session.save({ conversed: false, ...(session.rec.backendSessionId ? { backendSessionId: undefined, backendFresh: undefined, backend: undefined, selectedConfig: undefined } : {}) });
+      // Its backend session held nothing, and the new backend opens its own.
+      if (session.rec.backendSessionId) session.save({ backendSessionId: undefined, backendFresh: undefined, backend: undefined, selectedConfig: undefined });
       this.backends.stop(agentId);
     }
     this.state.commit([ops.putAgent(next)]);
@@ -421,7 +413,7 @@ export class Hub {
     if (old.busy) throw turnRunning();
     backendSpec(backend, agentId);
     const title = old.rec.title ?? agent.name;
-    const prior = old.migrationSource();
+    const prior = old.rec.migratedFrom;
     const earlier = prior ? fs.readFileSync(path.join(this.paths.project, Paths.contextFile(agentId, prior.ref)), "utf8") : undefined;
     const record = conversationRecord(title, agent.backend, turnsSinceCleared(old.transcript), earlier);
     const nextId = newId("chat");
@@ -492,7 +484,6 @@ export class Hub {
     )) throw new Error("Invalid cleanup plan");
     const agents = new Set<string>(plan.agents);
     this.state.forget(agents);
-    // Older plans included registered workspace files. Only conversation directories belong to this cleanup.
     for (const id of agents) fs.rmSync(this.paths.agentDir(id), { recursive: true, force: true });
     fs.rmSync(this.cleanupFile);
     syncDirectory(path.dirname(this.cleanupFile));
@@ -508,16 +499,6 @@ export class Hub {
     session.clientMcp = clientMcp;
     this.agentChanged(agentId);
     return session;
-  }
-
-  /** A record an earlier version let be named after xsb's own words is named again, as it was first: after the user's. */
-  private titled(rec: SessionRec): SessionRec {
-    if (rec.titleEdited || !rec.title || !isXsbText(rec.title)) return rec;
-    const said = turnsSinceCleared(new Transcript(this.state.store, rec.agentId, rec.id)).flatMap((turn) => turn.inputs);
-    const first = said.find((input) => input.origin.kind === "user" && input.text.trim() && !isXsbText(input.text));
-    const named = { ...rec, title: first?.text.trim().slice(0, 64) };
-    this.state.commit([ops.putSession(named)]);
-    return named;
   }
 
   private track(session: LiveSession): LiveSession {

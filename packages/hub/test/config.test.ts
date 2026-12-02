@@ -123,6 +123,17 @@ test("limits are checked when set and read tolerantly: out of range or a broken 
   assert.equal(backendLimits("claude").promptTokens, BACKEND_LIMITS.promptTokens.default);
 });
 
+test("a limit name the hub does not know is left out of what is read, and told", (t) => {
+  machine(t);
+  fs.writeFileSync(globalConfigPath(), JSON.stringify({ version: 1, backendLimits: { claude: { sessionTokens: 400_000, tokenBudget: 7 } } }));
+  const { config, issues } = globalConfiguration();
+  assert.deepEqual(config.backendLimits, { claude: { sessionTokens: 400_000 } });
+  assert.deepEqual(issues, ["Unknown limit tokenBudget for claude"]);
+  assert.equal(backendLimits("claude").sessionTokens, 400_000);
+  assert.ok(limitSettings().backends.claude.every((row) => row.name !== "tokenBudget"));
+  assert.deepEqual(limitSettings().issues, ["Unknown limit tokenBudget for claude"]);
+});
+
 test("removed execution limits in old config are ignored and cannot be set", (t) => {
   machine(t);
   fs.writeFileSync(globalConfigPath(), JSON.stringify({ version: 1, limits: { jobsAtOnce: 1, workflowValidationSteps: 1 } }));

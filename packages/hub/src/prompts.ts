@@ -1,7 +1,7 @@
 /**
  * Host instructions shared by all conversations, and what xsb tells a backend session of its own accord.
  */
-import type { Language, OriginMeta } from "@xsb/protocol";
+import type { Language } from "@xsb/protocol";
 import type { PastTurn } from "./transcript.ts";
 
 /** Where an MCP server of a session comes from, besides the hub's own (Hub.toolServers). */
@@ -80,8 +80,7 @@ const HANDOFF_CHARS = 40_000;
 /** The latest turns are told as they were; earlier ones by their first line. */
 const HANDOFF_VERBATIM = 6;
 
-const whoSaid = (origin: OriginMeta): string =>
-  origin.kind === "user" ? "the user" : origin.kind === "system" ? "xsb" : origin.role === "task" ? `a task from ${origin.agentId}` : origin.role === "task_result" ? "task results" : origin.agentId;
+const whoSaid = (input: PastTurn["inputs"][number]): string => input.from ?? "the user";
 const firstLine = (text: string): string => {
   const line = text.trim().split("\n").find((l) => l.trim()) ?? "";
   return line.length > 200 ? `${line.slice(0, 200)}…` : line;
@@ -94,7 +93,7 @@ const firstLine = (text: string): string => {
 export function conversationRecord(title: string, backend: string, turns: PastTurn[], earlier?: string): string {
   const quote = (text: string): string => text.trim().split("\n").map((line) => `  ${line}`).join("\n");
   const body = turns.map((turn) => {
-    const inputs = turn.inputs.map((input) => `${whoSaid(input.origin)}:\n${quote(input.text)}`).join("\n");
+    const inputs = turn.inputs.map((input) => `${whoSaid(input)}:\n${quote(input.text)}`).join("\n");
     const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
     const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : "the assistant answered"}:\n${quote(turn.reply)}` : "";
     const tag = turn.run ? "xsb-past-run" : "xsb-past-turn";
@@ -104,7 +103,7 @@ export function conversationRecord(title: string, backend: string, turns: PastTu
 }
 
 /** Why a session goes on in a backend session that has none of its conversation. */
-export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped" | "isolated" | "project_moved";
+export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped" | "project_moved";
 
 /**
  * The first thing a backend session is told when it takes over a conversation it has none of: the earlier turns
@@ -119,9 +118,7 @@ export function handoff(why: Renewal, turns: PastTurn[]): string {
         ? "This conversation had grown long, and goes on in a new session of the agent program. You have none of the earlier conversation but this handoff."
         : why === "stopped"
           ? "The earlier turn was stopped. This new session receives its history only as context; do not resume stopped work unless asked."
-          : why === "isolated"
-            ? "The earlier turn ended, but an input meant for it was left unread, so this goes on in a new session of the agent program. You have none of the earlier conversation but this handoff; the earlier work was not stopped."
-            : "The earlier conversation of this session could not be restored in the agent program.";
+          : "The earlier conversation of this session could not be restored in the agent program.";
   const told: string[] = [];
   let left = HANDOFF_CHARS;
   let omitted = 0;
@@ -131,7 +128,7 @@ export function handoff(why: Renewal, turns: PastTurn[]): string {
     // What was said is set off by an indent, so that it reads as quoted history, not as the handoff's own words.
     const render = (full: boolean, excerpt = false): string => {
       const quote = (text: string): string => (full ? text.trim() : firstLine(text)).split("\n").map((line) => `  ${line}`).join("\n");
-      const inputs = turn.inputs.map((input) => `${whoSaid(input.origin)}:\n${quote(input.text)}`).join("\n");
+      const inputs = turn.inputs.map((input) => `${whoSaid(input)}:\n${quote(input.text)}`).join("\n");
       // Tool titles can contain whole shell scripts; the transcript retains the details.
       const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
       const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : "you answered"}:\n${quote(turn.reply)}` : "";

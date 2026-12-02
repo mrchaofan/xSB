@@ -332,12 +332,12 @@ export class Kernel {
   }
 }
 
-/** Ledger states of mail a backend had taken into its conversation (`seen`: records from before receipts). */
-export const TAKEN_IN = new Set<LedgerState>(["inserted", "seen", "inserted_unprocessed"]);
+/** Ledger states of mail a backend had taken into its conversation. */
+export const TAKEN_IN = new Set<LedgerState>(["inserted", "inserted_unprocessed"]);
 /** Ledger states of mail that ended without getting into the conversation, or without knowing whether it did. */
 const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
 
 const aboutOf = (item: MailItem): About =>
   ({ agentId: item.to.agentId, sessionId: item.to.sessionId, from: item.from, ...(item.taskId ? { taskId: item.taskId } : {}) });
 
-const RANK: Record<LedgerState, number> = { inboxed: 0, queued: 0, submitted: 1, inserted: 2, inserted_unprocessed: 3, seen: 4, discarded_unseen: 4, insertion_uncertain: 1.5 };
+const RANK: Record<LedgerState, number> = { submitted: 1, insertion_uncertain: 1.5, inserted: 2, inserted_unprocessed: 3, discarded_unseen: 4 };

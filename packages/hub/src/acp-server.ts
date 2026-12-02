@@ -69,7 +69,6 @@ export class Client {
     // ---- sessions (standard) ----------------------------------------------
 
     conn.onRequest("session/new", async (p) => {
-      if (p._meta?.[Agents.sessionKey]) throw RpcError.invalidParams("Use session/resume to open an existing conversation");
       const session = hub.createConversation(p._meta?.[Agents.backendKey], p.title, Array.isArray(p.mcpServers) ? p.mcpServers : []);
       this.attach(session);
       return { sessionId: session.id, ...setup(session), _meta: sessionMeta(session) };
@@ -113,10 +112,9 @@ export class Client {
       return historyImage(session.transcript, p);
     });
 
-    conn.onRequest("session/list", (p) => {
-      const agentId = p._meta?.[Agents.sessionKey];
+    conn.onRequest("session/list", () => {
       const sessions = [...hub.live.values()]
-        .filter((s) => hub.state.agents.has(s.agentId) && (!agentId || s.agentId === agentId) && hub.agent(s.agentId).conversation)
+        .filter((s) => hub.state.agents.has(s.agentId) && hub.agent(s.agentId).conversation)
         .filter((s) => !hub.agent(s.agentId).deleted && !hub.agent(s.agentId).archivedAt)
         .map((s) => ({
           sessionId: s.id,
@@ -141,8 +139,6 @@ export class Client {
       const session = this.own(p.sessionId);
       if (!Array.isArray(p.prompt)) throw RpcError.invalidParams("prompt must be an array of content blocks");
       if (!p.prompt.length) throw RpcError.invalidParams("prompt must not be empty");
-      // Older clients submitted targeted question replies in prompt metadata. Never deliver one as new input.
-      if (p._meta && Object.hasOwn(p._meta, "dev.xsb/answer")) throw RpcError.invalidParams("This question has expired");
       // Answered once it is in the conversation; the user's word never waits behind work (delivery.ts, `fromUser`).
       const origin = userOrigin(p);
       origin.messageId ??= newId("m");
