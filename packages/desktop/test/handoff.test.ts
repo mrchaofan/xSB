@@ -1,7 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { NativeHandoff } from '@xsb/protocol';
+import { handoffAdapter } from '../scripts/handoff-adapters.mjs';
 import { ClaudeHandoff } from '../src/claude-handoff.mjs';
+
+for (const [name, files] of Object.entries({ 'claude-agent-acp': ['v2/agent.js', 'v2/session.js'], 'codex-acp': ['index.js'] })) {
+  test(`${name} integrates the same handoff code for Windows and POSIX module paths`, () => {
+    const pkg = `@agentclientprotocol/${name}`;
+    const root = path.dirname(createRequire(import.meta.url).resolve(`${pkg}/package.json`));
+    const windows = handoffAdapter(name), posix = handoffAdapter(name);
+    for (const file of files) {
+      const source = readFileSync(path.join(root, 'dist', file), 'utf8');
+      const module = `node_modules/${pkg}/dist/${file}`;
+      const transformed = posix.transform(source, `/repo/${module}`);
+      assert.equal(typeof transformed, 'string');
+      assert.equal(windows.transform(source, path.win32.join('D:\\repo', module)) === transformed, true);
+    }
+    windows.buildEnd(); posix.buildEnd();
+  });
+}
 
 const request = { sessionId: 'session', prompt: [{type: 'text', text: 'question'}], _meta: { [NativeHandoff]: 'history' } };
 const event = { session_id: 'session', prompt: 'question' };
