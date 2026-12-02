@@ -48,7 +48,7 @@ export type SessionRec = {
   contextEpoch?: number;
   /** Native completions already applied in this backend context, including across a resume. */
   completedCompactions?: { epoch: number; ids: string[] };
-  /** The plans the backend session shows now (`plan_update`), by planId, in the order they first came. */
+  /** The to-dos the backend session shows now (`plan_update`, not Markdown: `isMarkdownPlan`), by planId, in the order they first came. */
   plans?: Record<string, Plan>;
   /** Native ACP forms whose RPCs must be closed in history after a crash. */
   openForms: Question[];
@@ -61,6 +61,7 @@ export type SessionRec = {
   contextCheckpoint?: string;
   /** Resend the quoted handoff on resume until the new backend confirms its first input. */
   contextHandoffPending?: string;
+  migrationPending?: string;
   /** The conversation this one continues (`Agents.migrate`): its title, its agent program, and its whole record (the blob `ref`), which a later move puts first. */
   migratedFrom?: { title: string; backend: string; ref: string };
   /** An interrupted input with observed execution must not be blindly replayed after a hub restart. */

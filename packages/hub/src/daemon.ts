@@ -136,7 +136,7 @@ function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv, 
   fs.mkdirSync(paths.run, { recursive: true });
   const log = fs.openSync(paths.hubLog, "a");
   // A client that is an Electron app has Electron's binary as its execPath; this makes it run as Node. Node ignores it.
-  const env = { ...withhold({ ...environment }), ELECTRON_RUN_AS_NODE: "1", ...(owned ? { [OWNER_ENV]: String(process.pid) } : {}) };
+  const env = { ...withhold({ ...environment }), ELECTRON_RUN_AS_NODE: "1", [OWNER_ENV]: owned ? String(process.pid) : undefined };
   // Owned: its stdin is a pipe this process holds open, and nothing else; it closes when this process ends.
   const child = spawn(process.execPath, [BIN, paths.project, ...siblingRoots], { detached: true, stdio: [owned ? "pipe" : "ignore", log, log], env });
   child.unref();

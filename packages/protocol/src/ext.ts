@@ -13,9 +13,11 @@
  * is ignored.
  */
 import type { ContentBlock, Plan, SessionUpdate, StopReason } from "./acp.ts";
+import { isMarkdownPlan } from "./acp.ts";
 
 /** Namespace of the extensions this project defines itself. */
 export const NS = "dev.xsb";
+export const NativeHandoff = `${NS}/native-handoff`;
 
 /**
  * Agents: one ACP connection reaches many agents.
@@ -402,13 +404,23 @@ export const History = {
   imageKey: `${NS}/history-image`,
 } as const;
 export type HistoryImage = { sessionId: string; offset: number; index: number };
-/** `plans`: what the agent shows now (`plan_update`), which an earlier page may no longer reach; later changes come live. */
+/** `plans`: the to-dos the agent shows now (`plan_update`, not Markdown), which an earlier page may no longer reach; later changes come live. */
 export type HistoryPage = { updates: SessionUpdate[]; cursor: number | null; state: "idle" | "running"; agent: AgentInfo; plans?: Plan[]; deferred?: true };
 
 /**
  * A "turn" record (insertion, opening question or failure) occurs within the logical turn; "run" marks an owned run
  * starting. An "entry" alone can be a background tool, settled output or async answer received in a later turn.
  */
+/**
+ * Which Markdown plan of the conversation an update shows: updates of one planId in one run revise one plan (Codex
+ * streams its proposal), while Claude gives each approved plan the same planId.
+ */
+export function markdownPlanKey(update: SessionUpdate): string | undefined {
+  if (!isMarkdownPlan(update)) return;
+  const run = update._meta?.[RunExt.key] as RunUpdate | undefined;
+  return JSON.stringify([update.plan.planId, run?.id ?? null]);
+}
+
 export function historyTurn(update: SessionUpdate): { id: string; record: "turn" | "run" | "entry" | "metadata" } | undefined {
   const meta = update._meta;
   if (update.sessionUpdate === "user_message_chunk") {
@@ -425,7 +437,7 @@ export function historyTurn(update: SessionUpdate): { id: string; record: "turn"
   const run = meta?.[RunExt.key] as RunUpdate | undefined;
   if (!run?.turnId) return;
   if (info && run.state === "running") return { id: run.turnId, record: "run" };
-  const entry = update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "tool_call";
+  const entry = update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "tool_call" || isMarkdownPlan(update);
   return { id: run.turnId, record: entry ? "entry" : "metadata" };
 }
 

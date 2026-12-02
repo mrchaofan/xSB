@@ -12,6 +12,7 @@ import { Kernel, USER } from "../src/kernel.ts";
 import { Paths } from "../src/paths.ts";
 import { LiveSession } from "../src/session.ts";
 import { State, sessionStream } from "../src/state.ts";
+import { SESSION } from "../src/projectors.ts";
 import { bind as bound, records, register, tear } from "./fixtures.ts";
 import type { MailItem } from "../src/state.ts";
 import { deferred, newId } from "../src/util.ts";
@@ -319,6 +320,36 @@ test("handoff content yields budget to the new instructions without losing its r
   assert.ok(prompts[0].includes(task.instructions), "new instructions are intact");
 });
 
+test("upgrade replays a pending migration from a v2 snapshot; stopping after insertion keeps it for the next turn", async t => {
+  const before = setup(t);
+  const { ref } = contextRef(before.state.blobs, "prior decision");
+  before.session.note("xsb.session.started", { agentId: before.B.agentId, main: true, migratedFrom: { title: "Previous", backend: "old", ref } });
+  before.session.note("xsb.context.handoff", { ref });
+  before.state.close();
+  const filename = `${encodeURIComponent(sessionStream(before.session.id))}.json`;
+  const current = path.join(before.paths.projections, `session@${SESSION.version}`, filename);
+  const snapshot = JSON.parse(fs.readFileSync(current, "utf8"));
+  fs.unlinkSync(current);
+  delete snapshot.state.rec.migrationPending;
+  snapshot.state.rec.contextHandoffPending = ref;
+  const legacy = path.join(before.paths.projections, "session@2");
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(path.join(legacy, filename), JSON.stringify(snapshot));
+
+  const { session, give, B, stop, settle, idle, prompts, state } = setup(t, before.dir);
+  assert.equal(session.rec.migrationPending, ref);
+  const first = give(B, "first question");
+  await settle();
+  assert.ok(session.current?.inserted);
+  stop(first); idle("cancelled"); await settle();
+  assert.equal(session.rec.migrationPending, ref);
+  give(B, "second question"); await settle(); idle(); await settle();
+  assert.deepEqual(prompts.map(value => value.includes("prior decision")), [true, true]);
+  assert.ok(!prompts[1].includes("first question"));
+  assert.equal(session.rec.migrationPending, undefined);
+  assert.equal([...state.events(sessionStream(session.id))].filter(({ event }) => event.type === "xsb.context.handoff_completed").length, 1);
+});
+
 test("a migrated conversation's handoff goes with its first prompt, once, and not after its context is lost", async t => {
   const { session, hub, state, idle, prompts, settle } = setup(t);
   const record = contextRef(state.blobs, "older decision");
@@ -343,11 +374,28 @@ test("a migrated conversation's handoff goes with its first prompt, once, and no
   await settle();
   assert.ok(prompts[0].includes("MIGRATION-HANDOFF") && prompts[0].includes(record.relativeFile), "the handoff, naming the record");
   assert.ok(!prompts[0].includes("older decision"), "the record itself stays in its file");
-  assert.equal(session.rec.contextHandoffPending, handoff.ref);
+  assert.equal(session.rec.migrationPending, handoff.ref);
   receipt.resolve("received");
   await first.inserted.promise;
-  assert.equal(session.rec.contextHandoffPending, undefined, "given once inserted");
+  assert.equal(session.rec.migrationPending, handoff.ref, "insertion is not completion");
+  const stoppedId = session.current!.id;
+  await session.steer({ origin: { kind: "user" }, prompt: [text("One more detail")] })!.inserted.promise;
+  assert.equal(session.current!.id, stoppedId);
+  assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF"));
+  idle("cancelled"); await settle();
+  assert.equal(session.rec.migrationPending, handoff.ref);
+  const carrier = session.enqueue({ origin: { kind: "user" }, prompt: [text("New question")] });
+  await carrier.inserted.promise;
+  const completedId = session.current!.id;
+  const runId = session.runs.current!.id;
+  assert.notEqual(completedId, stoppedId);
+  assert.ok(prompts.at(-1)!.includes("MIGRATION-HANDOFF"));
   idle(); await settle();
+  assert.equal(session.rec.migrationPending, undefined);
+  const facts = [...state.events(sessionStream(session.id))].map(entry => entry.event);
+  const completed = facts.filter(event => event.type === "xsb.context.handoff_completed");
+  assert.deepEqual(completed.map(event => event.data), [{ ref: handoff.ref, turnId: completedId, runId, messageId: carrier.messageId }]);
+  assert.ok(facts.slice(0, facts.indexOf(completed[0])).some(event => event.type === "xsb.run.ended" && (event.data as any).run.id === runId));
 
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue")] }).inserted.promise;
   assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF"), "not with every turn");
@@ -365,14 +413,129 @@ test("a migrated conversation's handoff goes with its first prompt, once, and no
   assert.ok(!prompts.at(-1)!.includes("MIGRATION-HANDOFF") && !prompts.at(-1)!.includes(record.relativeFile), "failed resume never reintroduces the old history");
 });
 
+for (const reason of ["end_turn", "max_tokens", undefined]) test(`only the carrier's explicit normal end completes migration, not the later run: ${reason}`, async t => {
+  const { session, state, holdPrompts, acceptHeld, idle, settle } = setup(t);
+  const ref = contextRef(state.blobs, "Previous decision").ref;
+  session.note("xsb.context.handoff", { ref, kind: "migration" });
+  const carrier = session.enqueue({ origin: { kind: "user" }, prompt: [text("A")] });
+  await carrier.inserted.promise;
+  const turnId = session.current!.id, runId = session.runs.current!.id;
+  holdPrompts();
+  const later = session.steer({ origin: { kind: "user" }, prompt: [text("B")] })!;
+  await settle();
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: reason });
+  assert.equal(session.current?.id, turnId, "B's receipt is still outstanding");
+  const expected = reason === "end_turn" ? undefined : ref;
+  assert.equal(session.rec.migrationPending, expected);
+  acceptHeld(later.messageId);
+  await later.inserted.promise;
+  idle(); await settle();
+  assert.equal(session.rec.migrationPending, expected, "B's normal end cannot confirm A");
+  const facts = [...state.events(sessionStream(session.id))].map(({ event }) => event).filter(event => event.type === "xsb.context.handoff_completed");
+  assert.deepEqual(facts.map(event => event.data), expected ? [] : [{ ref, turnId, runId, messageId: carrier.messageId }]);
+});
+
+test("B inserted during A does not get credited with the handoff or create a user turn when output follows idle", async t => {
+  const { session, state, idle, settle } = setup(t);
+  const ref = contextRef(state.blobs, "Previous decision").ref;
+  session.note("xsb.context.handoff", { ref, kind: "migration" });
+  const carrier = session.enqueue({ origin: { kind: "user" }, prompt: [text("A")] });
+  await carrier.inserted.promise;
+  await session.steer({ origin: { kind: "user" }, prompt: [text("B")] })!.inserted.promise;
+  assert.equal(session.rec.migrationPending, ref);
+  idle(); await settle();
+  assert.equal(session.rec.migrationPending, undefined);
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  assert.equal(session.runs.current!.turnId, null);
+  session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("Later output") });
+  idle(); await settle();
+  const events = [...state.events(sessionStream(session.id))].map(({ event }) => event);
+  assert.equal(events.filter(event => event.type === "xsb.turn.started").length, 1);
+  assert.deepEqual(events.filter(event => event.type === "xsb.context.handoff_completed").map(event => (event.data as any).messageId), [carrier.messageId]);
+});
+
+for (const nextEvidence of ["echo", "running"]) test(`a carrier receipt after idle cannot complete the previous run: next ${nextEvidence} first`, async t => {
+  const { session, state, settle } = setup(t);
+  const ref = contextRef(state.blobs, "Previous decision").ref;
+  session.note("xsb.context.handoff", { ref, kind: "migration" });
+  const backend = await session.binding.ensure();
+  const receipt = deferred<string>();
+  backend.prompt = () => receipt.promise;
+  const carrier = session.enqueue({ origin: { kind: "user" }, prompt: [text("A")] });
+  await settle();
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+  if (nextEvidence === "echo") session.onBackendUpdate({ sessionUpdate: "user_message", messageId: "native-A", content: [text("A")] });
+  else session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  receipt.resolve("native-A"); await carrier.inserted.promise;
+  assert.equal(session.rec.migrationPending, ref);
+  if (nextEvidence === "echo") session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  const nextRun = session.runs.current!.id;
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+  const facts = [...state.events(sessionStream(session.id))].filter(({ event }) => event.type === "xsb.context.handoff_completed");
+  assert.deepEqual(facts.map(({ event }) => (event.data as any).runId), [nextRun]);
+});
+
+test("a slash command precedes migration without consuming its pending context", async t => {
+  const { session, state, promptBlocks, prompts, idle, settle } = setup(t);
+  const ref = contextRef(state.blobs, "Previous decision").ref;
+  session.note("xsb.context.handoff", { ref, kind: "migration" });
+  session.context.instruct("Standing instructions");
+  const command = text("/mcp:server:command args");
+  await session.enqueue({ origin: { kind: "user" }, prompt: [command] }).inserted.promise;
+  assert.deepEqual(promptBlocks[0], [command]);
+  const following = session.steer({ origin: { kind: "user" }, prompt: [text("A")] })!;
+  assert.equal(promptBlocks.length, 1, "the ordinary question cannot become an argument of the command");
+  idle(); await following.inserted.promise;
+  assert.equal(session.rec.migrationPending, ref);
+  assert.match(prompts[1], /Standing instructions[^]*Previous decision[^]*A/);
+  idle(); await settle();
+  assert.equal(session.rec.migrationPending, undefined);
+});
+
+test("the carrier's idle can precede its insertion receipt, but cannot replace it", async t => {
+  const { session, state, settle } = setup(t);
+  const ref = contextRef(state.blobs, "Previous decision").ref;
+  session.note("xsb.context.handoff", { ref, kind: "migration" });
+  const backend = await session.binding.ensure();
+  const receipt = deferred<string>();
+  backend.prompt = () => receipt.promise;
+  const carrier = session.enqueue({ origin: { kind: "user" }, prompt: [text("A")] });
+  await settle();
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+  assert.equal(session.rec.migrationPending, ref);
+  receipt.resolve("native-A"); await carrier.inserted.promise;
+  assert.equal(session.rec.migrationPending, undefined);
+});
+
 test("a clear retires the migrated record and its handoff", t => {
   const { session, state } = setup(t);
   const { ref } = contextRef(state.blobs, "before the clear");
   session.note("xsb.session.started", { agentId: session.agentId, main: true, migratedFrom: { title: "Previous", backend: "old", ref } });
   session.note("xsb.context.handoff", { ref });
   session.clear();
+  assert.equal(session.rec.migrationPending, undefined);
   assert.equal(session.rec.migratedFrom, undefined);
   assert.equal(session.rec.contextHandoffPending, undefined);
+});
+
+test("a restart after insertion but before a normal end retains migration history, not the interrupted instruction", async t => {
+  const first = setup(t);
+  const ref = contextRef(first.state.blobs, "Historical decision").ref;
+  first.session.note("xsb.context.handoff", { ref, kind: "migration" });
+  await first.session.enqueue({ origin: { kind: "user" }, prompt: [text("Interrupted instruction")] }).inserted.promise;
+  const second = setup(t, first.dir);
+  assert.equal(second.session.rec.migrationPending, ref);
+  second.session.note("xsb.context.boundary", { boundary: { kind: "not_restored", handoff: false } });
+  await second.session.enqueue({ origin: { kind: "user" }, prompt: [text("A fresh request")] }).inserted.promise;
+  assert.match(second.prompts[0], /Historical decision[^]*A fresh request/);
+  assert.doesNotMatch(second.prompts[0], /Interrupted instruction/);
+  second.idle("max_tokens"); await second.settle();
+  assert.equal(second.session.rec.migrationPending, ref);
+  await second.session.enqueue({ origin: { kind: "user" }, prompt: [text("Next request")] }).inserted.promise;
+  second.idle(); await second.settle();
+  assert.equal(second.session.rec.migrationPending, undefined);
 });
 
 test("a late receipt from the refused binding cannot land the replacement's input", async (t) => {

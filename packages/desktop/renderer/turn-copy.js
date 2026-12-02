@@ -35,9 +35,11 @@ async function contentText(content) {
   return (await Promise.all(content.map(blockText))).filter(Boolean).join("\n\n");
 }
 
+export const toolOutput = entry => entry.terminals?.length ? entry.terminals.map(term => term.text).join("\n") : entry.output;
+
 function toolText(entry) {
   const lines = [entry.title || entry.name || t("tool.call"), t(`tool.status.${entry.status}`)];
-  for (const [label, value] of [["tool.input", entry.input], ["tool.output", entry.terminalOutput ?? entry.output]]) {
+  for (const [label, value] of [["tool.input", entry.input], ["tool.output", toolOutput(entry)]]) {
     if (value !== undefined) lines.push(t(label), typeof value === "string" ? value : JSON.stringify(value, null, 2));
   }
   if (entry.status === "done") {
@@ -60,6 +62,7 @@ async function entryText(entry) {
       return [sender, await contentText(entry.content)].join("\n");
     }
     case "output": return contentText(entry.content);
+    case "plan": return [t("plan.markdown"), entry.markdown].join("\n");
     case "tool": return toolText(entry);
     case "question": {
       const lines = [t("ask.title"), t(`ask.state.${entry.state}`)];

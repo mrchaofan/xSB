@@ -8,6 +8,7 @@ import { backendIcon, backendKind, backendMark } from "./backend-icons.js";
 import { createArtifactBrowser, artifactLabel, artifactNavigation } from "./artifacts.js";
 import { contentView, createEditor, markdownView } from "./content.js";
 import { transcriptMarkers } from "./transcript-turns.js";
+import { toolOutput } from "./turn-copy.js";
 import { dropPageAnnotations } from "./web-annotation.js";
 import { draftKey, loadDraft, moveDraft, saveDraft } from "./drafts.js";
 import { $, ICON, fill, h } from "./dom.js";
@@ -16,13 +17,13 @@ import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
 import { defaultBackend, newSessionControl } from "./new-session.js";
 import { clock, t } from "./i18n.js";
-import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab, tabIds } from "./pages.js";
+import { backgroundButton, closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab, tabIds } from "./pages.js";
 import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
 import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from "./preferences.js";
 import { confirmDialog, openDialog } from "./form.js";
 import { openNativeContextMenu } from "./menu.js";
 import { questionRecord, syncAskPanel } from "./ask.js";
-import { backgroundBar } from "./background.js";
+import { refreshBackgroundOutput, renderBackground, tickBackground, trackBackground } from "./background.js";
 import { planBar } from "./plan.js";
 import { bindArtifactResize } from "./resize.js";
 
@@ -37,6 +38,7 @@ export const state = {
   pages: [],            // 右栏打开的网页
   tab: null,            // null = 启动页；"catalog"（文件）、文件标签或网页的 id
   catalogTab: false,    // 文件的标签是否开着
+  backgroundTab: false, // 后台任务的标签是否开着
   tabOrder: [],         // 侧栏标签被拖出的顺序（标签 id）
   artifactTabs: [],     // { id, artifactId, mode }：每份打开的文件独立保留查看方式
   history: {},
@@ -323,10 +325,9 @@ function openLane(agentId) {
     editor.restore(loadDraft(key));
   }
   const capabilities = composerCapabilities(editor);
-  const background = backgroundBar(agentId);
-  const plan = planBar((href, container) => followContentLink(href, container, agentId));
+  const plan = planBar();
   plan.update(state.plans[agentId]);
-  const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
+  const controls = composerSettings(agentId, value => { capabilities.update(value); onBackground(agentId, value.background); },
     !agentOf(agentId).conversed);
   const picker = backendPicker(agentId, () => controls.discover(true));
 
@@ -338,7 +339,6 @@ function openLane(agentId) {
       h("button", { class: "icon-btn", title: t("lane.close"), "aria-label": t("lane.close"), html: ICON.close, onclick: () => {closeLane(agentId); renderSide();} })),
     transcriptBody(agentId),
     plan.el,
-    background.el,
     h("div", { class: "composer" },
       editor.tray, editor.el, editor.error,
       h("div", { class: "composer-row" },
@@ -346,7 +346,6 @@ function openLane(agentId) {
   lane.picker = picker;
   lane.editor = editor;
   lane.controls = controls;
-  lane.background = background;
   lane.plan = plan;
   lane.capabilities = capabilities;
   lane.send = send;
@@ -443,6 +442,7 @@ function showHistory(agentId, page) {
   if (page.deferred) (state.deferredHistory ??= {})[agentId] = true;
   else if (state.deferredHistory) delete state.deferredHistory[agentId];
   state.transcripts[agentId] = page.entries;
+  if (agentId === state.open[0] && state.tab === "background") renderBackground(agentId, page.entries);
   state.history[agentId] = page.cursor;
   state.partialTurnIds[agentId] = page.partialTurnIds;
   const lane = transcriptOf(agentId);
@@ -519,7 +519,7 @@ function syncActivity(lane) {
 }
 setInterval(() => {
   document.querySelectorAll(".lane:has(.turn-indicator)").forEach(syncActivity);
-  document.querySelectorAll(".lane:has(.background-bar:not([hidden]))").forEach(lane => lane.background?.tick());
+  if (state.tab === "background") tickBackground();
 }, 1000);
 
 function upsertEntry(agentId, entry) {
@@ -561,6 +561,10 @@ function entryNode(agentId, entry, view) {
     return h("article", { ...base, "data-origin": entry.source.kind, "data-source": entry.source.id },
       h("header", { class: "publication-source", title: entry.source.id }, entry.source.label),
       contentView([{ type: "text", text: entry.markdown }], openLink));
+  }
+  // 智能体给出的 Markdown 计划（Claude 批准的计划、Codex 的方案）：留在对话里，同一份的修订原地更新。
+  if (entry.kind === "plan") {
+    return h("article", base, h("header", { class: "plan-source" }, t("plan.markdown")), contentView([{ type: "text", text: entry.markdown }], openLink));
   }
   if (entry.kind === "output") {
     // 回合外的输出和普通回复一样显示；只有后台任务完成唤醒的，结尾注明起因。
@@ -606,7 +610,7 @@ function entryNode(agentId, entry, view) {
     const details = h("details", { ...(changes?.length ? { class: "entry tool" } : base), "data-background": !!entry.background, ontoggle: e => {
       if (e.currentTarget.open && !body.childNodes.length) fill(body,
         entry.title && h("pre", { class: "tool-description" }, entry.title),
-        part("tool.input", entry.input), part("tool.output", entry.terminalOutput ?? entry.output));
+        part("tool.input", entry.input), part("tool.output", toolOutput(entry)));
     } },
       h("summary", { title: t("tool.details") },
         h("span", { class: "tool-chevron", "aria-hidden": "true", html: ICON.forward }),
@@ -923,7 +927,7 @@ function rememberSide() {
   if (!rootSession()) return;
   rememberPosition();
   remember(sideKey(), {
-    tab: state.tab, tabs: state.artifactTabs, catalogTab: state.catalogTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
+    tab: state.tab, tabs: state.artifactTabs, catalogTab: state.catalogTab, backgroundTab: state.backgroundTab, tabOrder: state.tabOrder, filters: artifactBrowser.filters,
     scroll: catalogScroll,
   });
 }
@@ -939,9 +943,10 @@ function restoreSide() {
   catalogScroll = saved.scroll ?? 0;
   artifactBrowser.restore(saved.filters);
   state.catalogTab = !!saved.catalogTab;
+  state.backgroundTab = !!saved.backgroundTab;
   state.tabOrder = saved.tabOrder ?? [];
   state.tab = saved.tab ?? null;
-  const open = state.tab === "catalog" ? state.catalogTab
+  const open = state.tab === "catalog" ? state.catalogTab : state.tab === "background" ? state.backgroundTab
     : state.artifactTabs.some(t => t.id === state.tab) || sessionPages().some(p => p.id === state.tab);
   // 没在看的时候当前标签被关了：和看着时一样，换成还开着的一个。
   if (!open) state.tab = state.tab && (tabIds().at(-1) ?? null);
@@ -1031,8 +1036,19 @@ function onAnnotationsRemoved({ sessionId, ids }) {
   if (editor) return editor.removeAnnotations(ids);
   saveDraft(key, loadDraft(key).filter((b) => b.type !== "web_annotation" || !ids.includes(b.id)));
 }
+/** 中枢报来 agentId 的后台列表：记下，更新入口的数目；它是右栏的对话、正看着后台任务时重画。 */
+function onBackground(agentId, items) {
+  trackBackground(agentId, items);
+  if (agentId !== state.open[0]) return;
+  $("#tabs .background-button")?.replaceWith(backgroundButton());
+  if (state.tab === "background") renderBackground(agentId, state.transcripts[agentId]);
+}
+
 xsb.on((event) => {
-  if (event.controls) laneOf(event.agentId)?.controls.update(event.controls);
+  if (event.controls) {
+    onBackground(event.agentId, event.controls.background);
+    laneOf(event.agentId)?.controls.update(event.controls);
+  }
   else if (event.agent) onAgent(event.agent);
   else if (typeof event.autoArchive === "boolean") {
     state.autoArchive = event.autoArchive;
@@ -1100,13 +1116,14 @@ xsb.on((event) => {
   else if (event.entry) {
     upsert(state.transcripts[event.agentId] ??= [], event.entry);
     upsertEntry(event.agentId, event.entry);
+    if (event.entry.kind === "tool" && state.tab === "background" && event.agentId === state.open[0]) refreshBackgroundOutput(event.entry);
   }
 });
 
 /** 读一次快照并画出整个窗口。打开工作区之后再调用一次。 */
 export async function start() {
   rememberSide();
-  Object.assign(state, { activities: {}, plans: {}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, catalogTab: false, tabOrder: [], artifactTabs: [] });
+  Object.assign(state, { activities: {}, plans: {}, autoArchive: true, partialTurnIds: {}, deferredHistory: null }, await xsb.load(), { open: [], settings: null, listing: true, tab: null, catalogTab: false, backgroundTab: false, tabOrder: [], artifactTabs: [] });
   catalogScroll = 0;
   $("#artifact-body").scrollTop = 0;
   fileList = null;

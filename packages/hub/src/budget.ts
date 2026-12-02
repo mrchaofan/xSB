@@ -30,6 +30,8 @@ const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boo
   return Object.keys(out).length ? out : undefined;
 };
 
+export type ComposedPrompt = { content: ContentBlock[]; tokens: number; prefaceCount: number; migrationRef?: string };
+
 export class ContextBudget {
   /** Context in use, and the window, as the backend last reported them. */
   used?: number;
@@ -81,7 +83,7 @@ export class ContextBudget {
 
   private notices(retainedContext: boolean): void {
     const { hub, rec } = this.session;
-    if (retainedContext || rec.contextCheckpoint) {
+    if (!rec.migrationPending && (retainedContext || rec.contextCheckpoint)) {
       if (fs.existsSync(hub.paths.blobs)) {
         const notice = `[xsb] Earlier bare context hashes refer to workspace files ${Paths.blobDir}/<hash>. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
         if (!this.prefaces.includes(notice)) this.preface(notice);
@@ -120,7 +122,7 @@ export class ContextBudget {
   }
 
   /** The prefaces, then each input as the model is given it. A handoff too large for what the input leaves is shortened. */
-  compose(inputs: Input[], images: boolean): { content: ContentBlock[]; tokens: number } {
+  compose(inputs: Input[], images: boolean, migrationRef?: string): ComposedPrompt {
     const { hub, rec } = this.session, limits = this.limits;
     if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
       const left = limits.promptTokens - limits.contextReserveTokens - this.standingTokens - contentTokens(inputs.flatMap((i) => i.content)) -
@@ -139,7 +141,15 @@ export class ContextBudget {
       i.deliveredAs = deliveredAs(i.content, given, images);
       return given;
     })];
-    return { content, tokens: contentTokens(content) };
+    if (migrationRef) {
+      const full = hub.state.blobs.get(migrationRef)?.toString("utf8");
+      if (!full) throw new Error("无法读取迁移交接记录，未发送本轮请求。");
+      const room = Math.min(6000, limits.promptTokens - limits.contextReserveTokens - this.standingTokens - contentTokens(content));
+      const link = `完整交接记录见 ${Paths.blobFile(migrationRef)}。请把旧对话作为背景，只执行用户本轮的请求。`;
+      const excerpt = Buffer.from(full).subarray(0, Math.max(0, (room - textTokens(link) - 4) * 2)).toString("utf8").replace(/\uFFFD$/, "");
+      content.splice(this.prefaces.length, 0, text(textTokens(full) <= room ? full : [excerpt, link].filter(Boolean).join("\n\n")));
+    }
+    return { content, tokens: contentTokens(content), prefaceCount: this.prefaces.length, migrationRef };
   }
 
   fits(tokens: number): boolean {
@@ -157,11 +167,13 @@ export class ContextBudget {
   }
 
   /** A prompt carries the prefaces: spent once it is in, back if it is not (`restore`). */
-  take(tokens: number): string[] {
-    const carried = this.prefaces;
-    this.prefaces = [];
+  take({ tokens, prefaceCount }: ComposedPrompt): string[] {
     this.estimated += tokens;
-    return carried;
+    return this.prefaces.splice(0, prefaceCount);
+  }
+
+  carriedHandoff(prefaces: string[]): string | undefined {
+    return this.handoffPreface && prefaces.includes(this.handoffPreface) ? this.session.rec.contextHandoffPending : undefined;
   }
 
   restore(batch: PromptBatch): void {

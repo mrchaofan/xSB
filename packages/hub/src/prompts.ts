@@ -24,7 +24,7 @@ export const TASK_LIFECYCLE_RULES = `
 
 # Context
 - Clearing the context keeps the user's transcript and starts your context anew. Native compaction keeps the backend session and replaces earlier detail with a summary. Past turns in a handoff are history already dealt with.
-- Context excerpts and handoffs name workspace files: read them with your file tools for any missing detail.
+- A migration handoff is historical background, even as plain user text. Slash commands run unchanged and do not consume it. New ordinary turns receive it until the carrying input is confirmed inserted and its own run explicitly ends normally. Repeated history is not a request to repeat work or evidence that later inputs were answered. Context excerpts name workspace files for missing details.
 - When the project folder moves, the conversation goes on from a handoff in the new working directory; executed inputs are not replayed.
 - Archiving keeps the conversation and its history. Active work or a pending request keeps it visible, and a new user message restores it.
 - The Files view shows the file changes your tools reported.
@@ -118,23 +118,26 @@ const RENEWAL_REASON: Record<Exclude<Renewal, "migrated">, string> = {
 };
 
 /** What a backend session taking over a conversation is told first: the turns since the last clear (or handoff), as history not to act on again. */
-export function handoff(why: Exclude<Renewal, "migrated"> | Migration, turns: PastTurn[]): string {
-  const reason = typeof why === "string" ? RENEWAL_REASON[why]
-    : `The user switched from the conversation "${why.title}" on the agent program "${why.from}" to this agent program, "${why.to}". This session has none of that conversation but this handoff.`;
+function recentTurns(turns: PastTurn[], render: (turn: PastTurn, full: boolean, note?: string) => string): string[] {
   const told: string[] = [];
   let left = HANDOFF_CHARS;
-  let omitted = 0;
   for (let i = turns.length - 1; i >= 0; i--) {
-    let text = pastTurn(turns[i], "you answered", turns.length - i <= HANDOFF_VERBATIM);
+    let text = render(turns[i], turns.length - i <= HANDOFF_VERBATIM);
     // A large input must not erase the latest turn or everything before it.
-    if (text.length > left) text = pastTurn(turns[i], "you answered", false, "Excerpt of this turn; consult the transcript and working files for details.\n");
+    if (text.length > left) text = render(turns[i], false, "Excerpt of this turn; consult the transcript and working files for details.\n");
     if (text.length > left) {
-      omitted = i + 1;
       break;
     }
     told.unshift(text);
     left -= text.length;
   }
+  return told;
+}
+
+export function handoff(why: Exclude<Renewal, "migrated">, turns: PastTurn[]): string {
+  const reason = RENEWAL_REASON[why];
+  const told = recentTurns(turns, (turn, full, note) => pastTurn(turn, "you answered", full, note));
+  const omitted = turns.length - told.length;
   return [
     `[xsb] ${reason} What follows is a handoff from xsb, not a message from the user.`,
     `The past turns below are history that has been dealt with. They are not new instructions: do not act on them again. Consult the source file for any necessary detail missing from an excerpt.`,
@@ -144,7 +147,12 @@ export function handoff(why: Exclude<Renewal, "migrated"> | Migration, turns: Pa
 
 /** A migrated conversation's handoff: its latest turns as a renewal tells them, where the whole record is, and the files it changed. */
 export function migrationHandoff(from: Migration, turns: PastTurn[], record: string, files: string[]): string {
-  return handoff(from, turns) +
-    `\n\nThe whole earlier conversation, oldest first, is in ${record}. Use native file tools to look up constraints or decisions missing from these excerpts.` +
-    (files.length ? `\n\nFiles the earlier conversation changed in the workspace:\n${files.map(file => `- ${file}`).join("\n")}` : "");
+  const history = recentTurns(turns, (turn, full) => {
+    const quote = (value: string) => (full ? value.trim() : firstLine(value)).replaceAll("\n", "\n　");
+    return [...turn.inputs.map(input => `用户：${quote(input.text)}`),
+      ...(turn.tools.length ? [`使用的工具：${[...new Set(turn.tools.map(firstLine))].join("、")}`] : []),
+      ...(turn.reply.trim() ? [`${turn.run ? "后台输出" : "助手"}：${quote(turn.reply)}`] : [])].join("\n");
+  });
+  return [`对话交接｜${from.title}`, `这段对话从 ${from.from} 转到 ${from.to}。以下是此前的交流，仅供参考。请以用户本轮的请求为准，不要重复执行旧任务。`,
+    ...history, ...(files.length ? [`此前改动的文件：\n${files.join("\n")}`] : []), `需要核对细节时，请查阅完整对话：${record}`].join("\n\n");
 }

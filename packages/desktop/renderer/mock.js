@@ -80,18 +80,22 @@
   let backgroundItems = params.has("background") ? [
     { type: "terminal", id: "bg-dev", title: "npm run dev", since: ago(754), cancellable: true },
     { type: "tool_call", id: "bg-render", title: label("渲染预告片", "Render the trailer"), since: ago(95), cancellable: false },
+    { type: "subagent", id: "bg-review", title: label("审查分镜一致性", "Review storyboard consistency"), since: ago(41), cancellable: true },
   ] : [];
   if (backgroundItems.length) {
     Object.assign(main, { background: backgroundItems.length, backgroundAsking: true });
     data.transcripts.main.push(
-      { id: "session-main:bg-dev", kind: "tool", turnId: null, title: "npm run dev", status: "running", background: true, terminalOutput: "ready on :5173" },
+      { id: "session-main:bg-dev", kind: "tool", turnId: null, title: "npm run dev", status: "running", background: true, terminals: [{ id: "bg-dev", text: "> trailer@0.1.0 dev\n> vite\n\n  VITE v5.4.2  ready in 312 ms\n\n  ➜  Local:   http://localhost:5173/\n" }] },
       { id: "session-main:bg-render", kind: "tool", turnId: null, title: label("渲染预告片", "Render the trailer"), status: "running", background: true },
       { id: "off-turn-reply", kind: "output", run: { id: "bg-run", turnId: null }, runOrigin: { kind: "task-notification" }, stopReason: "end_turn",
         content: [{ type: "text", text: label("素材压缩完成，已放进 footage/compressed。", "The footage is compressed into footage/compressed.") }] },
       { id: "session-main:bg-old", kind: "tool", turnId: null, title: label("压缩素材", "Compress footage"), status: "unknown", backgroundEnded: true },
       { id: "session-main:permission:bg", kind: "permission", turnId: null, background: true, detail: label("上传预告片到素材库", "Upload the trailer to the library") });
   }
-  // ?plan：主对话的后端显示一张待办清单（ACP v2 plan_update）。
+  // ?plan：主对话的后端显示一张待办清单（ACP v2 plan_update），对话里有一份 Markdown 计划。
+  if (params.has("plan")) data.transcripts.main.push({ id: "session-main:plan:approved", kind: "plan", markdown: label(
+    "## 预告片计划\n\n1. 读取剧本与分镜\n2. 生成定妆图\n3. 整理审片意见后导出预告片",
+    "## Trailer plan\n\n1. Read the script and storyboard\n2. Generate the costume design\n3. Export the trailer after the review notes") });
   data.plans = params.has("plan") ? { main: [{ type: "items", planId: "plan", entries: [
     { content: label("读取剧本与分镜", "Read the script and storyboard"), status: "completed", priority: "medium" },
     { content: label("生成定妆图", "Generate the costume design"), status: "completed", priority: "medium" },
@@ -111,6 +115,13 @@
   };
   // 打开设置菜单（discover）时中枢为对话连上后端（新对话也建立后端会话），拉取要一会儿。
   const connected = new Set();
+  // ?background：开发服务器隔一会儿多一行输出，在后台任务标签里展开它，看输出跟着滚动。
+  if (backgroundItems.length) setInterval(() => {
+    const card = data.transcripts.main.find(e => e.id === "session-main:bg-dev");
+    if (!card?.background) return;
+    card.terminals[0].text += `${new Date().toLocaleTimeString()} [vite] hmr update /src/Trailer.tsx\n`;
+    emit({ agentId: "main", entry: { ...card } });
+  }, 2000);
   function composerState(id) {
     const selected = get(id).selected ?? {};
     const background = id === "main" ? structuredClone(backgroundItems) : [];

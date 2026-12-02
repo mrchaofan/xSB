@@ -39,6 +39,12 @@ export type PlanEntry = { content: string; status: string; priority?: string; _m
  * (`items`) or Markdown. Other types are kept as sent.
  */
 export type Plan = { type: string; planId: string; entries?: PlanEntry[]; content?: string; path?: string | null; _meta?: Meta; [k: string]: unknown };
+/**
+ * A Markdown plan (Claude's approved ExitPlanMode plan, a Codex Plan mode proposal) is something the agent said: it
+ * stays in the conversation where it came (`markdownPlanKey`), and `plan_removed` does not take it out. Other plans
+ * are to-dos that show while the backend session holds them.
+ */
+export const isMarkdownPlan = (u: SessionUpdate): boolean => u.sessionUpdate === "plan_update" && u.plan?.type === "markdown";
 
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "error";
 export type SessionState = "idle" | "running" | "requires_action";

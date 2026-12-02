@@ -30,7 +30,7 @@ export const ICON = {
   info: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 4.5v.5"/></svg>',
   expand: '<svg viewBox="0 0 16 16"><path d="M6 2H2v4M10 2h4v4M2 10v4h4M14 10v4h-4"/></svg>',
   collapse: '<svg viewBox="0 0 16 16"><path d="M2 6h4V2M14 6h-4V2M6 14v-4H2M10 14v-4h4"/></svg>',
-  list: '<svg viewBox="0 0 16 16"><path d="M6 4h8M6 8h8M6 12h8M2 4h.5M2 8h.5M2 12h.5"/></svg>',
+  list: '<svg viewBox="0 0 16 16"><path d="M6 3h7M6 8h7M6 13h7M3 3h.01M3 8h.01M3 13h.01"/></svg>',
   filter: '<svg viewBox="0 0 16 16"><path d="M2 4h12M4 8h8M6 12h4"/></svg>',
   copy: '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-3h-8v8h3"/></svg>',
   check: '<svg viewBox="0 0 16 16"><path d="M3 8l3 3 7-7"/></svg>',

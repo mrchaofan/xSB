@@ -16,7 +16,7 @@ import path from "node:path";
 import { atomicWrite, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
-import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, isMarkdownPlan, markdownPlanKey, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
@@ -92,7 +92,13 @@ export class Workspace {
   /** Agent id -> live plan updates received. */
   private planUpdates = new Map<string, number>();
   private tools = new Map<string, Map<string, Activity>>();
-  private terminalViews = new TerminalViews();
+  private terminalViews = new Map<string, TerminalViews>();
+
+  private terminals(sessionId: string): TerminalViews {
+    let views = this.terminalViews.get(sessionId);
+    if (!views) this.terminalViews.set(sessionId, views = new TerminalViews());
+    return views;
+  }
   private backgroundTools = new Map<string, Set<string>>();
   /** Entry id -> how to answer the permission request it shows. */
   private asking = new Map<string, { agentId: string; entry: Extract<Entry, { kind: "permission" }>; request: PermissionRequest; answer: (r: PermissionResponse) => void }>();
@@ -313,7 +319,10 @@ export class Workspace {
     for (const pending of this.nativeQuestions.values()) if (pending.agentId === id) pending.answer({ action: "cancel" });
     // Invalidate a pending history page too: it must not restore a removed agent.
     this.agentVersions.set(id, (this.agentVersions.get(id) ?? 0) + 1);
-    for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) this.sessionAgent.delete(sessionId);
+    for (const [sessionId, agentId] of this.sessionAgent) if (agentId === id) {
+      this.sessionAgent.delete(sessionId);
+      this.terminalViews.delete(sessionId);
+    }
     for (const perAgent of [this.agents, this.transcripts, this.mains, this.growing, this.activities, this.plans, this.tools, this.backgroundTools, this.historyUpdates, this.historyCursors, this.historyTurns, this.deferredHistory, this.historyLoading]) perAgent.delete(id);
     this.emit({ removedAgent: id });
   }
@@ -376,6 +385,7 @@ export class Workspace {
     else this.historyTurns.delete(agentId);
     const agent = this.agents.get(agentId);
     const updates = this.historyUpdates.get(agentId) ?? [];
+    if (agent?.mainSessionId) this.terminalViews.delete(agent.mainSessionId);
     const run = agent?.currentTurnId && agent.state !== "idle" ? updates.findLast(update => {
       const run = update._meta?.[RunExt.key] as RunUpdate | undefined;
       // Late results of earlier runs retain their idle attribution.
@@ -533,7 +543,7 @@ export class Workspace {
 
   private isBackgroundTool(agentId: string, sessionId: string, entryId: string): boolean {
     for (const id of this.backgroundTools.get(agentId) ?? []) {
-      if (entryId === `${sessionId}:${id}` || this.terminalViews.refers(entryId, sessionId, id)) return true;
+      if (entryId === `${sessionId}:${id}` || this.terminalViews.get(sessionId)?.refers(entryId, id)) return true;
     }
     return false;
   }
@@ -594,8 +604,8 @@ export class Workspace {
     if (!agentId) return;
     let update = userVisibleUpdate(event);
     if (!update) return;
-    if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") {
-      // Not history: a history page says which plans are current (`setPlans`), live updates change them.
+    if ((update.sessionUpdate === "plan_update" && !isMarkdownPlan(update)) || update.sessionUpdate === "plan_removed") {
+      // To-dos are not history: a history page says which are current (`setPlans`), live updates change them.
       if (this.replaying) return;
       this.planUpdates.set(agentId, (this.planUpdates.get(agentId) ?? 0) + 1);
       const plans = new Map(this.plans.get(agentId));
@@ -714,6 +724,15 @@ export class Workspace {
         this.notify({ agentId, kind: "failed", detail: text });
       return;
     }
+    const plan = markdownPlanKey(update);
+    if (plan) {
+      const id = `${sessionId}:plan:${plan}`;
+      const prior = this.transcripts.get(agentId)?.find(entry => entry.id === id);
+      // A new plan splits the reply; a revision changes it in place.
+      if (!prior) this.settle(agentId, run?.id);
+      return this.put(agentId, { id, kind: "plan", turnId: run ? run.turnId : prior?.kind === "plan" ? prior.turnId : undefined,
+        markdown: typeof update.plan.content === "string" ? update.plan.content : "" });
+    }
     if (update.sessionUpdate === "agent_message_chunk") {
       if (update.content?.type === "text" && update.content.text === "") return;
       if (!offTurn && run?.state !== "idle") this.does(agentId, "writing");
@@ -741,9 +760,10 @@ export class Workspace {
       this.unsend(update.messageId);
       this.put(agentId, { id, kind: "input", origin: (update._meta?.[OriginExt.key] as OriginMeta | undefined) ?? prior?.origin ?? { kind: "user" }, content: [update.content], ...(deliveredAs ? { deliveredAs } : {}), ...(this.replies.has(update.messageId) ? { reply: true } : {}) });
     } else if (update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk") {
-      for (const id of this.terminalViews.update(sessionId, update)) {
+      const terminals = this.terminals(sessionId);
+      for (const id of terminals.update(update)) {
         const tool = this.transcripts.get(agentId)?.find((e): e is Tool & { id: string } => e.kind === "tool" && e.id === id);
-        if (tool) this.put(agentId, { ...tool, terminalOutput: this.terminalViews.read(id) });
+        if (tool) this.put(agentId, { ...tool, terminals: terminals.read(id) });
       }
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const id = `${sessionId}:${update.toolCallId}`;
@@ -762,11 +782,13 @@ export class Workspace {
       const title = update.title === undefined ? prior?.title ?? name ?? "" : update.title ?? "";
       const status = update.status === undefined ? prior?.status ?? "pending" : TOOL_STATUS.get(update.status ?? "pending") ?? "unknown";
       const toolKind = update.kind ?? prior?.toolKind;
+      const terminals = this.terminals(sessionId).attach(id, update.content);
+      const content = Array.isArray(update.content) ? update.content.filter(block => block?.type !== "terminal") : update.content;
       const background = TOOL_ACTIVITY[status] && this.isBackgroundTool(agentId, sessionId, id);
       this.put(agentId, { id, kind: "tool", turnId: run ? run.turnId : prior?.turnId, title, status, toolKind, changes, savedFile, imagePath, name, input,
         ...(background ? { background: true } : {}),
-        output: update.output ?? update.rawOutput ?? update.content ?? prior?.output,
-        terminalOutput: this.terminalViews.attach(id, sessionId, update.content) ?? prior?.terminalOutput,
+        output: update.output ?? update.rawOutput ?? (Array.isArray(content) && !content.length ? undefined : content) ?? prior?.output,
+        terminals,
       });
       const hasFiles = status === "done" && (!!changes?.length || !!savedFile);
       const hadFiles = prior?.status === "done" && (!!prior.changes?.length || !!prior.savedFile);
@@ -1038,10 +1060,10 @@ export class Workspace {
     return this.conn.request(SessionControls.get, { sessionId, discover });
   }
 
-  async setComposerOption(agentId: string, configId: string, value: string) {
+  async setComposerOption(agentId: string, configId: string, value: string): Promise<ComposerState> {
     const sessionId = await this.session(this.agents.get(agentId)!);
     await this.conn.request("session/set_config_option", { sessionId, configId, type: "id", value });
-    return this.conn.request<ComposerState>(SessionControls.get, { sessionId });
+    return this.conn.request(SessionControls.get, { sessionId });
   }
 
   // ---- artifacts --------------------------------------------------------------

@@ -33,9 +33,11 @@ export type Entry = { id: string } & (
   | { kind: "output"; content: Content; streaming?: boolean; run?: BackendRun; stopReason?: string; runOrigin?: unknown }
   /** A source published this readable entry directly to the conversation. */
   | { kind: "publication"; source: ConversationEntry["source"]; markdown: string; withdrawn?: true }
+  /** A Markdown plan the agent showed (`plan_update`: Claude's approved plan, a Codex proposal), in its last revision. */
+  | { kind: "plan"; turnId?: string | null; markdown: string }
   | { kind: "tool"; turnId?: string | null; title: string; status: "pending" | "running" | "paused" | "unknown" | "done" | "failed";
       /** Its work goes on in the background (ACP `background`); `backgroundEnded`: it left that list with no final status. */
-      background?: boolean; backgroundEnded?: boolean; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminalOutput?: string }
+      background?: boolean; backgroundEnded?: boolean; toolKind?: string; changes?: (FileChange & { uri: string })[]; imagePath?: string; savedFile?: { path: string; uri: string }; name?: string; input?: unknown; output?: unknown; terminals?: { id: string; text: string }[] }
   | { kind: "permission"; turnId?: string | null; background?: boolean; detail: string; outcome?: "allowed" | "rejected" | "cancelled" }
   /** Historical questions can be read. Only the client holding a live ACP request can submit an answer. */
   | { kind: "question"; turnId?: string; background?: boolean; questionId: string; questions: QuestionItem[]; state: QuestionState; answers?: QuestionAnswer[]; source?: "acp"; delivery?: "async"; answerable?: boolean }

@@ -42,7 +42,7 @@
   <div class="divider" id="divider" role="separator" aria-orientation="vertical"></div>
 
   <aside class="artifact" data-t-aria-label="side.label">
-    <!-- 标签：文件，以及打开的每个网页（pages.js） -->
+    <!-- 标签：文件、后台任务，以及打开的每个网页（pages.js） -->
     <nav class="tabs" id="tabs" data-t-aria-label="side.label"></nav>
 
     <!-- 启动页：没有当前标签时显示，从这里在新标签中打开网页或文件（pages.js） -->
@@ -61,6 +61,9 @@
     </div>
     <div class="artifact-body" id="artifact-body"></div>
     </section>
+
+    <!-- 后台任务：对话的后台列表，命令可展开看输出（background.js） -->
+    <section class="side" id="side-background" hidden></section>
 
     <section class="side" id="side-web" hidden>
     <header class="bar">
@@ -90,6 +93,7 @@
 <div class="window-actions">
   <button class="icon-btn" id="toggle-artifact" data-t-title="titlebar.artifacts.toggle" data-t-aria-label="titlebar.artifacts.toggle">
     <svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
+    <span class="background-count" hidden aria-hidden="true"></span>
   </button>
 </div>
 

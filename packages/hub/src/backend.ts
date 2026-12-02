@@ -7,7 +7,7 @@ import { codexQuestionConfig } from "./codex-config.ts";
 import { skillPrompt } from "./prompt-capabilities.ts";
 import spawn from "cross-spawn";
 import type { ChildProcess } from "node:child_process";
-import { Connection, OriginExt, PROTOCOL_VERSION, RpcError, failure, text } from "@xsb/protocol";
+import { Connection, NativeHandoff, OriginExt, PROTOCOL_VERSION, RpcError, failure, text } from "@xsb/protocol";
 import type { ElicitationRequest, ElicitationResponse, UrlElicitationRequest, ContentBlock, InitializeResponse, OriginMeta, PermissionRequest, PromptResponse } from "@xsb/protocol";
 import { INSTALL_HINT, findCommand } from "./config.ts";
 import type { BackendSpec } from "./config.ts";
@@ -15,6 +15,7 @@ import type { LiveSession } from "./session.ts";
 import { VERSION } from "./util.ts";
 
 type BackendCaps = {
+  nativeHandoff?: boolean;
   systemPrompt: boolean;
   skill?: boolean;
   inlineSkill?: boolean;
@@ -99,6 +100,7 @@ export class Backend {
     }
     const session = init.capabilities?.session ?? {};
     backend.caps = {
+      nativeHandoff: init.capabilities?._meta?.[NativeHandoff] === 1,
       systemPrompt: session.systemPrompt != null,
       additionalDirectories: session.additionalDirectories != null,
       image: session.prompt?.image != null,
@@ -153,8 +155,11 @@ export class Backend {
   }
 
   /** Resolves with the backend's message id once it is inserted; rejects with -32800 when cancelled before that. */
-  async prompt(sessionId: string, prompt: ContentBlock[], origin: OriginMeta): Promise<string> {
-    const answer = await this.conn.request<PromptResponse>("session/prompt", { sessionId, prompt: this.readable(prompt), ...(origin.messageId ? { idempotencyKey: origin.messageId } : {}), _meta: { [OriginExt.key]: origin } });
+  async prompt(sessionId: string, prompt: ContentBlock[], origin: OriginMeta, prefixCount = 0): Promise<string> {
+    const user = prompt.slice(prefixCount);
+    const native = prefixCount > 0 && this.caps.nativeHandoff && user.length === 1 && user[0].type === "text" && !/^\s*\//.test(user[0].text ?? "");
+    const context = native ? prompt.slice(0, prefixCount).map(block => block.text).join("\n\n") : undefined;
+    const answer = await this.conn.request<PromptResponse>("session/prompt", { sessionId, prompt: this.readable(native ? user : prompt), ...(origin.messageId ? { idempotencyKey: origin.messageId } : {}), _meta: { [OriginExt.key]: origin, ...(context && { [NativeHandoff]: context }) } });
     return answer.messageId;
   }
 

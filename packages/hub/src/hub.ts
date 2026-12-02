@@ -316,7 +316,7 @@ export class Hub {
     this.state.atomic(() => {
       this.state.commit(sessionStream(sessionId), [
         { type: "xsb.session.started", data: { agentId: id, main: true, ...(clientMcp?.length && { clientMcp }), ...(initial && { migratedFrom: initial.migratedFrom }) } },
-        ...(initial ? [{ type: "xsb.context.boundary", data: { boundary: initial.boundary } }, { type: "xsb.context.handoff", data: { ref: initial.handoff } }] : []),
+        ...(initial ? [{ type: "xsb.context.boundary", data: { boundary: initial.boundary } }, { type: "xsb.context.handoff", data: { ref: initial.handoff, kind: "migration" } }] : []),
       ]);
       this.state.commit(PROJECT, [
         { type: "xsb.agent.created", data: { agent: { ...agent, workspace: this.paths.reference(agent.workspace) } } },

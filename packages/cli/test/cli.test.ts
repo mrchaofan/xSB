@@ -18,7 +18,7 @@ const MOCK = fileURLToPath(new URL("../../hub/test/mock-agent.ts", import.meta.u
 
 const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "xsb-cli-")));
 const home = path.join(project, "home");
-const env = { ...process.env, XSB_HOME: home, LC_ALL: "en_US.UTF-8" };
+const env = { ...process.env, XSB_HOME: home, XSB_HUB_OWNER: String(process.pid), LC_ALL: "en_US.UTF-8" };
 fs.mkdirSync(home);
 fs.writeFileSync(
   path.join(home, "config.json"),
