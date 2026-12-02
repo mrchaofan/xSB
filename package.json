@@ -1,6 +1,6 @@
 {
   "name": "xsb",
-  "version": "1.0.49",
+  "version": "1.0.50",
   "description": "Multi-agent collaboration hub speaking ACP on every edge",
   "type": "module",
   "private": true,
