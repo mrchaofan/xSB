@@ -1,17 +1,17 @@
 {
   "name": "@xsb/store",
   "version": "1.0.42",
-  "description": "Append-only JSONL event logs with a write-ahead log for multi-file changes",
+  "description": "Event streams, blobs, manifest and projections; plus the legacy JSONL store with a write-ahead log",
   "type": "module",
   "private": true,
   "exports": {
-    ".": "./src/store.ts"
+    ".": "./src/index.ts"
   },
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node test/store.test.ts",
+    "test": "node test/store.test.ts && node test/streams.test.ts && node test/projections.test.ts",
     "typecheck": "tsc --noEmit"
   }
 }

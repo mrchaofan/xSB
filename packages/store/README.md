@@ -1,5 +1,31 @@
 # @xsb/store
 
+新存储（见 docs/STORAGE.md）：流、blob、manifest 和投影。下面的 `Store`（多文件 JSONL 加 WAL）是旧实现，中枢迁到事件后删除。
+
+## 流与投影
+
+```ts
+import { Streams, Projections, Blobs, openManifest } from "@xsb/store";
+
+const { manifest, readOnly, missing } = openManifest(".xsb3", { id, root }); // requires 里有不认识的项 → 只读
+const streams = new Streams(".xsb3/streams", { readOnly, onCorrupt });     // 一行一次提交：{seq, ts, events}
+const projections = new Projections(streams, ".xsb3/projections", { onError });
+projections.register(projector);                     // 先注册，再投影
+projections.upcast("xsb.input.accepted", 1, toV2);   // 读取时把旧版事件逐级上抬
+projections.on("xsb.turn.", observe);                // 提交后按顺序分发
+projections.append("sessions/s1", [{ type: "xsb.turn.started", data }]);  // 落盘、折叠、分发
+projections.view("sessions/s1", projector);          // 首次使用时从快照加流尾重放
+projections.close();                                 // 写快照
+new Blobs(".xsb3/blobs").put(bytes);                 // → sha256
+```
+
+- 一次提交是一行，一次 write 加 fsync；末行写坏或不是合法提交，打开时截掉（只读打开时只是不读）。中间的坏行跳过，经 `onCorrupt` 报告。
+- 流 `a/b` 存在 `a/b.jsonl`；超过分段大小（默认 64 MB）后续写 `a/b/000002.jsonl`…，读取不感知分段。`readBackward` 从文件尾按块读，读到想要的就停。
+- 快照 `projections/<name>@<version>/<流名编码>.json` 是 `{seq, ts, state}`，只是缓存：版本不符、损坏、`seq` 超过流尾、或流在 `seq` 处的提交不是当初那条（`ts` 不符），就从头重放。离上次快照累计 `snapshotEvery`（默认 1000）次提交时自动写，`close` 时也写。投影状态必须能 JSON 往返。
+- 投影器、上抬函数、订阅者或快照写入出错，经 `onError` 报告，不影响写入和其他消费者。
+
+## 旧 Store
+
 只追加的 JSONL 事件日志，外加一个让"多个文件一起改"变成原子操作的预写日志（WAL）。不依赖其他库，也不知道日志里记的是什么：Hub 的状态如何从日志折叠出来，是 `@xsb/hub` 的事。
 
 ## 使用
