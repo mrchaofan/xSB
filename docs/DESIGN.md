@@ -64,6 +64,7 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `feed.ts` / `composer.ts` | 会话写进对话记录、推给客户端的内容（含用户输入的待送达、已送达、已丢弃）；输入框显示的设置、命令、建议与后台工作 |
 | `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt` / `steer` / `cancel` / 每个 Agent 至多一个进程的进程池 |
 | `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账（[KERNEL.md](KERNEL.md)）；裁决点的引擎（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)），观察即订阅事件流（`Hub.on`） |
+| `extensions.ts` | 进程内扩展的接口：写自己命名空间的事件、注册投影、观察、blob（[STORAGE.md](STORAGE.md) 第 5 节） |
 | `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
 | `requests.ts` | 把后端的权限请求、表单和 URL 交互转给人 |
 | `prompts.ts` | Hub 对模型说的所有文字 |
@@ -102,6 +103,10 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 成功时返回 `result.id`。同一主会话中的同一插件用原键和原文重试，会拿到同一 ID，重启后也有效。同键提交不同正文会报错。来源取自 Hub 已绑定的插件身份。插件发布到它所绑定的主会话。发布凭据随绑定失效。只读的 `XSB_TOOL_CONTEXT_TOKEN` 只用于查询运行状态。
 
 请求参数限于上例三个字段。正文始终作为 Markdown 展示，即使其中有形似 JSON 事件的文本。Hub 生成带版本、稳定 ID 和来源的展示记录，持久提交后推送给客户端。该接口不授予代发用户或 Agent 消息、创建 turn、标记步骤起止或调用工具的能力。历史投影沿用提交时的正文，旧 ACP 对话记录沿用原格式读取。
+
+#### 进程内扩展
+
+插件文件夹是另一个进程。要记录自己的事实、维护自己的视图、观察中枢的事件，用进程内扩展：嵌入 `@xsb/hub` 时在 `new Hub(project, { extensions })` 里给出，名字与插件同一规则，事件写在 `ext.<名称>.*`。接口与权限见 [STORAGE.md 第 5 节](STORAGE.md#5-扩展点)。
 
 ### 2.2 优先用官方 ACP 封装，只说 ACP v2
 

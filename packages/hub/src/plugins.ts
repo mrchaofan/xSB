@@ -49,8 +49,8 @@ type Found = { name: string; scope: PluginScope; dir: string; servers?: Record<s
 
 const MANIFEST = ".mcp.json";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-/** xSB's historical built-in namespace stays reserved for existing sessions. */
-const named = (name: string) => NAME.test(name) && name !== "xsb";
+/** A plugin's name, and an extension's (extensions.ts); xSB's historical built-in namespace stays reserved. */
+export const pluginNamed = (name: string): boolean => NAME.test(name) && name !== "xsb";
 
 export function pluginRoot(scope: PluginScope, paths?: Paths): string | undefined {
   if (scope === "builtin") return shipped("plugins");
@@ -72,7 +72,7 @@ function read(text: string): Record<string, Declared> | PluginProblem {
   if (!isObject(json)) return "bad_json";
   const servers = "mcpServers" in json ? json.mcpServers : json;
   if (!isObject(servers) || !Object.values(servers).every(isServer)) return "bad_field";
-  return Object.keys(servers).every(named) ? servers as Record<string, Declared> : "bad_name";
+  return Object.keys(servers).every(pluginNamed) ? servers as Record<string, Declared> : "bad_name";
 }
 
 /** The plugins of one place, in name order. */
@@ -83,7 +83,7 @@ function scan(scope: PluginScope, paths?: Paths): Found[] {
   catch { return []; }
   return names.map((name) => {
     const dir = path.join(root!, name);
-    if (!named(name)) return { name, scope, dir, problem: "bad_name" as const };
+    if (!pluginNamed(name)) return { name, scope, dir, problem: "bad_name" as const };
     let text: string;
     try { text = fs.readFileSync(path.join(dir, MANIFEST), "utf8"); } catch { return { name, scope, dir, problem: "no_manifest" as const }; }
     const servers = read(text);

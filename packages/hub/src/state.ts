@@ -226,6 +226,11 @@ export class State {
     for (const [index, event] of events.entries()) yield { event: this.projections.current(event, at), at, index };
   }
 
+  /** A projector of an extension's (Extension.projectors), before any stream is read. */
+  register<S>(projector: Projector<S>): void {
+    this.projections.register(projector);
+  }
+
   // ---- observing -----------------------------------------------------------------------------
 
   /**

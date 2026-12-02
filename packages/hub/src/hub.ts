@@ -22,6 +22,8 @@ import { BackendPool } from "./backends.ts";
 import { adoptProjectLanguage, backendLimits, backendSpec, consultationSettings, DEFAULT_BACKEND, projectLanguage } from "./config.ts";
 import type { BackendLimits } from "./config.ts";
 import { Delivery } from "./delivery.ts";
+import { Extension } from "./extensions.ts";
+import type { ExtensionSetup } from "./extensions.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
 import { Kernel } from "./kernel.ts";
@@ -72,12 +74,21 @@ export class Hub {
   private mcpClients = new Set<Connection>();
   private failedStorage?: Promise<void>;
 
-  constructor(project: string, siblingRoots: string[] = []) {
+  /** `extensions` are set up before any stream is read; one whose setup throws is logged, and the hub goes on. */
+  constructor(project: string, options: { siblingRoots?: string[]; extensions?: ExtensionSetup[] } = {}) {
     this.paths = new Paths(project);
-    this.paths.prepare(siblingRoots);
+    this.paths.prepare(options.siblingRoots ?? []);
     this.readOnly = this.paths.readOnly;
     this.state = new State(this.paths, (line) => this.log(line));
     this.state.onFailure = error => { void this.storageFailed(error); };
+    const named = new Set<string>();
+    for (const { name, setup } of options.extensions ?? []) {
+      try {
+        if (named.has(name)) throw new Error("another extension has this name");
+        named.add(name);
+        setup(new Extension(this, name));
+      } catch (error) { this.log(`extension ${name} left out: ${errorMessage(error)}`); }
+    }
     if (!this.readOnly) {
       this.state.prune();
       // A binding made where the project was before cannot be resumed here: the next turn hands over instead.

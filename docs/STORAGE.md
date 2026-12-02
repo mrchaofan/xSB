@@ -1,6 +1,6 @@
 # 存储设计：事件日志与投影
 
-2026-12-02。状态：已实施到第 4 步（观察钩子即订阅事件流）；事件类型清单见附录 A。
+2026-12-02。状态：已实施到第 5 步（扩展接口）；事件类型清单见附录 A。
 
 不保留历史兼容：新格式放在新目录，旧数据不读、不迁、不删。设计目标是**扩展性**和**面向未来的兼容**：以后加功能只加事件和投影，不改已有数据；以后的新版本写下的数据，老一些的版本仍能打开。
 
@@ -95,13 +95,28 @@ interface Projector<S> {
 
 ## 5. 扩展点
 
-| 扩展要做的事 | 接口 |
-|---|---|
-| 记录自己的事实 | `hub.append(stream, { type: "ext.<plugin>.<name>", data })`；只能写自己命名空间 |
-| 维护自己的视图 | `hub.projectors.register(projector)`，名字带插件前缀，自动重建、自动快照 |
-| 观察 | `hub.on("<type 前缀>", handler)`：订阅已提交的事件，handler 收到 `{ event, stream, seq, ts }` |
-| 裁决 | `hub.decide("<点>", handler)`：现有裁决点不变，在追加之前调用 |
-| 大内容 | `hub.blobs.put(bytes) → sha256`；事件里只放引用 |
+扩展是嵌入中枢的代码（`@xsb/hub` 作为库），在构造中枢时给出：
+
+```ts
+new Hub(project, { extensions: [{ name: "notes", setup(ext) {
+  ext.projectors.register({ name: "ext.notes.count", version: 1, types: ["ext.notes."], init, apply });
+  ext.on("xsb.turn.ended", ({ event, stream, seq, ts }) => { … });
+} }] });
+```
+
+| 扩展要做的事 | 接口（[extensions.ts](../packages/hub/src/extensions.ts)） | 规则 |
+|---|---|---|
+| 记录自己的事实 | `ext.append(stream, events) → Mark[]` | 事件类型只能是 `ext.<name>.*`（前缀之后不能为空），一批里有一个不是就整批拒绝；`stream` 只能是自己的流 `ext/<name>`，或项目登记、用户未删除的会话流。project 流、别的扩展的流、不存在或已删除的会话都拒绝 |
+| 维护自己的视图 | `ext.projectors.register(projector)`、`ext.view(stream, projector)` | 名字必须以 `ext.<name>.` 开头；必须在 `setup` 里注册，中枢读任何流之前，之后注册抛错。可以折叠任何类型的事件（读不受限）；自动快照，版本变了或快照没了就从流重建 |
+| 观察 | `ext.on(prefix, handler)`，即 `hub.on` | handler 收到 `{ event, stream, seq, ts }`；见 [HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md) |
+| 裁决 | `hub.hooks.decider(点, handler)` | 现有裁决点不变，在追加之前调用 |
+| 大内容 | `ext.blobs.put(bytes) → sha256`、`ext.blobs.get(sha256)` | 事件里只放引用 |
+
+- **名字**与插件同一规则（`pluginNamed`：字母数字开头，字母数字、`_`、`-`，至多 64 个字符，不能是 `xsb`）；同名的第二个扩展不装。
+- **出错隔离**：`setup` 抛错只记日志，中枢照常启动（它抛错之前注册的仍有效）；投影器、观察者出错只记日志，不影响写入、其他投影和其他观察者。
+- **`setup` 只注册**：它在中枢构造的最开始运行，此时内核、会话都还没建，不要在里面写入；写入放在观察者里或中枢构造之后。
+- **数据的去留**：写在会话流里的随会话一起删除（`purgeDeleted`）；`ext/<name>` 由扩展自己负责。
+- **插件文件夹**（[plugins.ts](../packages/hub/src/plugins.ts)，MCP 工具服务）是另一个进程，每次启动后端时才读，没有进程内代码可以注册投影；它们与中枢之间只有工具上下文和发布两条通道（见 DESIGN.md）。插件发布（`xsb.entry.published`、`publications` 投影）不改用这套接口：发布出的条目要由核心显示（历史分页、交接都认它），而扩展不能写 `xsb.*`，改了只会让同一件事分两处。
 
 核心不认识 `ext.*` 事件，也不需要认识：读取时跳过，原样保留。
 
@@ -179,7 +194,7 @@ interface Projector<S> {
 2. **投影机制**：注册表、重放、快照与作废、增量折叠、上抬函数注册。
 3. **中枢迁移到事件**：会话流取代 `SessionRec`、收件箱、台账、任务和对话记录文件；内置投影；删除 `migrate.ts` 和 WAL。
 4. **钩子并入事件流**：观察钩子改为订阅事件类型前缀；文档 HUB-LIFECYCLE-HOOKS.md 同步。
-5. **扩展接口**：`append`、`register`、`blobs`，补插件测试。
+5. **扩展接口**：`append`、`register`、`on`、`blobs`，补扩展测试（`extensions.test.ts`）。
 6. **桌面端**：历史分页用 `seq` 游标；清理按旧格式读取的代码。
 
 每一步单独提交，跑全量测试；另加“未知事件类型和字段不影响打开与投影”的兼容测试。

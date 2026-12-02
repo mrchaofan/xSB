@@ -8,6 +8,8 @@ export { withhold } from "./util.ts";
 export type { PluginProblem, PluginScope, PluginView } from "./plugins.ts";
 export { atomicWrite } from "@xsb/store";
 
+export { Extension } from "./extensions.ts";
+export type { ExtensionSetup } from "./extensions.ts";
 export { Hooks, isVeto } from "./hooks.ts";
 export type { HubHooks } from "./hub.ts";
 export type { KernelHooks } from "./kernel.ts";

@@ -69,7 +69,7 @@ async function runHub(project: string, siblingRoots: string[]): Promise<void> {
 
   let hub: Hub;
   try {
-    hub = new Hub(project, siblingRoots);
+    hub = new Hub(project, { siblingRoots });
     hub.state.onFailure = error => { void hub.storageFailed(error).finally(() => { release(); process.exit(1); }); };
     await hub.start();
   } catch (e) {
