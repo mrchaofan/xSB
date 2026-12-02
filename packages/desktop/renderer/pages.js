@@ -1,7 +1,7 @@
 // 右栏的标签：文件目录、独立文件预览，以及主进程持有的网页（../src/pages.ts）。
 // 每个标签都由用户打开、可以关闭；没有当前标签时显示启动页，从那里在新标签中打开它们。
 // 网页也可以移到自己的窗口里（page-window.js）。
-import { rootSession, rememberPosition, refreshPreview, renderArtifact, revealArtifacts, state } from "./app.js";
+import { rootSession, rememberPosition, rememberTab, refreshPreview, renderArtifact, revealArtifacts, state } from "./app.js";
 import { artifactLabel } from "./artifacts.js";
 import { fileIcon } from "./file-icons.js";
 import { openDialog } from "./form.js";
@@ -42,7 +42,7 @@ export function selectTab(id, focusPage = true) {
 }
 
 /** 标签栏从左到右的 id。 */
-function tabIds() {
+export function tabIds() {
   return ordered([state.catalogTab && "catalog",
     ...state.artifactTabs.map((tab) => tab.id), ...sessionPages().map((p) => p.id)].filter(Boolean));
 }
@@ -323,26 +323,27 @@ async function newTab() {
   if (rootSession() === owner && state.tab === page.id) $("#web-url").focus();
 }
 
-/** 用户新开的网页接过焦点。后台网页可以展示，但不能隐藏正操作的面板，也不能在窄窗口遮住输入。 */
-export function onPage(page, keepTab = false) {
+/** 网页变了。activate：它的标签成为所属对话的当前标签，用户和智能体的都一样；用户的还接过键盘（../src/bridge.ts TabActivation）。 */
+export function onPage(page, activate) {
   const known = state.pages.find(p => p.id === page.id);
   if (!page.sessionId) page.sessionId = known?.sessionId ?? rootSession();
-  const here = page.sessionId === rootSession();
-  let focusPage = false;
   if (known) Object.assign(known, page);
-  else {
-    state.pages.push(page);
-    const active = document.activeElement;
-    const keepPanel = page.background && (active?.closest(".side") || (innerWidth <= 1000 && (active?.isContentEditable || active?.matches("input, textarea"))));
-    if (here && !keepTab && !keepPanel) {
-      rememberPosition();
-      state.tab = page.id;
-      revealArtifacts();
-      // 用户从启动页新开的空白标签由 newTab 聚焦地址栏，网页不拿走键盘。
-      focusPage = !page.background && !addressBarNext;
-    }
-  }
-  if (here) renderSide(focusPage);
+  else state.pages.push(page);
+  const here = page.sessionId === rootSession();
+  if (activate && !here) return rememberTab(page.sessionId, page.id);
+  if (!here) return;
+  if (!activate) return renderSide();
+  const active = document.activeElement;
+  // 窄窗口里右栏盖在对话上：用户正在对话里输入时，智能体只换标签，不展开右栏。
+  const typing = !active?.closest(".side") && (active?.isContentEditable || active?.matches("input, textarea"));
+  if (activate.focus || innerWidth > 1000 || !typing) revealArtifacts();
+  const leaving = state.tab !== page.id && (activate.fromPage || active?.closest(".side"));
+  // 用户从启动页新开的空白标签由 newTab 聚焦地址栏，网页不拿走键盘。
+  if (activate.focus) return selectTab(page.id, !addressBarNext);
+  // 键盘所在的网页或面板要让位了：停在新标签上，正在打的字不会落进对话输入框、新网页或它的地址栏。
+  if (leaving && active?.closest(".side")) active.blur();
+  selectTab(page.id, false);
+  if (leaving) $(`#tabs .tab[data-id="${CSS.escape(page.id)}"]`)?.focus({ preventScroll: true });
 }
 
 /** 网页关了：关的是当前标签时，回到它旁边的那个。 */

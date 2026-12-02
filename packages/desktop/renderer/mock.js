@@ -228,7 +228,7 @@
     },
     openPage: async (url, embedded, sessionId) => {
       const page = { id: "page" + ++sequence, sessionId, url, title: long ? L("网页") : "", loading: false, canGoBack: false, canGoForward: false, window: false, pinned: false, agent: false };
-      if (!embedded) emit({ page });
+      if (!embedded) emit({ page, activate: { focus: true, fromPage: false } });
       return structuredClone(page);
     },
     page: async (id, op) => { if (op === "close") emit({ removedPage: id }); },

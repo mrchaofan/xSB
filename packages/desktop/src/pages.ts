@@ -19,7 +19,7 @@ import { BrowserWindow, WebContentsView, session, shell } from "electron";
 import { AppWindow } from "./app-window.ts";
 import type { BrowserWindowConstructorOptions, LoadURLOptions, Rectangle, WebContents } from "electron";
 import { address } from "./address.ts";
-import type { PageView } from "./bridge.ts";
+import type { PageView, TabActivation } from "./bridge.ts";
 import { ownDownloads } from "./browser-downloads.ts";
 import type { BrowserDownloads } from "./browser-downloads.ts";
 import { controlInput, installInputGuard, pressedByUser } from "./page-input.ts";
@@ -36,7 +36,7 @@ export const PREVIEW_PARTITION = "xsb-preview";
 const SCREENSHOT_SIZE = { width: 800, height: 600 };
 const WEB_PREFERENCES = { sandbox: true, contextIsolation: true, nodeIntegration: false, focusOnNavigation: false };
 
-/** `background`: an agent opened it, or its page did while the agent was driving it; its tab is shown without taking the user's focus. */
+/** `background`: an agent opened it, or its page did while the agent was driving it; its tab becomes the active one like any other, without taking the keyboard. */
 export type PageOptions = { sessionId?: string; embedded?: boolean; agent?: boolean; background?: boolean; downloads?: BrowserDownloads; onPopup?: (id: string, openerId: string) => void };
 type Page = { id: string; view: WebContentsView; contents: WebContents; embedded: boolean; agent: boolean; background: boolean; initialDocument?: Promise<void>; userFocused?: boolean; controlling?: boolean; window?: PageHost; error?: string; favicon?: string; releaseDownloads?: () => void; annotator?: Annotator; options: PageOptions };
 /** `pageWindowUrl`: the document of a page's own window. `toneOf`: the style of annotations on a page of this session (page-annotations.ts), after its agent's backend. */
@@ -77,7 +77,7 @@ export class Pages {
     // A new agent tab needs a renderer before its debugger can drive the first real navigation.
     if (options.agent && url === "about:blank") page.initialDocument = loading;
     void loading.catch(() => {});
-    this.changed(page);
+    this.activate(page, !page.background);
     return this.view(page);
   }
 
@@ -140,7 +140,7 @@ export class Pages {
           const guest = (options as BrowserWindowConstructorOptions & { webContents: WebContents }).webContents;
           // Who caused the popup decides whether it is shown: the agent's action, or the user's.
           const child = this.register(new WebContentsView({ webContents: guest }), { ...page.options, background: !!page.controlling });
-          this.changed(child);
+          this.activate(child, !child.background);
           page.options.onPopup?.(child.id, page.id);
           return guest;
         },
@@ -171,27 +171,29 @@ export class Pages {
     if (op === "pin") this.changed(page);
   }
 
-  /** Resolve a tab for interaction. By default its visible view takes the keyboard in the active window. */
-  focus(id: string, focusContents = true): WebContents {
+  /** An agent selected the page: its tab becomes the active one. The keyboard stays with the user; the agent's focus is emulated (browser.ts). */
+  select(id: string): void {
     const page = this.pages.get(id);
     if (!page || page.contents.isDestroyed()) throw new Error("this page was closed");
-    if (focusContents) {
-      const host = this.hostOf(page);
-      if (host.showing(id) && host.win.isFocused()) {
-        page.userFocused = true;
-        page.contents.focus();
-      }
-    }
-    return page.contents;
+    // A page in a window of its own is on display there.
+    if (!page.window) this.activate(page, false);
+  }
+
+  /** The user selected the page, and its window has laid it out: it takes the keyboard, if the user is in that window. */
+  private focus(page: Page): void {
+    const host = this.hostOf(page);
+    if (page.contents.isDestroyed() || !host.showing(page.id) || !host.win.isFocused()) return;
+    page.userFocused = true;
+    page.contents.focus();
   }
 
   /** Only the page's current host may place its view or request keyboard focus after layout. */
-  present(id: string, sender: WebContents, ...[op, value]: ["bounds", bounds?: (Rectangle & { under?: boolean }) | null] | ["focus", focusContents?: boolean]): void {
+  present(id: string, sender: WebContents, ...[op, value]: ["bounds", bounds?: (Rectangle & { under?: boolean }) | null] | ["focus"]): void {
     const page = this.pages.get(id);
     if (!page) return;
     const host = this.hostOf(page);
     if (sender !== host.document) return;
-    if (op === "focus") return void this.focus(id, value);
+    if (op === "focus") return this.focus(page);
     const bounds = value;
     if (!bounds) return host.remove(id);
     // Keep drawing a screenshot until a visible host needs the view. Hidden windows still record the latest layout.
@@ -415,15 +417,18 @@ export class Pages {
     if (!page.embedded) this.send({ removedPage: page.id });
   }
 
-  private changed(page: Page): void {
+  /** Make the page's tab the active one of its conversation. `focus`: the user did it, and the page takes the keyboard too. */
+  private activate(page: Page, focus: boolean): void {
+    this.changed(page, { focus, fromPage: this.host.win.isFocused() && this.host.focusedPage() !== undefined });
+  }
+
+  private changed(page: Page, activate?: TabActivation): void {
     // Events of a page that is being destroyed still arrive.
     if (!this.pages.has(page.id) || page.contents.isDestroyed() || this.host.document.isDestroyed()) return;
     this.hostOf(page).update(this.shown(page));
     if (page.embedded) return;
     const event = { page: this.view(page) };
-    // Switching the displayed tab would unmount a focused web page or its annotation editor.
-    const keepTab = page.background && this.host.win.isFocused() && !this.host.document.isFocused();
-    this.send({ ...event, keepTab });
+    this.send({ ...event, activate });
     if (page.window && !page.window.win.isDestroyed()) page.window.document.send("xsb:event", event);
   }
 

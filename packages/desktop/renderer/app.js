@@ -16,7 +16,7 @@ import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
 import { defaultBackend, newSessionControl } from "./new-session.js";
 import { clock, t } from "./i18n.js";
-import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab } from "./pages.js";
+import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab, tabIds } from "./pages.js";
 import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
 import { migrateWorkspaceState, onPreferencesChanged, syncWindowColors } from "./preferences.js";
 import { confirmDialog, openDialog } from "./form.js";
@@ -938,6 +938,10 @@ function rememberSide() {
     scroll: catalogScroll,
   });
 }
+/** 没在看的对话激活了一个标签：记进它的右栏，用户切过去时展示。 */
+export function rememberTab(sessionId, tab) {
+  remember(sideKey(sessionId), { ...recall(sideKey(sessionId)), tab, reveal: true });
+}
 function restoreSide() {
   closeEmbedded(); artifactRender++; artifactView = null;
   const saved = recall(sideKey()) ?? {};
@@ -950,7 +954,10 @@ function restoreSide() {
   state.tab = saved.tab ?? null;
   const open = state.tab === "catalog" ? state.catalogTab
     : state.artifactTabs.some(t => t.id === state.tab) || sessionPages().some(p => p.id === state.tab);
-  if (!open) state.tab = null;
+  // 没在看的时候当前标签被关了：和看着时一样，换成还开着的一个。
+  if (!open) state.tab = state.tab && (tabIds().at(-1) ?? null);
+  // 窄窗口里右栏会盖住刚切到的对话，留给用户自己打开。
+  else if (saved.reveal && window.innerWidth > 1000) revealArtifacts();
   renderSide();
   refreshPreview();
   if (state.tab === "catalog") $("#artifact-body").scrollTop = catalogScroll;
@@ -1063,7 +1070,7 @@ xsb.on((event) => {
   }
   else if (event.webAnnotation) addAnnotation(event.webAnnotation);
   else if (event.webAnnotationsRemoved) onAnnotationsRemoved(event.webAnnotationsRemoved);
-  else if (event.page) onPage(event.page, event.keepTab);
+  else if (event.page) onPage(event.page, event.activate);
   else if (event.removedPage) onPageRemoved(event.removedPage);
   else if (event.hub === "down") showHub(false);
   else if (event.arkLoginUrl) onArkLoginUrl(event.arkLoginUrl);

@@ -117,7 +117,7 @@ window.selectPage = selectTab;
 xsb.on(event => {
   if (event.webAnnotation) window.notes = [...(window.notes ?? []), event.webAnnotation];
   if (event.webAnnotationsRemoved) window.removed = [...(window.removed ?? []), event.webAnnotationsRemoved];
-  if (event.page) onPage(event.page, event.keepTab);
+  if (event.page) onPage(event.page, event.activate);
   if (event.removedPage) onPageRemoved(event.removedPage);
 });
 </script></body></html>`);
@@ -202,10 +202,13 @@ xsb.on(event => {
   assert.equal(await foreground.webContents.executeJavaScript('document.activeElement.id'), 'foregroundEditor');
   assert.equal(await host.webContents.executeJavaScript('document.activeElement.id'), 'hostEditor');
   await invoke('browser_select', { pageId: agentPage.id });
-  assert.equal(await host.webContents.executeJavaScript('window.auditState.tab'), additionalPage.id, 'selecting an existing agent target does not switch the displayed tab');
+  await until(async () => (await host!.webContents.executeJavaScript('window.auditState.tab')) === agentPage.id, 'the page an agent selects becomes the active tab');
+  assert.equal(hostFocusEvents, 0, 'selecting an agent tab never focuses the host window');
+  assert.equal(foreground.isFocused(), true);
   const elsewhere = pages.open(url, { sessionId: 'elsewhere', agent: true, background: true });
   await pause(100);
-  assert.equal(await host.webContents.executeJavaScript('window.auditState.tab'), additionalPage.id, 'tabs from another conversation do not change this panel');
+  assert.equal(await host.webContents.executeJavaScript('window.auditState.tab'), agentPage.id, 'tabs from another conversation do not change this panel');
+  assert.deepEqual(await host.webContents.executeJavaScript('window.remembered'), ['elsewhere', elsewhere.id], 'the conversation the user is not viewing keeps its active tab for later');
   pages.call(elsewhere.id, 'close');
   host.removeListener('focus', focusedHost);
   foreground.destroy();
@@ -232,15 +235,17 @@ xsb.on(event => {
   await invoke('browser_open', { url });
   const background = pages.list().at(-1)!;
   await until(async () => await host!.webContents.executeJavaScript(`!!document.querySelector('[data-id="${background.id}"]')`));
-  assert.equal(await host.webContents.executeJavaScript('window.auditState.tab'), agentPage.id);
-  assert.equal(selected.isFocused(), true, 'opening an agent tab preserves the focused page');
-  assert.equal(shown(background.id), false);
+  await until(() => !!pageViewIn(host!, background.id), 'an agent tab replaces the page the user was typing in');
+  await until(() => host!.webContents.isFocused(), 'the keyboard of the replaced page goes to the window');
+  await pause(150);
+  assert.equal(pages.contents(background.id)!.isFocused(), false, 'the agent page does not take the keyboard');
+  assert.equal(await host.webContents.executeJavaScript('document.activeElement.dataset.id'), background.id, 'typing does not land in the chat editor');
 
   // Pick a different tab through the modal. The page goes under the document while the modal is open; the page
   // picked receives focus after the modal closes.
   host.webContents.focus();
   await host.webContents.executeJavaScript("document.querySelector('#tabs .tab-list + button').click()");
-  await until(() => { const all = host!.contentView.children; return all.indexOf(pageViewIn(host!, agentPage.id)!) < all.indexOf(host!.document); });
+  await until(() => { const all = host!.contentView.children; return all.indexOf(pageViewIn(host!, background.id)!) < all.indexOf(host!.document); });
   const index = pages.list().filter(p => p.sessionId === 'sa').findIndex(p => p.id === userPage.id);
   await host.webContents.executeJavaScript(`document.querySelectorAll('dialog .opened-tabs button')[${index}].click()`);
   await until(() => pages!.contents(userPage.id)!.isFocused(), 'user page selected from the modal gets the keyboard');
@@ -272,9 +277,10 @@ xsb.on(event => {
   const blankId = await host.webContents.executeJavaScript('window.auditState.tab');
   assert.equal(pages.list().find((p) => p.id === blankId)!.background, false);
   await invoke('browser_open', { url });
-  assert.equal(await host.webContents.executeJavaScript('window.auditState.tab'), blankId, 'an address being edited stays with its original tab');
-  assert.equal(await host.webContents.executeJavaScript('document.activeElement.id'), 'web-url');
+  const overBlank = pages.list().at(-1)!;
+  await until(async () => (await host!.webContents.executeJavaScript('document.activeElement.dataset.id')) === overBlank.id, 'an address being typed does not go on in the bar of the agent page');
   assert.equal(host.webContents.isFocused(), true);
+  await host.webContents.executeJavaScript(`window.selectPage(${JSON.stringify(blankId)}, false)`);
   await whileEditing(host.webContents, '#web-url', async () => {
     await host!.webContents.executeJavaScript("document.querySelector('#web-url').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true })); true");
     await pause(100);
@@ -300,21 +306,27 @@ xsb.on(event => {
   await invoke('browser_select', { pageId: popupOpener.id, presentation: 'window' });
   await until(() => BaseWindow.getAllWindows().some(w => w !== host && !!pageViewIn(w, popupOpener.id)));
   await host.webContents.executeJavaScript("window.selectPage('catalog')");
-  await whileEditing(host.webContents, '#fileSearch', async () => {
+  {
+    await host.webContents.executeJavaScript("document.querySelector('#fileSearch').focus(); true");
     const snapshot = (await invoke('browser_snapshot')).content[0].text;
     const ref = Number(/\[(\d+)\] link "Agent popup"/.exec(snapshot)![1]);
-    const count = pages!.list().length;
+    const count = pages.list().length;
     await invoke('browser_click', { ref });
     await until(() => pages!.list().length > count);
-    assert.equal(await host!.webContents.executeJavaScript('window.auditState.tab'), 'catalog', 'agent popups preserve the file search');
-  });
+    const popup = pages.list().at(-1)!;
+    await until(() => !!pageViewIn(host!, popup.id), 'an agent popup replaces the file panel');
+    assert.equal(pages.contents(popup.id)!.isFocused(), false);
+    assert.equal(await host.webContents.executeJavaScript('document.activeElement.dataset.id'), popup.id);
+  }
   await invoke('browser_close', { pageId: popupOpener.id });
   const js = (code: string) => host!.webContents.executeJavaScript(code);
   host.setContentSize(900, 700);
   await js("window.selectPage(null)");
+  const reveals = await js('window.reveals');
   await whileEditing(host.webContents, '#hostEditor', async () => {
     await invoke('browser_open', { url });
-    assert.equal(await js('window.auditState.tab'), null, 'an agent page leaves the narrow chat visible');
+    assert.equal(await js('window.auditState.tab'), pages!.list().at(-1)!.id);
+    assert.equal(await js('window.reveals'), reveals, 'an agent page does not cover the narrow chat being typed in');
   });
   host.setContentSize(1120, 700);
   await invoke('browser_select', { pageId: driven.id });
