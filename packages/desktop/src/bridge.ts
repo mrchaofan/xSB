@@ -101,6 +101,9 @@ export type Snapshot = {
   pages: PageView[];
 };
 
+/** `focus`: the user did it, and the page takes the keyboard. `fromPage`: the keyboard is in the web page shown now, which is about to go. */
+export type TabActivation = { focus: boolean; fromPage: boolean };
+
 /** What changed since. Things are replaced by key: an agent, task, artifact and entry by `id`, a role by `name`. */
 export type Event =
   | { agentId: string; controls: ComposerState }
@@ -109,8 +112,8 @@ export type Event =
   | { removedAgent: string }
   | { artifact: Artifact }
   | { filesChanged: string }
-  /** On a new page, keepTab preserves the current tab while one of the window's native views has focus. */
-  | { page: PageView; keepTab?: boolean }
+  /** `activate`: the page's tab becomes the active one of its conversation. */
+  | { page: PageView; activate?: TabActivation }
   | { removedPage: string }
   /** The connection to the workspace's hub is gone. Opening the workspace again makes a new one. */
   | { hub: "down" }

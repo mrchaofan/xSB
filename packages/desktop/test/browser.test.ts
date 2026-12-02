@@ -153,10 +153,7 @@ class FakePages {
   }
   contents(id: string) { return this.entries.get(id)?.contents; }
   async waitForInitialDocument(_id: string) {}
-  focus(id: string, focusContents = true) {
-    this.operations.push(`${id}:focus:${focusContents}`);
-    return this.contents(id);
-  }
+  select(id: string) { this.operations.push(`${id}:select`); }
   call(id: string, op: string, _source?: string) {
     this.operations.push(`${id}:${op}`);
     if (op === "close") { this.contents(id).destroy(); this.entries.delete(id); }
@@ -185,7 +182,7 @@ test("new pages preserve the original, and popups/select/close remain connection
   assert.equal(JSON.parse(read(await invoke("browser_tabs"))).currentPageId, "p2");
   await invoke("browser_select", { pageId: "p1" }); pages.clicked = () => { pages.popup("p1"); };
   assert.match(read(await invoke("browser_click", { ref: 1 })), /pageId: p3/);
-  assert.deepEqual(pages.operations.filter(op => op.includes(":focus:")), ["p1:focus:false", "p2:focus:false", "p1:focus:false", "p3:focus:false"]);
+  assert.deepEqual(pages.operations.filter(op => op.endsWith(":select")), ["p1:select"], "opening a page activates its tab already");
   const user = pages.open("about:blank"); assert.equal((await invoke("browser_select", { pageId: user.id })).isError, true);
   await invoke("browser_close", { pageId: "p3" }); assert.match(read(await invoke("browser_snapshot")), /pageId: p2/);
 });

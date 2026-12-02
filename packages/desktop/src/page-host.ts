@@ -207,10 +207,12 @@ export class PageHost {
       // The user just selected the element: what they type next is the note.
       if (fresh) editor.webContents.focus();
     } else if (this.editor && this.stack.has(this.editor)) {
+      // `editing` stays: the same selection, shown again, is the same note, and does not take the keyboard.
       const focused = this.editor.webContents.isFocused();
-      this.editing = undefined;
       this.stack.take(this.editor);
-      if (focused && page) page.view.webContents.focus();
+      // Another tab may have taken the place of the page, and it is not the one the user was in.
+      if (focused && page && page.id === this.editing?.pageId) page.view.webContents.focus();
+      else if (focused && this.win.isFocused()) this.document.focus();
     }
   }
 
