@@ -326,7 +326,7 @@ function openLane(agentId) {
   }
   const capabilities = composerCapabilities(editor);
   const background = backgroundBar(agentId);
-  const plan = planBar((href, container) => followContentLink(href, container, agentId));
+  const plan = planBar();
   plan.update(state.plans[agentId]);
   const controls = composerSettings(agentId, value => { capabilities.update(value); background.update(value.background); },
     !agentOf(agentId).conversed);
@@ -570,6 +570,10 @@ function entryNode(agentId, entry, view) {
     return h("article", { ...base, "data-origin": entry.source.kind, "data-source": entry.source.id },
       h("header", { class: "publication-source", title: entry.source.id }, entry.source.label),
       contentView([{ type: "text", text: entry.markdown }], openLink));
+  }
+  // 智能体给出的 Markdown 计划（Claude 批准的计划、Codex 的方案）：留在对话里，同一份的修订原地更新。
+  if (entry.kind === "plan") {
+    return h("article", base, h("header", { class: "plan-source" }, t("plan.markdown")), contentView([{ type: "text", text: entry.markdown }], openLink));
   }
   if (entry.kind === "output") {
     // 回合外的输出和普通回复一样显示；只有后台任务完成唤醒的，结尾注明起因。

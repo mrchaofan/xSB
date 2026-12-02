@@ -1,5 +1,5 @@
 import path from "node:path";
-import { Discarded, History, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { Discarded, History, RpcError, fileChanges, fileEditInput, fileEditPath, historyTurn, markdownPlanKey, userVisibleUpdate } from "@xsb/protocol";
 import type { ContentBlock, FileChange, HistoryImage, SessionUpdate } from "@xsb/protocol";
 import type { Projector } from "@xsb/store";
 import type { Hub } from "./hub.ts";
@@ -78,7 +78,7 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
     }
     return view;
   }
-  // Shown live; history pages leave them out (historyPage).
+  // Shown live; history pages keep only the last revision of each Markdown plan (historyPage).
   if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") return update;
   if (update.sessionUpdate === "state_update") return update;
   if (update.sessionUpdate === "agent_thought_chunk") return { sessionUpdate: update.sessionUpdate, _meta: update._meta };
@@ -142,10 +142,17 @@ export function historyPage(state: State, sessionId: string, before?: number, tu
   const owners = new Set<string>();
   const turnsWithEntries = new Set<string>();
   let first: { offset: number; length: number } | undefined;
+  const markdownPlans = new Set<string>();
   for (const { offset, update: raw } of backward(state, sessionId, before)) {
     const update = historyUpdate(raw, sessionId, offset);
-    // Plans that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
-    if (!update || update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") continue;
+    if (!update) continue;
+    if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") {
+      // To-dos that have been replaced since are no history: a page's caller gets the current ones (`HistoryPage.plans`).
+      // A Markdown plan is, in its last revision.
+      const plan = markdownPlanKey(update);
+      if (!plan || markdownPlans.has(plan)) continue;
+      markdownPlans.add(plan);
+    }
     const input = update.sessionUpdate === "user_message_chunk";
     const turn = historyTurn(update);
     const owner = turn && `turn:${turn.id}`;

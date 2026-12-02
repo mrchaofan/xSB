@@ -1,9 +1,9 @@
-// 待办条：后端用 ACP v2 plan_update 报告的计划（Claude 的待办清单、Codex 的 update_plan 等），整张替换，直到它被移除。
+// 待办条：后端用 ACP v2 plan_update 报告的待办清单（Claude 的待办清单、Codex 的 update_plan 等），整张替换，直到它被移除。
+// Markdown 计划不在这里，它是对话里的一条（中枢的 isMarkdownPlan）。
 // 有计划时才出现在输入框上方；收起时一行概况（完成数和正在做的一项），展开后列出每一项。
 // 条目的状态只由模型改变，这里只显示，不提供任何操作。
 import { ICON, h, fill } from "./dom.js";
 import { t } from "./i18n.js";
-import { markdownView } from "./content.js";
 
 const STATUSES = ["pending", "in_progress", "completed", "cancelled"];
 
@@ -14,8 +14,8 @@ export function planProgress(entries) {
   return { done, total: entries.length, current: current?.content };
 }
 
-/** 一个对话的待办条。返回 { el, update(plans) }；plans 是中枢保存的当前计划（`Plan[]`），openLink 打开 Markdown 计划里的链接。 */
-export function planBar(openLink) {
+/** 一个对话的待办条。返回 { el, update(plans) }；plans 是中枢保存的当前待办清单（`Plan[]`）。 */
+export function planBar() {
   let plans = [], open = true;
   const el = h("div", { class: "plan-bar", hidden: true, role: "region", "aria-label": t("plan.title") });
 
@@ -26,9 +26,7 @@ export function planBar(openLink) {
       h("span", { class: "plan-content" }, e.content));
   };
 
-  const body = (plan) => Array.isArray(plan.entries)
-    ? h("ol", { class: "plan-list" }, ...plan.entries.map(entry))
-    : typeof plan.content === "string" ? markdownView(plan.content, openLink, "plan-markdown md") : null;
+  const body = (plan) => Array.isArray(plan.entries) ? h("ol", { class: "plan-list" }, ...plan.entries.map(entry)) : null;
 
   function draw() {
     el.hidden = !plans.length;

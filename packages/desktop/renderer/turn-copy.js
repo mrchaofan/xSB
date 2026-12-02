@@ -67,6 +67,7 @@ async function entryText(entry) {
       return [sender, await contentText(entry.content)].join("\n");
     }
     case "output": return contentText(entry.content);
+    case "plan": return [t("plan.markdown"), entry.markdown].join("\n");
     case "tool": return toolText(entry);
     case "question": {
       const lines = [t("ask.title"), t(`ask.state.${entry.state}`)];

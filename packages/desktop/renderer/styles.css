@@ -301,6 +301,8 @@ body:not(.no-workspace) .welcome { display: none; }
 .entry { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 /* Published entries use the source and body recorded in the conversation. */
 .publication { border-inline-start: 2px solid var(--line); padding-inline-start: var(--space-3); }
+.entry.plan { border-inline-start: 2px solid var(--accent); padding-inline-start: var(--space-3); }
+.plan-source { margin-bottom: var(--space-1); font-size: var(--text-sm); color: var(--ink-3); }
 .publication-source { margin-bottom: var(--space-1); font-size: var(--text-sm); color: var(--ink-3); }
 /* 上下文的边界：一条横线，中间写模型从哪里起看不到上面的内容。 */
 .entry.boundary { display: flex; align-items: center; gap: var(--space-3); color: var(--ink-3); font-size: var(--text-sm); white-space: normal; }
@@ -382,8 +384,7 @@ body:not(.no-workspace) .welcome { display: none; }
 .plan-entry[data-status="completed"] .plan-content { color: var(--ink-3); }
 .plan-entry[data-status="cancelled"] .plan-content { color: var(--ink-3); text-decoration: line-through; }
 .plan-entry[data-status="cancelled"] .plan-mark { border-style: dashed; }
-.plan-markdown { color: var(--ink); }
-.plan-markdown + .plan-list, .plan-list + .plan-markdown, .plan-list + .plan-list { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line); }
+.plan-list + .plan-list { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line); }
 .permission-origin { color: var(--ink-3); }
 .ask-stack { flex: 0 1 auto; min-height: 0; max-height: 45%; overflow-y: auto; display: flex; flex-direction: column; }
 .ask-panel { flex: none; display: flex; flex-direction: column; gap: var(--space-2); margin: 0 var(--space-5) var(--space-2); padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4); max-width: 760px; width: calc(100% - 40px); align-self: center; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); font-size: var(--text-md); line-height: var(--leading-tight); outline: 0; }
