@@ -4,17 +4,12 @@ import pkg from "../package.json" with { type: "json" };
 export const VERSION: string = pkg.version;
 
 /**
- * Variables of the environment that xSB does not hand down to what it starts. `NODE_OPTIONS` would be loaded into
- * every program that runs on Node or on Electron as Node (the hub, its MCP bridges and plugins, the agents' ACP
- * wrappers) and into the agents' own programs, whatever the user set it for. `ELECTRON_RUN_AS_NODE` is how a
- * program of xSB runs on Electron as Node; each start that needs it sets it itself. Handed down, it would make any
- * Electron app an agent starts (`electron .`, `code`) run as Node instead.
+ * `env` without what xSB does not hand down, changed in place. `NODE_OPTIONS` would load into every Node program it
+ * and its agents start; `ELECTRON_RUN_AS_NODE`, which each xSB start that needs it sets itself, would make any
+ * Electron app an agent starts run as Node.
  */
-const WITHHELD_ENV = ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"] as const;
-
-/** `env` without the withheld variables (`WITHHELD_ENV`), changed in place. */
 export function withhold<T extends Record<string, string | undefined>>(env: T): T {
-  for (const name of WITHHELD_ENV) delete env[name];
+  for (const name of ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"]) delete env[name];
   return env;
 }
 
@@ -22,11 +17,7 @@ export const now = (): string => new Date().toISOString();
 
 export const newId = (prefix: string): string => `${prefix}_${randomBytes(6).toString("hex")}`;
 
-export type Deferred<T> = {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (error: unknown) => void;
-};
+export type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void };
 
 export function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;

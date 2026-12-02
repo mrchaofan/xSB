@@ -438,7 +438,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
 {
   const session = await create("bare");
   await prompt(session.id,"hi");
-  assert.match(said.get(session.id)!,/Each conversation has one effective execution turn/);
+  assert.match(said.get(session.id)!,/A conversation runs at most one turn at a time/);
   said.set(session.id,"");
   await prompt(session.id,"again");
   assert.equal(said.get(session.id),"echo: again\n");
@@ -749,7 +749,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
     if (compacts) {
       assert.equal(rec.backendSessionId, backendId, "compaction keeps the backend session");
       assert.deepEqual(kinds(session), ["compacted"]);
-      assert.equal(hub.session(session.id).composer.state().used !== undefined && hub.session(session.id).composer.state().used! < 100000, true);
+      assert.equal(hub.session(session.id).feed.controls().used !== undefined && hub.session(session.id).feed.controls().used! < 100000, true);
     } else {
       assert.notEqual(rec.backendSessionId, backendId, "a failed compaction goes on in a new backend session");
       assert.deepEqual(kinds(session), ["renewed"]);

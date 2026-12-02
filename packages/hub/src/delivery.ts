@@ -1,13 +1,10 @@
 /**
- * Delivery: what the user does, carried to the kernel and to the sessions. The kernel records and decides; the session
- * runs turns. This holds them together, in that order:
+ * What the user does, carried to the kernel and the sessions, in that order: the kernel records and decides, the
+ * session runs turns.
  *
- *   says   (`fromUser`)    the kernel accepts the message (`Kernel.accept`), the session takes it: into its running
- *                          turn (`LiveSession.steer`), or as a turn of its own (`enqueue`)
- *   stops  (`userStop`)    the kernel commits the stop (`Kernel.stopSession`), then the session cancels the backend
- *   quits  (`restart`)     the next start settles what was left (`Kernel.restart`), and says so in the conversations
- *
- * It also answers what became of a message (`known`, `status`), once, by its id.
+ *   says   (`fromUser`)  the kernel accepts the message, the session takes it into its running turn or as a new turn
+ *   stops  (`userStop`)  the kernel commits the stop, then the session cancels the backend
+ *   quits  (`restart`)   the next start settles what was left, and says so in the conversations
  */
 import { Discarded, errorMessage, RpcError } from "@xsb/protocol";
 import type { ContentBlock, DiscardReason, OriginMeta, SessionUpdate, Task } from "@xsb/protocol";
@@ -27,12 +24,9 @@ export class Delivery {
     this.hub = hub;
   }
 
-  // ---- what the user says ---------------------------------------------------------
-
   /**
-   * What the user says in a session (docs/TURN-LIFECYCLE.md 2): accepted with its record in the conversation, then
-   * given to the session, which puts it into its running turn or makes it a turn of its own. Resolves when it is
-   * inserted into the conversation; a message it could not get there is recorded as discarded.
+   * What the user says in a session (docs/TURN-LIFECYCLE.md 2). Resolves when it is inserted into the conversation; a
+   * message that could not get there is recorded as discarded.
    */
   async fromUser(session: LiveSession, prompt: ContentBlock[], origin: OriginMeta, client?: Client): Promise<{ messageId: string }> {
     const { kernel, state } = this.hub;
@@ -56,16 +50,16 @@ export class Delivery {
           session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
           kernel.mark(messageId, "discarded_unseen", { ...to, from: { kind: "user" } });
         }
-        session.feed.unaccepted(messageId, reasonOf(e), errorMessage(e));
+        // Its content is in its `Accepted` record.
+        session.feed.discarded({ messageId, origin: { kind: "user", messageId }, content: [] }, reasonOf(e), errorMessage(e));
       });
       throw e;
     }
-    // The session's input now: what becomes of it, the session records.
     await input.inserted.promise;
     return { messageId };
   }
 
-  /** Whether xsb has accepted a message of this id: a client sending it again (it lost the answer) gets no second copy. */
+  /** Whether xsb has accepted a message of this id: a client sending it again gets no second copy. */
   known(messageId: string): boolean {
     return this.hub.state.mail.has(messageId) || this.hub.state.ledger.has(messageId);
   }
@@ -82,19 +76,13 @@ export class Delivery {
     return { messageId };
   }
 
-  /** What the states of messages are, by id (`Ledger.status`): "unknown" for one xsb never accepted. */
+  /** Message states by id: "unknown" for one xsb never accepted. */
   status(messageIds: string[]): Record<string, string> {
     const { ledger, mail } = this.hub.state;
     return Object.fromEntries(messageIds.map((id) => [id, ledger.get(id)?.state ?? (mail.has(id) ? "inboxed" : "unknown")]));
   }
 
-  // ---- the user's stops ---------------------------------------------------------------
-
-  /**
-   * The user stops the session (Esc): the stop is committed first (its task ends, its unread input is withdrawn), then
-   * the session drops what it holds of that work and cancels the backend's foreground. What the user says next is new
-   * work.
-   */
+  /** The user stops the session (Esc): the stop is committed first, then the session cancels the backend's foreground. */
   userStop(session: LiveSession): Veto | void {
     const stopped = this.hub.state.atomic(() => {
       const answer = this.hub.kernel.stopSession({ agentId: session.agentId, sessionId: session.id });
@@ -112,12 +100,9 @@ export class Delivery {
     return this.hub.kernel.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "Cancelled by the user." });
   }
 
-  // ---- the start ------------------------------------------------------------------------
-
   /**
-   * Settle what the last hub left unfinished (`Kernel.restart`): nothing is given again. An input that did not get into
-   * its conversation is recorded there as discarded, with its words; a conversation that had taken some in says its
-   * work was cut short. `abandoned`: the user quit and chose not to have the work continued.
+   * Settle what the last hub left unfinished (`Kernel.restart`); nothing is given again. `abandoned`: the user quit and
+   * chose not to have the work continued.
    */
   restart(abandoned: boolean): void {
     const { state } = this.hub;
@@ -138,11 +123,9 @@ export class Delivery {
   }
 }
 
-/** Why the user's message did not get to the session: its rejection, worded as a `DiscardReason`. */
 function reasonOf(e: unknown): DiscardReason {
-  const message = errorMessage(e);
   if (e instanceof RpcError && (e.data as any)?.errorKind === "execution_uncertain") return "uncertain";
   if (e instanceof RpcError && e.code === RpcError.CANCELLED) return "stopped";
-  if (/Target turn has ended or changed|no longer exists|not registered|no longer active|expired/.test(message)) return "expired";
+  if (/Target turn has ended or changed|no longer exists|not registered|no longer active|expired/.test(errorMessage(e))) return "expired";
   return "refused";
 }

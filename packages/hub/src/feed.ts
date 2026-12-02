@@ -1,11 +1,13 @@
 /**
- * What a session records in its conversation (the transcript) and shows its clients: the backend's updates as the hub
- * attributes them, the boundaries of what the model sees, and the user's messages as they fare
- * (docs/TURN-LIFECYCLE.md 5): accepted, waiting or being sent, in the conversation, or discarded.
+ * What a session records in its transcript and shows its clients: the backend's updates as the hub attributes them,
+ * the boundaries of what the model sees, the user's messages as they fare (docs/TURN-LIFECYCLE.md 5), and the composer
+ * controls (`SessionControls.update`, to clients that asked for them): the backend's settings and commands, context
+ * use, stoppable background work and prompt suggestions.
  */
-import { Accepted, Boundaries, ConversationEvent, DeliveredAs, Discarded, InsertionTrace, MessageDelivery, OriginExt, Question, RpcError, TurnFailure, errorMessage, userVisibleUpdate } from "@xsb/protocol";
-import type { Boundary, ContentBlock, ConversationEntry, DiscardReason, OriginMeta, SessionState, SessionUpdate } from "@xsb/protocol";
+import { Accepted, Boundaries, ConversationEvent, DeliveredAs, Discarded, InsertionTrace, MessageDelivery, OriginExt, Question, RpcError, SessionControls, TurnFailure, errorMessage, userVisibleUpdate } from "@xsb/protocol";
+import type { Boundary, ContentBlock, ConversationEntry, DiscardReason, OriginMeta, PromptSuggestion, SessionState, SessionUpdate } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
+import { airSuggestions } from "./air-compat.ts";
 import { historyUpdate } from "./history.ts";
 import type { Input, LiveSession, TurnEnd } from "./session.ts";
 import type { SessionRec } from "./state.ts";
@@ -17,6 +19,9 @@ let toolEventOrder = 0;
 export class SessionFeed {
   /** The state of the session's work its clients were shown last. */
   state: SessionState = "idle";
+  private suggestions: PromptSuggestion[] = [];
+  /** Standard ACP suggestions win over the legacy `promptSuggestions` metadata once seen. */
+  private suggestionFormat?: "standard" | "air";
   private session: LiveSession;
 
   constructor(session: LiveSession) {
@@ -27,20 +32,21 @@ export class SessionFeed {
   emit(update: SessionUpdate, except?: Client, sessionPatch?: Partial<SessionRec>): void {
     const { state } = this.session.hub;
     const { file } = this.session.transcript;
-    const durable = !!sessionPatch || update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
-      !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!update._meta?.[Question.key] || !!update._meta?.[ConversationEvent.key];
+    const meta = update._meta;
+    const durable = !!sessionPatch || update.sessionUpdate === "user_message_chunk" ||
+      [Accepted.key, Discarded.key, MessageDelivery.key, Question.key, ConversationEvent.key].some(key => !!meta?.[key]);
     const eventId = newId("event");
-    const record = { ts: now(), eventId, update,
-      ...(update.sessionUpdate === "tool_call_update" && { toolOrder: ++toolEventOrder }) };
+    const record = { ts: now(), eventId, update, ...(update.sessionUpdate === "tool_call_update" && { toolOrder: ++toolEventOrder }) };
     const initialOffset = state.store.bytes(file);
     if (sessionPatch) this.session.save(sessionPatch, { file, rec: record });
     else if (durable) state.commit([{ file, rec: record }]);
     else state.store.append(file, record, false);
     state.afterCommit(() => {
-      // WAL tags change physical line lengths. Resolve durable image cursors after the whole transaction landed.
+      // WAL tags change physical line lengths: resolve durable image cursors after the whole transaction landed.
       const needsOffset = update.sessionUpdate === "user_message_chunk" && update.content?.type === "image" ||
-        (update._meta?.[Discarded.key] as import("@xsb/protocol").Discarded | undefined)?.content.some(block => block.type === "image");
-      const offset = durable && needsOffset ? this.offsetOf(eventId) ?? initialOffset : initialOffset;
+        (meta?.[Discarded.key] as Discarded | undefined)?.content.some(block => block.type === "image");
+      let offset = initialOffset;
+      if (durable && needsOffset) for (const line of this.session.transcript.backward()) if (line.record.eventId === eventId) { offset = line.offset; break; }
       for (const client of this.session.clients) if (client !== except) {
         const view = client.history ? historyUpdate(update, this.session.id, offset) : userVisibleUpdate(update);
         if (view) client.conn.notify("session/update", { sessionId: this.session.id, update: view });
@@ -51,11 +57,11 @@ export class SessionFeed {
   /** Record, and show, where what the model sees of this session starts anew. */
   boundary(boundary: Boundary, sessionPatch?: Partial<SessionRec>): void {
     this.emit({ sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } }, undefined, sessionPatch);
-    // A new backend session has none of what the old one held; a compaction keeps the session and its summary.
+    // A compaction keeps the backend session and its summary.
     if (boundary.kind !== "compacted") this.session.hub.hooks.emit("acp.session_renewed", { agentId: this.session.agentId, sessionId: this.session.id });
   }
 
-  /** Show the state of the session's work, as its clients see it: the hub's turns, not the backend's runs. Not recorded. */
+  /** The state of the session's work as clients see it: the hub's turns, not the backend's runs. Not recorded. */
   showState(state: SessionState, end?: TurnEnd): void {
     this.state = state;
     const error = end?.failure ? { code: end.failure instanceof RpcError ? end.failure.code : -32603, message: errorMessage(end.failure), data: (end.failure as RpcError).data } : undefined;
@@ -63,24 +69,13 @@ export class SessionFeed {
     for (const client of this.session.clients) client.conn.notify("session/update", { sessionId: this.session.id, update });
   }
 
-  /**
-   * The user's message, accepted: recorded as waiting, so that what the user sees of it (also after a restart) is
-   * what became of it: waiting, in the conversation, or discarded (docs/TURN-LIFECYCLE.md 5).
-   */
+  /** The user's message, recorded as waiting, so that what the user sees of it, also after a restart, is what became of it. */
   accept(messageId: string, origin: OriginMeta, content: ContentBlock[], from?: Client): void {
     // A client that did not opt in to its own input (`OriginExt`) is not sent it, as in plain ACP.
     this.emit({ sessionUpdate: "session_info_update", _meta: { [Accepted.key]: { messageId, origin, content } } } as SessionUpdate, from?.echo ? undefined : from);
   }
 
-  /**
-   * The user's message ended before it was this session's input (refused, expired, abandoned, dropped on a restart):
-   * recorded as discarded. Its content is in its `Accepted` record.
-   */
-  unaccepted(messageId: string, reason: DiscardReason, detail?: string): void {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin: { kind: "user", messageId }, content: [], reason, ...(detail ? { detail } : {}) } } } as SessionUpdate);
-  }
-
-  /** How an input on its way stands, shown when that changes: waiting (and whether it can be cancelled) or sending. */
+  /** How an input on its way stands, shown when that changes. */
   delivery(input: Input, view: MessageDelivery): void {
     const key = JSON.stringify(view);
     if (input.deliveryShown === key) return;
@@ -93,18 +88,15 @@ export class SessionFeed {
     const meta = { [OriginExt.key]: { ...origin, ...(origin.turnId || turnId ? { turnId: origin.turnId ?? turnId } : {}) },
       ...(batch?.backendSessionId && batch.backendMessageId ? { [InsertionTrace.key]: { phase: "linked", backendSessionId: batch.backendSessionId, nativeMessageId: batch.backendMessageId } } : {}),
       ...(deliveredAs ? { [DeliveredAs.key]: deliveredAs } : {}) };
-    const except = from?.echo ? undefined : from;
-    for (const block of content) {
-      this.emit({ sessionUpdate: "user_message_chunk", content: block, messageId, _meta: meta }, except);
-    }
+    for (const block of content) this.emit({ sessionUpdate: "user_message_chunk", content: block, messageId, _meta: meta }, from?.echo ? undefined : from);
   }
 
-  /** The model never saw this input (see `Discarded` in @xsb/protocol): recorded, with why. */
-  discarded({ messageId, origin, content }: Input, reason: DiscardReason, detail?: string): void {
+  /** The model never saw this message (see `Discarded` in @xsb/protocol); a message refused before it was input has no content here. */
+  discarded({ messageId, origin, content }: Pick<Input, "messageId" | "origin" | "content">, reason: DiscardReason, detail?: string): void {
     this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin, content, reason, ...(detail ? { detail } : {}) } } } as SessionUpdate);
   }
 
-  /** The backend showed or removed a plan: the session keeps the plans it shows, for clients that attach later. */
+  /** The session keeps the plans the backend shows, for clients that attach later. */
   planChanged(update: SessionUpdate): void {
     const { rec } = this.session;
     if (update.sessionUpdate === "plan_update" && typeof update.plan?.planId === "string") this.session.save({ plans: { ...rec.plans, [update.plan.planId]: update.plan } });
@@ -114,7 +106,7 @@ export class SessionFeed {
     }
   }
 
-  /** The plans the old backend session showed: a new one holds none of them. */
+  /** A new backend session holds none of the old one's plans. */
   dropPlans(): void {
     const plans = Object.keys(this.session.rec.plans ?? {});
     if (!plans.length) return;
@@ -122,10 +114,7 @@ export class SessionFeed {
     for (const planId of plans) this.emit({ sessionUpdate: "plan_removed", planId });
   }
 
-  /**
-   * After a restart: the turn in which this conversation had taken in `count` inputs was cut short when xsb stopped.
-   * They are not given again (Kernel.restart); the transcript says so, where the user sees it.
-   */
+  /** After a restart: the turn that had taken in `count` inputs was cut short. They are not given again (Kernel.restart). */
   interrupted(count: number): void {
     this.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: {
       message: `xsb stopped while this conversation was working on ${count === 1 ? "an input" : `${count} inputs`} it had already read. They were not given again, so how far the work got is unknown; check its results before going on.`,
@@ -138,7 +127,49 @@ export class SessionFeed {
     this.emit({ sessionUpdate: "session_info_update", _meta: { [ConversationEvent.key]: entry } });
   }
 
-  private offsetOf(eventId: string): number | undefined {
-    for (const { offset, record } of this.session.transcript.backward()) if (record.eventId === eventId) return offset;
+  // ---- the composer controls ----------------------------------------------------
+
+  controls() {
+    const { binding, context, background, rec } = this.session;
+    const { backend, setup } = binding;
+    return { connected: !!backend, configOptions: backend ? setup.configOptions ?? [] : [],
+      selected: rec.selectedConfig ?? {}, used: context.used, size: context.size,
+      commands: backend && Array.isArray(setup.availableCommands) ? setup.availableCommands.filter(c => c && typeof c.name === "string" && (c.type === "command" || c.type === "skill" && backend.caps.skill)) : [],
+      suggestions: this.suggestions,
+      background: background.items(!!backend),
+      ...(backend?.caps.skill ? { skill: { inline: !!backend.caps.inlineSkill } } : {}) };
+  }
+
+  controlsChanged(): void {
+    for (const client of this.session.clients) if (client.controls) client.conn.notify(SessionControls.update, { agentId: this.session.agentId, controls: this.controls() });
+  }
+
+  /** The user said something, or a turn starts. `always`: the clients are told even if there were none. */
+  clearSuggestions(always = false): void {
+    if (!always && !this.suggestions.length) return;
+    this.suggestions = [];
+    this.controlsChanged();
+  }
+
+  /** A new backend binding, or none: its suggestions, and how it gives them, are unknown. */
+  resetSuggestions(): void {
+    this.suggestions = [];
+    this.suggestionFormat = undefined;
+  }
+
+  suggested(update: SessionUpdate): void {
+    this.suggestionFormat = "standard";
+    this.suggestions = Array.isArray(update.suggestions) ? update.suggestions.filter((s: any) => Array.isArray(s.prompt) && s.prompt.length && s.prompt.every((b: ContentBlock) => b?.type === "text" || b?.type === "resource_link") && s.prompt.some((b: ContentBlock) => b.type === "resource_link" || b.text?.trim())) : [];
+    this.controlsChanged();
+  }
+
+  /** Legacy suggestions in session information, unless the backend gives standard ones. Returns the update without them. */
+  legacySuggestions(update: SessionUpdate): SessionUpdate {
+    const legacy = airSuggestions(update);
+    if (!legacy) return update;
+    if (this.suggestionFormat !== "standard") { this.suggestionFormat = "air"; this.suggestions = legacy; this.controlsChanged(); }
+    // Suggestions are ephemeral; the rest of the metadata and the title stay.
+    const { promptSuggestions: _, ...meta } = update._meta!;
+    return { ...update, _meta: meta };
   }
 }

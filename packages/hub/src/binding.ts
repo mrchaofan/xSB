@@ -1,13 +1,11 @@
 /**
- * A session's backend binding: the backend process with the session's backend session open in it. Binding resumes the
- * backend session the session record names, with the settings the user chose; one that cannot be resumed, or that the
- * conversation left behind (`renew`: it grew too long, the user stopped and the backend did not answer, the agent
- * changed backends), is replaced by a new one, handed what came before (docs/context-lifecycle-design.md 13). The
- * binding ends when the process is gone (`detach`), or when the hub lets it go (`retire`, `release`).
+ * The backend process with the session's backend session open in it. Binding resumes the backend session the record
+ * names, with the user's settings; one that cannot be resumed, or that the conversation left behind (`renew`), is
+ * replaced by a new one, handed what came before (docs/context-lifecycle-design.md 13). The binding ends when the
+ * process is gone (`detach`), or when the hub lets it go (`retire`, `release`).
  */
 import { RpcError, errorMessage, text } from "@xsb/protocol";
-import type { Boundary } from "@xsb/protocol";
-import type { AgentSpec } from "@xsb/protocol";
+import type { AgentSpec, Boundary } from "@xsb/protocol";
 import type { Backend } from "./backend.ts";
 import { contextRef } from "./context.ts";
 import type { Renewal } from "./prompts.ts";
@@ -15,7 +13,6 @@ import type { LiveSession, Turn } from "./session.ts";
 import type { SessionRec } from "./state.ts";
 import { deferred } from "./util.ts";
 
-/** How long a native compaction may take before the conversation goes on in a new backend session instead. */
 const COMPACT_TIMEOUT_MS = 10 * 60_000;
 /** How long a resumed backend session is given to list its commands before compaction is judged unavailable. */
 const COMMANDS_WAIT_MS = 5_000;
@@ -25,14 +22,12 @@ const optionId = (option?: { configId?: string; id?: string }) => option?.config
 type SessionParams = () => Record<string, unknown>;
 
 export class BackendBinding {
-  /** The backend process with this session's backend session open in it. */
   backend?: Backend;
-  /** What `session/new` or `session/resume` of the backend answered, as updated since: config options, commands. */
+  /** What `session/new` or `session/resume` answered, as updated since: config options, commands. */
   setup: { configOptions?: unknown; availableCommands?: unknown } = {};
   /** The tools and prompt its backend session was last started with (Hub.toolsKeyFor): plugin changes compare to it. */
   toolsKey?: string;
   private binding?: Promise<void>;
-  /** The bound backend session listed its commands: whether it offers `/compact` is known (`canCompact`). */
   private commandsListed = deferred<void>();
   private session: LiveSession;
 
@@ -40,7 +35,6 @@ export class BackendBinding {
     this.session = session;
   }
 
-  /** The backend process with this session open in it. */
   async ensure(): Promise<Backend> {
     const { hub } = this.session;
     const backend = await hub.backends.for(hub.agent(this.session.agentId));
@@ -66,15 +60,11 @@ export class BackendBinding {
       cwd: agent.workspace,
       mcpServers: hub.backendToolServers(session, () => this.backend === backend && !!session.rec.backendSessionId && !backend.conn.isClosed),
       ...(backend.caps.systemPrompt ? { systemPrompt: { mode: "append", content: [text(instructions)] } } : {}),
-      ...(backend.caps.additionalDirectories
-        ? { additionalDirectories: [hub.paths.shared] }
-        : {}),
+      ...(backend.caps.additionalDirectories ? { additionalDirectories: [hub.paths.shared] } : {}),
     });
-
     const prior = rec.backendSessionId;
     // A backend session of another backend is not that backend's to restore: the conversation is handed over instead.
     let renewal: Renewal | undefined = prior && rec.backend && rec.backend !== agent.backend ? "backend_changed" : undefined;
-    // A conversation that grew too long goes on in a new backend session, handed what came before (`renew`).
     if (!prior && rec.renew) renewal = rec.renew === true ? "renewed" : rec.renew;
     if (prior && !renewal) {
       try {
@@ -97,12 +87,12 @@ export class BackendBinding {
       backend.close(prior);
       throw e;
     }
-    // Settings the backend no longer offers are dropped (`restoreConfig`); they do not undo the resume.
+    // Settings the backend no longer offers are dropped; they do not undo the resume.
     await this.restoreConfig(backend, prior);
     this.backend = backend;
-    this.bound(true);
-    session.context.resumed();
-    session.composer.notify();
+    session.context.bound(true);
+    session.lifecycle.emit("session.bound", session.source(), { resumed: true });
+    session.feed.controlsChanged();
     // A resumed adapter without systemPrompt must also receive updated lifecycle/role instructions.
     if (!backend.caps.systemPrompt) session.context.instruct(instructions);
     session.context.pendingHandoff();
@@ -115,7 +105,6 @@ export class BackendBinding {
     const created = await backend.conn.request("session/new", params());
     this.setup = created;
     if (renewal !== "backend_changed") await this.restoreConfig(backend, created.sessionId);
-    // Without the system prompt capability the instructions ride on the first prompt.
     if (!backend.caps.systemPrompt) context.instruct(instructions);
     // A backend session that was given nothing held nothing, and a conversation with nothing in it has nothing to
     // tell: the new backend session then replaces the old one without a boundary or a handoff.
@@ -131,12 +120,10 @@ export class BackendBinding {
     backend.open(created.sessionId, session);
     this.backend = backend;
     session.feed.dropPlans();
-    this.bound(false);
-    context.started();
+    context.bound(false);
+    session.lifecycle.emit("session.bound", session.source(), { resumed: false });
     if (renewal && checkpoint !== undefined) {
-      // The model starts anew: it has nothing it was given before.
       context.invalidate();
-      session.composer.notify();
       // The handoff is made before the boundary is written: what it tells is what precedes the boundary.
       context.carryHandoff(checkpoint);
       session.feed.boundary({ kind: renewal, backend: agent.backend, handoff: true });
@@ -144,22 +131,13 @@ export class BackendBinding {
     } else {
       if (lostContext) {
         context.invalidate();
-        session.composer.notify();
         session.feed.boundary({ kind: "not_restored", backend: agent.backend, handoff: false });
       }
       if (renewal) hub.log(`${session.id}: backend session replaced; no old input was replayed`);
       context.pendingHandoff();
     }
-    session.composer.notify();
+    session.feed.controlsChanged();
   }
-
-  /** A backend session is bound: it is told what it continues, and the observers learn of it. */
-  private bound(resumed: boolean): void {
-    this.session.context.notices(resumed);
-    this.session.lifecycle.emit("session.bound", this.session.source(), { resumed });
-  }
-
-  // ---- settings -------------------------------------------------------------------
 
   private async restoreConfig(backend: Backend, sessionId: string) {
     const { session } = this;
@@ -208,34 +186,28 @@ export class BackendBinding {
       if (changedModel && context.revision === revision) context.invalidate();
       session.save({ selectedConfig, ...(changedModel ? { contextRenewAt: undefined, contextSize: context.size, used: context.used } : {}) });
     }
-    session.composer.notify();
+    session.feed.controlsChanged();
     return result;
   }
 
-  /** The bound backend session listed its commands. */
   commandsChanged(commands: unknown): void {
     this.setup.availableCommands = commands;
     this.commandsListed.resolve();
   }
 
-  // ---- native compaction ----------------------------------------------------------
-
-  /** `canCompact`, or a bound backend session whose commands are not listed yet. */
-  mayCompact(): boolean {
-    return this.canCompact() || !!this.backend && !!this.session.rec.backendSessionId && !this.session.rec.backendFresh && !Array.isArray(this.setup.availableCommands);
-  }
-
-  /** The bound backend session compacts itself on `/compact` (Claude Code and Codex list it among their commands). */
-  canCompact(): boolean {
-    const commands = this.setup.availableCommands;
-    return !!this.backend && !!this.session.rec.backendSessionId && !this.session.rec.backendFresh &&
-      Array.isArray(commands) && commands.some((c: { name?: unknown }) => c?.name === "compact");
+  /**
+   * The bound backend session compacts itself on `/compact` (Claude Code and Codex list it among their commands).
+   * `unlisted`: also while its commands are not listed yet.
+   */
+  canCompact(unlisted = false): boolean {
+    const { rec } = this.session, commands = this.setup.availableCommands;
+    return !!this.backend && !!rec.backendSessionId && !rec.backendFresh &&
+      (Array.isArray(commands) ? commands.some((c: { name?: unknown }) => c?.name === "compact") : unlisted);
   }
 
   /**
-   * The backend compacts the conversation in its own session (`/compact`): its model summarises it, and the session,
-   * its tools and background work stay. True once it reports a completed compaction and goes idle. Of the command the
-   * transcript gets only the `compacted` boundary.
+   * The backend compacts the conversation in its own session; its tools and background work stay. True once it
+   * reports a completed compaction and goes idle. The transcript gets only the `compacted` boundary.
    */
   async compact(turn: Turn): Promise<boolean> {
     const { session } = this;
@@ -264,22 +236,17 @@ export class BackendBinding {
     }
   }
 
-  // ---- the end of the binding -----------------------------------------------------
-
-  /**
-   * The binding is over (`reason`): the observers learn of it (`session.unbound`), and what the process ran, now
-   * unreachable, ends (`stepsEnd`) and leaves the background list.
-   */
+  /** The binding is over: what the process ran, now unreachable, ends (`stepsEnd`). */
   detach(reason: string, stepsEnd: string): void {
     if (this.backend) this.session.lifecycle.emit("session.unbound", this.session.source(), { reason });
     this.backend = undefined;
     this.session.background.close(stepsEnd);
-    this.session.composer.notify();
+    this.session.feed.controlsChanged();
   }
 
   /**
-   * Let go of the backend process: its session closes (`sessionId`, when given), its tool credentials are revoked, and
-   * the process stops. Its exit no longer reaches onBackendGone, so the binding ends here (`detach`).
+   * Let go of the backend process: its session closes (`sessionId`), its tool credentials are revoked, and it stops.
+   * Its exit no longer reaches onBackendGone, so the binding ends here.
    */
   retire(reason: string, sessionId?: string): void {
     if (sessionId) this.backend?.close?.(sessionId);
@@ -288,15 +255,12 @@ export class BackendBinding {
     this.detach(reason, "backend_closed");
   }
 
-  /**
-   * Let go of the backend session too: the process is retired, the model's context goes with it, and the record no
-   * longer names it (with `patch`: `renew` says how the next turn continues). A `boundary` is recorded with the record.
-   */
+  /** Let go of the backend session too: the model's context goes with it; `patch` says how the next turn continues. */
   release(reason: string, patch: Partial<SessionRec>, boundary?: Boundary): void {
     const { session } = this;
     this.retire(reason, session.rec.backendSessionId);
     session.context.forget();
-    session.composer.notify();
+    session.feed.controlsChanged();
     const record = { backendSessionId: undefined, used: undefined, contextSize: undefined, ...patch };
     if (boundary) session.feed.boundary(boundary, record);
     else session.save(record);

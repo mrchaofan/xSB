@@ -94,7 +94,7 @@ test("conversations get localized effective consultation guidance without interr
     assert.match(guidance, language === "en" ? /silence as consent/ : /沉默视为同意/);
   }
   assert.match(TASK_LIFECYCLE_RULES, /consultation preference[^]*never permission approvals or stop authority/);
-  assert.match(TASK_LIFECYCLE_RULES, /whose turn fails[^]*before any answer is insertion_uncertain[^]*never given again, and its task fails as unconfirmed/);
+  assert.match(TASK_LIFECYCLE_RULES, /turn fails[^]*before that confirmation, the input is insertion_uncertain[^]*never given again, and its task fails as unconfirmed/);
   assert.match(TASK_LIFECYCLE_RULES, /Failed or pre-restart unconfirmed inputs are never automatically resent/);
 });
 

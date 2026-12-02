@@ -1,8 +1,7 @@
 /**
- * A session's transcript (`agents/<id>/sessions/<sid>.jsonl`): append-only, it keeps everything that was said, also
- * what the model no longer sees. Where the model's view starts anew is a boundary record in it (`Boundaries` in
- * @xsb/protocol). So whatever decides what a model sees reads the transcript backward and stops at the first
- * boundary of the kind `cleared`: what lies before it is the user's to keep, not the model's to be given.
+ * A session's transcript (`agents/<id>/sessions/<sid>.jsonl`): append-only, it keeps everything said, also what the
+ * model no longer sees. What a model sees is read backward to the first `cleared` boundary (`Boundaries`): what lies
+ * before it is the user's to keep, not the model's to be given.
  */
 import { Boundaries, ConversationEvent, InsertionTrace, OriginExt, RunExt } from "@xsb/protocol";
 import type { BackendRun, Boundary, ContentBlock, OriginMeta } from "@xsb/protocol";
@@ -14,7 +13,7 @@ type TranscriptRecord = { ts: string; update: any; [key: string]: any };
 /** A view of the whole transcript, oldest record first, that `Transcript.fold` keeps current. */
 export type Fold<T> = { init(): T; step(state: T, record: TranscriptRecord, offset: number): void };
 
-/** Every read of a session's transcript goes through here, and gets records in the current format (migrate.ts). */
+/** Every read of a transcript goes through here and gets records in the current format (migrate.ts). */
 export class Transcript {
   readonly file: string;
   private store: Store;
@@ -37,7 +36,7 @@ export class Transcript {
     return record && currentRecord(record);
   }
 
-  /** The end of the last complete record: what a reader that starts now has seen. */
+  /** The end of the last complete record. */
   get bytes(): number {
     return this.store.completeBytes(this.file);
   }
@@ -59,18 +58,9 @@ export class Transcript {
   }
 }
 
-/** One turn as a handoff tells it: what came in, the tools that ran, and what the agent said last. */
-export type PastTurn = {
-  at: string;
-  /** `from`: who said it, if not the user (`legacySender`). */
-  inputs: { from?: string; text: string }[];
-  tools: string[];
-  reply: string;
-  /** Backend output without a turn owner remains a separate piece of history. */
-  run?: BackendRun;
-};
+/** One turn as a handoff tells it. `from`: who said an input, if not the user (`legacySender`); `run`: output no turn owned. */
+export type PastTurn = { at: string; inputs: { from?: string; text: string }[]; tools: string[]; reply: string; run?: BackendRun };
 
-/** The boundary a transcript record is, if it is one. */
 export const boundaryOf = (update: any): Boundary | undefined =>
   update?.sessionUpdate === "session_info_update" ? (update._meta?.[Boundaries.key] as Boundary | undefined) : undefined;
 
@@ -81,11 +71,11 @@ const conversationEvent = (update: any): boolean =>
 const said = (content: ContentBlock | undefined): string =>
   !content ? "" : content.type === "text" ? (content.text ?? "") : `[${content.type}]`;
 
-/** Reconcile confirmed input with the native insertion evidence, preserving original stored records. */
 function insertionKey(update: any): string | undefined {
   const trace = update?._meta?.[InsertionTrace.key];
   return trace?.backendSessionId && trace?.nativeMessageId ? JSON.stringify([trace.backendSessionId, trace.nativeMessageId]) : undefined;
 }
+/** Inputs moved to where the backend observed their insertion, when it did so before they were recorded. */
 function insertionOrder(records: TranscriptRecord[]): TranscriptRecord[] {
   const inputs = new Map<string, TranscriptRecord[]>(), first = new Map<string, number>(), observed = new Map<string, number>();
   records.forEach((record, index) => {
@@ -180,10 +170,7 @@ function turnsOf(records: TranscriptRecord[]): Turn[] {
   return turns;
 }
 
-/**
- * The turns of a session since its context was last cleared, oldest first; with `stopAtRenewal`, only those since the
- * last handoff. The agent's reply is the text of its last message in the turn.
- */
+/** The turns since the context was last cleared (with `stopAtRenewal`, since the last handoff), oldest first. */
 export function turnsSinceCleared(transcript: Transcript, stopAtRenewal = false): PastTurn[] {
   const records = readBack(transcript, (update) => {
     const boundary = boundaryOf(update);
@@ -201,12 +188,8 @@ export function turnsSinceCleared(transcript: Transcript, stopAtRenewal = false)
   });
 }
 
-/** How long the record of a task's work may be, in characters, before its messages are shortened. */
-const RECORD_LIMIT = 12_000;
-/** How much is kept of a message that is shortened. */
-const SHORT = 300;
-/** How much is kept of an input other than the user's: its first line, at most this long. */
-const LINE = 160;
+/** Characters: a task record before its messages are shortened, a shortened message, an input other than the user's. */
+const RECORD_LIMIT = 12_000, SHORT = 300, LINE = 160;
 
 const firstLine = (s: string): string => {
   const line = s.trim().split("\n")[0];
@@ -214,19 +197,16 @@ const firstLine = (s: string): string => {
 };
 
 /**
- * The record of the work on a task (docs/DESIGN.md 3.1, 10): what happened in its executor's session from the moment
- * its input got into the conversation, in order. Everything the agent said, in full; what the user said in the
- * meantime, in full; every other input and every tool call, a line each. Thoughts, what the tools returned, output
- * no turn owned and the task's own input are left out. Past `limit`, the messages but the last are shortened, then
- * the tool calls left out, then only the end kept. A record that is one message and nothing else is that message.
+ * The record of a task's work since its input got into the conversation: what the agent and the user said in full,
+ * other inputs and tool calls a line each; thoughts, tool results and unowned output are left out. Past `limit`,
+ * messages but the last are shortened, then tool calls left out, then only the end kept.
  */
 export function taskRecord(transcript: Transcript, taskId: string, limit = RECORD_LIMIT): string {
   const isTaskInput = (update: any): boolean => {
     const origin = update?._meta?.[OriginExt.key] as OriginMeta | undefined;
     return update?.sessionUpdate === "user_message_chunk" && origin?.taskId === taskId && origin.role === "task";
   };
-  // The task's input may have been recorded after output the backend produced for it: read back to where it was
-  // taken in (the insertion trace), not only to where it was recorded.
+  // The task's input may be recorded after output it produced: read back to its insertion trace, not only its record.
   const observed = new Set<string>();
   let insertion: string | undefined;
   const records = readBack(transcript, (update) => {
@@ -258,11 +238,7 @@ export function taskRecord(transcript: Transcript, taskId: string, limit = RECOR
         return withTools ? `[tool] ${e.title || "(untitled)"}${e.status ? `: ${e.status}` : ""}` : undefined;
     }
   };
-  const render = (shorten: boolean, withTools: boolean): string =>
-    entries
-      .map((e) => line(e, shorten, withTools))
-      .filter((l) => l)
-      .join("\n");
+  const render = (shorten: boolean, withTools: boolean): string => entries.map((e) => line(e, shorten, withTools)).filter((l) => l).join("\n");
   for (const [shorten, withTools] of [[false, true], [true, true], [true, false]] as const) {
     const text = render(shorten, withTools);
     if (text.length <= limit) return text;

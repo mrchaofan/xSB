@@ -1,17 +1,10 @@
 /**
- * The kernel: the user's tasks, the inboxes, the ledger, and the hooks on them. It knows principals, tasks, messages
- * and events, and nothing of ACP, sessions, backends or clients: it can run, and be tested, without any of them.
+ * The kernel: the user's tasks, the inboxes, the ledger, and the hooks on them. It knows nothing of ACP, sessions,
+ * backends or clients, and never calls back. Delivery brings what the user does (`accept`, `stopSession`, `stop`,
+ * `restart`); a session reports through `SessionLedger` what its backend did with the inputs and how its turn ended.
  *
- * It is called, and never calls back. Delivery (delivery.ts) brings what the user does: what they say (`accept`), their
- * stops (`stopSession`, `stop`), and what a restart finds (`restart`). A session (session.ts) reports, through the
- * narrow `SessionLedger`, what its backend did with the inputs: given (`given`), not taken (`declined`), receipted
- * (`receipt`), and how its turn ended (`turnEnded`).
- *
- * A session has at most one open task of the user's: what the user says while none is open opens one, what they say
- * until it ends is more of it. It ends with the turn that runs it (`turnEnded`), or when it is stopped; every end goes
- * through `end`. Extensions decide whether a task may be stopped (`task.pre_stop`), whether a turn's end completes it
- * (`task.pre_complete`), whether a message is delivered (`message.pre_deliver`) and what the session is given for it
- * (`message.pre_submit`).
+ * A session has at most one open task of the user's: what the user says while none is open opens one, until it ends
+ * more of it. It ends with the turn that runs it (`turnEnded`) or when stopped; every end goes through `end`.
  */
 import { isTerminal, textOf } from "@xsb/protocol";
 import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerState, Origin, Principal, StopReason, Task, TaskStatus } from "@xsb/protocol";
@@ -21,7 +14,6 @@ import type { MailItem, State } from "./state.ts";
 import { ops } from "./state.ts";
 import { newId, now } from "./util.ts";
 
-/** A message about to be delivered: a veto refuses it. */
 export type Delivering = { to: Addr; from: Origin; item: MailItem };
 /** What a session is to be given for a message: may be rewritten, or vetoed (then it is refused). */
 export type Submission = { to: Addr; from: Origin; item: MailItem; prompt: ContentBlock[] };
@@ -39,21 +31,16 @@ export type KernelObserve = {
   "task.created": Task;
   /** It reached its executor: the backend was given it. */
   "task.started": Task;
-  /** Any change of a task, for whoever shows them. */
   "task.changed": Task;
   "task.ended": { task: Task; was: TaskStatus };
-  /** Every change of the ledger: what became of a message, and why. */
   "message.ledger": LedgerEntry;
 };
 
 export type KernelHooks = Hooks<KernelDecide, KernelObserve>;
 
-/** What the ledger says a message is about. */
 export type About = Omit<LedgerEntry, "messageId" | "state" | "ts">;
 
-/** How a session's turn ended, as the session reports it (`turnEnded`). */
 export type TurnReport = {
-  /** The user's task the turn's input belongs to, if any. */
   taskId?: string;
   stopReason: StopReason;
   failure?: string;
@@ -63,16 +50,13 @@ export type TurnReport = {
   continues?: boolean;
 };
 
-/** What a session may tell the kernel: no more. */
 export type SessionLedger = Pick<Kernel, "submission" | "withdraw" | "settled" | "given" | "declined" | "receipt" | "turnEnded">;
 
 export const USER: Principal = { kind: "user" };
 export const SYSTEM: Principal = { kind: "system" };
 
-/** How a stop ends what it stops. */
 type Stop = { status: "cancelled" | "failed"; reason: EndReason; result: string };
 
-/** A task the user initiates with what they said. */
 function newTask(to: Addr, prompt: ContentBlock[]): Task {
   const said = textOf(prompt).trim();
   const title = said.split("\n")[0].slice(0, 80) || "(attachment)";
@@ -93,12 +77,9 @@ export class Kernel {
     for (const task of this.state.tasks.values()) if (task.to.sessionId === sessionId && !isTerminal(task.status)) return task;
   }
 
-  // ---- the user -----------------------------------------------------------------
-
   /**
-   * What the user says in a session, as message `messageId`: more of its open task, or the first of a new one. It goes
-   * into the inbox unless `message.pre_deliver` refuses it; `message.pre_submit` makes what the session is given. One
-   * transaction: a refused message is discarded unseen, and a task it opened fails.
+   * What the user says in a session: more of its open task, or the first of a new one. One transaction: a message
+   * refused by `message.pre_deliver` or `message.pre_submit` is discarded unseen, and a task it opened fails.
    */
   accept(to: Addr, prompt: ContentBlock[], messageId: string): { item: MailItem; prompt: ContentBlock[] } | Veto {
     return this.state.atomic(() => {
@@ -116,9 +97,8 @@ export class Kernel {
   }
 
   /**
-   * The user stops a session. Its open task ends (cancelled, the user the stopper), and what the user said there that
-   * is not in the conversation leaves the inbox: discarded unseen if the backend was never given it, left to its
-   * receipt if it was. One transaction, committed before the backend is told (docs/TURN-LIFECYCLE.md 3).
+   * The user stops a session: its open task is cancelled, and its mail not in the conversation leaves the inbox,
+   * discarded unseen unless the backend was given it (then its receipt decides). Committed before the backend is told.
    */
   stopSession(to: Addr): Veto | void {
     return this.state.atomic(() => {
@@ -131,7 +111,7 @@ export class Kernel {
     });
   }
 
-  /** Stop one task for `stopper`, as `task.pre_stop` allows: it ends now, and its first message leaves the inbox. */
+  /** Stop one task for `stopper`, as `task.pre_stop` allows. */
   stop(task: Task, stopper: Principal, end: Stop): Veto | void {
     const current = this.state.tasks.get(task.id) ?? task;
     if (isTerminal(current.status)) return;
@@ -140,7 +120,6 @@ export class Kernel {
     this.halt(current, stopper, end);
   }
 
-  /** The task ends as `end` says, in one transaction with its first message leaving the inbox. */
   private halt(task: Task, stopper: Principal, end: Stop): void {
     this.state.atomic(() => {
       this.takeBack([...this.state.mail.values()].filter((m) => m.kind === "task" && m.taskId === task.id));
@@ -149,10 +128,9 @@ export class Kernel {
   }
 
   /**
-   * Settle what the last hub left unfinished; nothing is given again. Mail the backend had taken in stays as the ledger
-   * has it (`taken`); mail it was offered is in doubt (`insertion_uncertain`), the rest is discarded unseen (`dropped`).
-   * The inboxes empty. Every open task ends: failed, or interrupted by the user if they chose not to have the work
-   * continued (`abandoned`). One transaction.
+   * Settle what the last hub left unfinished; nothing is given again. Mail the backend took in stays as the ledger has
+   * it (`taken`); offered mail is in doubt, the rest discarded unseen (`dropped`). The inboxes empty, and every open
+   * task ends: failed, or interrupted if the user chose not to continue (`abandoned`).
    */
   restart(abandoned: boolean): { dropped: MailItem[]; taken: MailItem[] } {
     const dropped: MailItem[] = [], taken: MailItem[] = [];
@@ -180,7 +158,7 @@ export class Kernel {
 
   // ---- what a session reports (SessionLedger) ------------------------------------
 
-  /** What the session is given for mail (`message.pre_submit`); a veto refuses the mail (`reject`). */
+  /** What the session is given for mail (`message.pre_submit`); a veto refuses the mail. */
   submission(item: MailItem): ContentBlock[] | Veto {
     const decided = this.hooks.decide("message.pre_submit", { to: item.to, from: item.from, item, prompt: item.prompt ?? [] });
     return isVeto(decided) ? this.reject(item, decided) : decided.prompt;
@@ -193,7 +171,7 @@ export class Kernel {
     this.state.atomic(() => this.takeBack([item]));
   }
 
-  /** Whether input can no longer be given: it was discarded, or the task it opened ended. It leaves the inbox. */
+  /** Whether input can no longer be given (discarded, or its task ended); then it leaves the inbox. */
   settled(item: MailItem): boolean {
     const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
     const state = this.state.ledger.get(item.id)?.state;
@@ -207,9 +185,8 @@ export class Kernel {
   }
 
   /**
-   * Inputs are about to be written to backend session `backendSessionId`, as one prompt (`key`). Recorded first
-   * (`offered`), so that a restart cannot mistake an unanswered one for one never sent; the tasks they bring are
-   * their executor's now (`task.started`).
+   * Inputs are about to be written to a backend session as one prompt (`key`). Recorded first (`offered`), so that a
+   * restart cannot mistake an unanswered one for one never sent; their tasks start.
    */
   given(inputs: { messageId: string; about: About }[], backendSessionId: string, key: string): void {
     this.state.atomic(() => {
@@ -225,7 +202,7 @@ export class Kernel {
     });
   }
 
-  /** The backend answered that it did not take them (-32800): a restart no longer has their insertion in doubt. */
+  /** The backend did not take them (-32800): their insertion is no longer in doubt. */
   declined(messageIds: string[]): void {
     this.state.atomic(() => {
       for (const id of messageIds) {
@@ -236,9 +213,8 @@ export class Kernel {
   }
 
   /**
-   * An input's insertion receipt: it got into the backend's conversation, did not (`not_inserted`), or whether it did
-   * cannot be known (`unknown`). Input that did not get in leaves the inbox: it is never given again. Its task, if its
-   * insertion is in doubt, fails as unconfirmed: the user is to check what became of it.
+   * An input's insertion receipt. Input that did not get in leaves the inbox and is never given again; a task whose
+   * insertion is `unknown` fails as unconfirmed.
    */
   receipt(messageId: string, about: About, outcome: "inserted" | "not_inserted" | "unknown"): void {
     this.state.atomic(() => {
@@ -250,11 +226,9 @@ export class Kernel {
   }
 
   /**
-   * A turn of a session ended. In one transaction: what it inserted leaves the inbox, unprocessed unless the turn
-   * ended normally; and its task ends with it (implicit completion), unless the next turn goes on with it. Ended by
-   * the model (`end_turn`), the task ends with the record of the work on it (`record`) as its result, as
-   * `task.pre_complete` judges it. Ended by the model's limits or refusal, it fails. Failed, it is an error, also if it
-   * never reached the model. Stopped, it was stopped already.
+   * A turn ended: what it inserted leaves the inbox (unprocessed unless it ended normally), and its task ends with it
+   * unless the next turn goes on with it. `end_turn` completes it with `record` as `task.pre_complete` judges; other
+   * stop reasons fail it, a failure is an error, and a stop already ended it.
    */
   turnEnded(report: TurnReport, record: () => string): void {
     const { stopReason, failure } = report;
@@ -276,10 +250,7 @@ export class Kernel {
 
   // ---- the ledger and the inbox ---------------------------------------------------
 
-  /**
-   * The ledger moves one way: a message that reached a state does not go back to an earlier one, and what got into the
-   * conversation is not said afterwards never to have.
-   */
+  /** The ledger moves one way, and what got into the conversation is never said afterwards not to have. */
   mark(messageId: string, state: LedgerState, about?: About, discardReason?: DiscardReason): void {
     const prior = this.state.ledger.get(messageId);
     if (prior && RANK[state] <= RANK[prior.state]) return;
@@ -293,7 +264,6 @@ export class Kernel {
     this.state.afterCommit(() => this.hooks.emit("message.ledger", entry));
   }
 
-  /** Mail that a turn is done with, or that will never be given: it leaves the inbox. */
   private ack(ids: string[]): void {
     const open = ids.filter((id) => this.state.mail.has(id));
     if (open.length) this.state.commit(open.map(ops.ack));
@@ -304,13 +274,13 @@ export class Kernel {
     return !!state && TAKEN_IN.has(state);
   }
 
-  /** Mail leaves the inbox; what the backend was never given, or was given and declined, is discarded unseen. */
+  /** Mail leaves the inbox; what the backend was not given is discarded unseen. */
   private takeBack(mail: MailItem[]): void {
     for (const item of mail) if (!this.takenIn(item.id) && !this.state.ledger.get(item.id)?.offered) this.mark(item.id, "discarded_unseen", aboutOf(item));
     this.ack(mail.map((m) => m.id));
   }
 
-  /** Mail that cannot be delivered is discarded unseen; a task it opened is an error. Returns the veto that refused it. */
+  /** Mail that cannot be delivered is discarded unseen; a task it opened is an error. */
   private reject(item: MailItem, veto: Veto): Veto {
     this.state.atomic(() => {
       this.mark(item.id, "discarded_unseen", aboutOf(item));
@@ -321,7 +291,6 @@ export class Kernel {
     return veto;
   }
 
-  /** A task reaches its end. The user sees it in the session and the task list. */
   private end(task: Task, status: TaskStatus, reason: EndReason, stopper: Principal, result: string): void {
     const ended: Task = { ...task, status, result, ended: { reason, stopper }, updatedAt: now() };
     this.state.commit([ops.putTask(ended)]);
@@ -332,9 +301,7 @@ export class Kernel {
   }
 }
 
-/** Ledger states of mail a backend had taken into its conversation. */
 export const TAKEN_IN = new Set<LedgerState>(["inserted", "inserted_unprocessed"]);
-/** Ledger states of mail that ended without getting into the conversation, or without knowing whether it did. */
 const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
 
 const aboutOf = (item: MailItem): About =>

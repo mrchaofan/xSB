@@ -586,7 +586,7 @@ test("native compaction progress and enriched completion describe one boundary p
   const updates = () => state.store.read(Paths.transcript(B.agentId, B.sessionId)).map(r => r.update);
   const boundaries = () => updates().flatMap(u => u._meta?.[Boundaries.key] ?? []);
   assert.deepEqual(boundaries().map(b => [b.kind, b.handoff]), [["compacted", false]]);
-  assert.equal(session.composer.state().used, 2500, "duplicate completion preserves the new usage");
+  assert.equal(session.feed.controls().used, 2500, "duplicate completion preserves the new usage");
   assert.ok(updates().some(u => u.summary?.[0]?.text === "retained summary"), "the enriched ACP update reaches history");
 
   session.onBackendUpdate({ ...completed, compactionId: "c2" });
@@ -609,8 +609,8 @@ test("native compaction discards pre-compaction usage across idle and restart an
   assert.equal(session.rec.backendSessionId, backendId, "old occupancy cannot renew a compacted backend");
   assert.equal(session.rec.renew, undefined);
   const reopened = new LiveSession(hub, state.sessions.get(session.id)!);
-  assert.equal(reopened.composer.state().used, undefined, "a restart cannot restore the pre-compaction measurement");
-  assert.equal(reopened.composer.state().size, 200000);
+  assert.equal(reopened.feed.controls().used, undefined, "a restart cannot restore the pre-compaction measurement");
+  assert.equal(reopened.feed.controls().size, 200000);
 
   await prompt("third turn");
   session.onBackendUpdate({ sessionUpdate: "usage_update", used: 24000, size: 30000 });

@@ -1,6 +1,5 @@
 /**
- * Where things live. The project directory is the one holding `.xsb2/`. The name is new with the
- * conversation layout: a `.xsb/` of the earlier, role-based layout is another program's data and is never read.
+ * Where things live. The project directory is the one holding `.xsb2/` (an earlier layout's `.xsb/` is never read).
  *
  *   .xsb2/
  *     config.json                      project settings (machine settings: ~/.xsb2_global/config.json)
@@ -24,13 +23,12 @@ import { globalDir, updateJsonFile } from "./config.ts";
 export type PathRef = { base: "project" | "data" | "external"; path: string };
 type ProjectIdentity = { version: 2; id: string; root: string; previousRoots: string[] };
 
-/** The project's own directory. Machine settings stay in `~/.xsb2_global` (config.ts, `globalDir`). */
 export const DIR = ".xsb2";
 
 /** Companion executables live next to the source or bundled module. */
 export const shipped = (name: string): string => fileURLToPath(new URL(`../${name}/`, import.meta.url));
 
-/** Another project's identity is read whatever release wrote it: its id and roots mean the same in each version. */
+/** Another project's identity is read whatever release wrote it: id and roots mean the same in each. */
 const isIdentity = (value: ProjectIdentity): boolean => typeof value.id === "string" && typeof value.root === "string" && path.isAbsolute(value.root) &&
   Array.isArray(value.previousRoots) && value.previousRoots.every(p => typeof p === "string" && path.isAbsolute(p));
 
@@ -38,10 +36,15 @@ function validateIdentity(value: ProjectIdentity): void {
   if (value.version !== 2 || !isIdentity(value)) throw new Error("Invalid project identity");
 }
 
-/** Whether the project at `root` keeps its data in `data`. */
 function dataDirIs(root: string, data: string): boolean {
   try { return path.relative(data, fs.realpathSync.native(path.join(root, DIR))) === ""; }
   catch { return false; }
+}
+
+/** `file` relative to `root`, if it is inside it. */
+function inside(root: string, file: string): string | undefined {
+  const relative = path.relative(root, file);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative) ? relative : undefined;
 }
 
 export function findProject(start = process.cwd()): string | null {
@@ -82,9 +85,8 @@ export class Paths {
   }
 
   /**
-   * Whether this project is a copy of one at `roots` or `siblingRoots`: one that still owns the id in a separate data
-   * directory. The desktop can name another project it is opening (`siblingRoots`): that directory and its on-disk id
-   * are checked even if its own Hub has not yet updated its root.
+   * Whether this project is a copy of one at `roots` or `siblingRoots` that still owns the id in another data directory.
+   * A sibling the desktop is opening is checked even if its own hub has not yet updated its root.
    */
   isCopy(id: string, roots: string[], siblingRoots: string[]): boolean {
     const here = fs.realpathSync.native(this.dir);
@@ -101,34 +103,27 @@ export class Paths {
     });
   }
 
-  private get identityFile(): string {
-    return path.join(this.dir, "project.json");
+  private get identityFile(): string { return path.join(this.dir, "project.json"); }
+  private readIdentity(): Partial<ProjectIdentity> {
+    try { return this.identity ?? JSON.parse(fs.readFileSync(this.identityFile, "utf8")) ?? {}; } catch { return {}; }
   }
-
-  get projectId(): string {
-    try { return this.identity?.id ?? JSON.parse(fs.readFileSync(this.identityFile, "utf8")).id ?? this.project; }
-    catch { return this.project; }
-  }
-  get previousRoots(): string[] {
-    try { return this.identity?.previousRoots ?? JSON.parse(fs.readFileSync(this.identityFile, "utf8")).previousRoots ?? []; }
-    catch { return []; }
-  }
+  get projectId(): string { return this.readIdentity().id ?? this.project; }
+  get previousRoots(): string[] { return this.readIdentity().previousRoots ?? []; }
 
   reference(file: string): PathRef {
     for (const [base, root] of [["data", this.dir], ["project", this.project]] as const) {
-      const relative = path.relative(root, file);
-      if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) return { base, path: relative || "." };
+      const relative = inside(root, file);
+      if (relative !== undefined) return { base, path: relative || "." };
     }
     return { base: "external", path: file };
   }
 
   resolveStored(value: string | PathRef): string {
     if (typeof value === "string") {
-      const here = path.relative(this.project, value);
-      if (here !== ".." && !here.startsWith(".." + path.sep) && !path.isAbsolute(here)) return path.resolve(value);
+      if (inside(this.project, value) !== undefined) return path.resolve(value);
       for (const root of this.previousRoots) {
-        const relative = path.relative(root, value);
-        if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) return path.resolve(this.project, relative);
+        const relative = inside(root, value);
+        if (relative !== undefined) return path.resolve(this.project, relative);
       }
       return path.resolve(this.project, value);
     }
@@ -141,34 +136,18 @@ export class Paths {
     return path.resolve(value.base === "data" ? this.dir : this.project, value.path);
   }
 
-  get config(): string {
-    return path.join(this.dir, "config.json");
-  }
-  get shared(): string {
-    return path.join(this.dir, "shared");
-  }
-  get run(): string {
-    return path.join(this.dir, "run");
-  }
-  /** Who the running hub is. Its word counts only while `hubLock` is held. */
-  get hubInfo(): string {
-    return path.join(this.run, "hub.json");
-  }
+  get config(): string { return path.join(this.dir, "config.json"); }
+  get shared(): string { return path.join(this.dir, "shared"); }
+  get run(): string { return path.join(this.dir, "run"); }
+  /** Who the running hub is; its word counts only while `hubLock` is held. */
+  get hubInfo(): string { return path.join(this.run, "hub.json"); }
   /** Held by the project's hub for as long as its process lives (lock.ts). */
-  get hubLock(): string {
-    return path.join(this.run, "hub.lock");
-  }
-  /** Left by whoever stopped the hub to say: do not pick up what was unfinished (see `stopHub`). */
-  get abandonMark(): string {
-    return path.join(this.run, "abandon");
-  }
-  get hubLog(): string {
-    return path.join(this.run, "hub.log");
-  }
+  get hubLock(): string { return path.join(this.run, "hub.lock"); }
+  /** Left by whoever stopped the hub: do not pick up what was unfinished (`stopHub`). */
+  get abandonMark(): string { return path.join(this.run, "abandon"); }
+  get hubLog(): string { return path.join(this.run, "hub.log"); }
   /** Where the side panel's browser saves downloads. */
-  get downloads(): string {
-    return path.join(this.dir, "downloads");
-  }
+  get downloads(): string { return path.join(this.dir, "downloads"); }
 
   /** Unix socket paths are limited to ~104 bytes; a deep project falls back to the temp dir. */
   socket(name: "acp" | "mcp"): string {
@@ -178,12 +157,8 @@ export class Paths {
     return path.join(os.tmpdir(), `xsb-${tag}-${name}.sock`);
   }
 
-  agentDir(id: string): string {
-    return path.join(this.dir, "agents", id);
-  }
-  instructions(id: string): string {
-    return path.join(this.agentDir(id), "instructions.md");
-  }
+  agentDir(id: string): string { return path.join(this.dir, "agents", id); }
+  instructions(id: string): string { return path.join(this.agentDir(id), "instructions.md"); }
 
   // Store-relative names (the store is rooted at `.xsb2/`).
   static transcript = (agentId: string, sessionId: string): string => `agents/${agentId}/sessions/${sessionId}.jsonl`;

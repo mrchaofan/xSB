@@ -1,10 +1,6 @@
 /**
- * One backend agent process, driven as a plain ACP v2 client over stdio.
- *
- * This is the end of the chain, and the only place where backends differ.
- * All input uses standard `session/prompt`. The pinned official
- * adapters prioritize ordinary input into active work; input callbacks and control commands
- * may defer it. A response acknowledges insertion, independently of execution completion.
+ * One backend agent process, driven as a plain ACP v2 client over stdio: the only place where backends differ. All
+ * input is `session/prompt`, whose response acknowledges insertion, independently of execution.
  */
 import { AIR_COMPATIBILITY } from "./air-compat.ts";
 import { codexQuestionConfig } from "./codex-config.ts";
@@ -32,11 +28,9 @@ export type BackendEvents = {
   log(line: string): void;
   url?(backend: Backend, request: UrlElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse>;
   urlComplete?(backend: Backend, elicitationId: string): void;
-  /** A request was sent to the backend (Requests.forward). */
   requestSent?(conn: Connection, id: number): void;
 };
 
-/** How long a stopped backend may take to exit before it is killed. */
 const STOP_GRACE_MS = 3000;
 
 export class Backend {
@@ -78,13 +72,11 @@ export class Backend {
     this.serve(events);
   }
 
-  /** Start the backend `backendName` for the agent `agentId` and shake hands. */
   static async start(agentId: string, backendName: string, spec: BackendSpec, cwd: string, events: BackendEvents): Promise<Backend> {
     const about = { agent: agentId, backend: backendName, command: spec.command };
     if (!findCommand(spec.command)) throw failure("backend_not_installed", { ...about, hint: INSTALL_HINT[spec.command] });
     const codex = backendName === "codex" || /(^|[/\\])codex-acp(?:\.cmd|\.exe)?$/.test(spec.command);
-    // Let Codex ask blocking questions in its ordinary execution mode as well as Plan mode.
-    // Apply the override only to this agent process. Providers and credentials stay user-configured.
+    // Let Codex ask blocking questions outside Plan mode too, in this process only.
     const env = codex ? { ...process.env, CODEX_CONFIG: codexQuestionConfig(process.env.CODEX_CONFIG) } : process.env;
     const proc = spawn(spec.command, spec.args ?? [], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     const backend = new Backend(agentId, spec.command, proc, events);
@@ -117,7 +109,6 @@ export class Backend {
     return backend;
   }
 
-  /** What the process asks and says, routed to the hub session it concerns. */
   private serve(events: BackendEvents): void {
     const { conn } = this;
     conn.onRequestSent = (id) => events.requestSent?.(conn, id);
@@ -141,7 +132,6 @@ export class Backend {
     });
   }
 
-  /** Route what the process says about one of its sessions to `session`. */
   open(backendSessionId: string, session: LiveSession): void {
     this.sessions.set(backendSessionId, session);
   }
@@ -153,7 +143,7 @@ export class Backend {
     this.sessions.delete(backendSessionId);
   }
 
-  /** What this backend can read of some input: an image it cannot see is named instead, so the model knows one was there. */
+  /** An image the backend cannot see is named instead, so the model knows one was there. */
   private readable(prompt: ContentBlock[]): ContentBlock[] {
     prompt = skillPrompt(prompt, this.caps);
     if (this.caps.image) return prompt;
@@ -162,17 +152,13 @@ export class Backend {
       : block);
   }
 
-  /**
-   * Give the session a user message. Resolves with the id the backend gave it once it is inserted into the
-   * conversation: at once when the agent is idle or steers, later when it holds it. Rejects with -32800
-   * (`RpcError.CANCELLED`) when the work was cancelled before it was inserted.
-   */
+  /** Resolves with the backend's message id once it is inserted; rejects with -32800 when cancelled before that. */
   async prompt(sessionId: string, prompt: ContentBlock[], origin: OriginMeta): Promise<string> {
     const answer = await this.conn.request<PromptResponse>("session/prompt", { sessionId, prompt: this.readable(prompt), ...(origin.messageId ? { idempotencyKey: origin.messageId } : {}), _meta: { [OriginExt.key]: origin } });
     return answer.messageId;
   }
 
-  /** Stop the session's work, as Esc does in Claude Code and Codex; prompts not inserted yet are answered with -32800. */
+  /** As Esc does in Claude Code and Codex; prompts not inserted yet are answered with -32800. */
   cancel(sessionId: string): void {
     this.conn.notify("session/cancel", { sessionId });
   }
@@ -185,7 +171,7 @@ export class Backend {
     else throw RpcError.invalidParams(`cannot stop background work of type "${type}"`);
   }
 
-  /** End the process: asked first, forced after a grace period. Resolves when it has exited. */
+  /** Asked first, forced after a grace period; resolves when it has exited. */
   async stop(): Promise<void> {
     this.conn.close();
     if (this.proc.exitCode === null && this.proc.signalCode === null && !this.proc.killed) {

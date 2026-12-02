@@ -1,10 +1,8 @@
 /**
- * What older releases left, made current. The hub runs it as it starts (`migrateFiles` before it reads the project's
- * identity, `migrateState` once the state is loaded); after that the rest of the hub reads current formats only.
- *
- * Each step tells old data from current by the data itself (a version, a field, a key) and leaves current data alone,
- * so running it again changes nothing. Transcripts are the user's record and are never rewritten: an old record in one
- * is read as a current one (`currentRecord`, which transcript.ts applies to every read).
+ * What older releases left, made current as the hub starts (`migrateFiles` before the project's identity is read,
+ * `migrateState` once the state is loaded); the rest of the hub reads current formats only. Each step tells old data
+ * by the data itself and leaves current data alone, so running it again changes nothing. Transcripts are never
+ * rewritten: an old record is read as a current one (`currentRecord`, applied to every read).
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -22,7 +20,7 @@ import { now } from "./util.ts";
 
 // ---- files: before the project's identity is read ------------------------------------------------------------------
 
-/** The project's identity and the configuration files. A config file that cannot be migrated now is tried next start. */
+/** A config file that cannot be migrated now is tried next start. */
 export function migrateFiles(paths: Paths, store: Store, log: (line: string) => void): void {
   identity(paths, store);
   for (const [name, step] of [["project config", () => projectConfig(paths)], ["machine config", machineConfig]] as const) {
@@ -32,8 +30,7 @@ export function migrateFiles(paths: Paths, store: Store, log: (line: string) => 
 
 /**
  * `project.json` version 2. A project from before it has none: it was where its conversations' workspace was. Version 1
- * was written by releases that took an opened copy for a move: a prior root that still holds the same id makes this a
- * copy, which takes its own id. From version 2 a copy is told when it is opened (`Paths.prepare`).
+ * took an opened copy for a move: a prior root that still holds the same id makes this a copy, with an id of its own.
  */
 function identity(paths: Paths, store: Store): void {
   const file = path.join(paths.dir, "project.json");
@@ -51,10 +48,7 @@ function projectConfig(paths: Paths): void {
   rewrite(paths.config, config => config.version === 1 ? { ...config, version: 2 } : config);
 }
 
-/**
- * The machine's `approvedPlugins`, from before trust.json, become approvals there, in front of its own records so that
- * a later revocation still wins; `toolOutputTokens` limits a budget the hub no longer has.
- */
+/** `approvedPlugins` become trust.json approvals ahead of its records, so a later revocation still wins; `toolOutputTokens` goes. */
 function machineConfig(): void {
   const file = globalConfigPath();
   if (!fs.existsSync(file)) return;
@@ -73,7 +67,7 @@ function machineConfig(): void {
   });
 }
 
-/** Change a JSON file as it is written, only what `change` changes: checking the rest is its readers' business. */
+/** Only what `change` changes: checking the rest is its readers' business. */
 function rewrite(file: string, change: (value: Record<string, any>) => Record<string, any>): void {
   if (!fs.existsSync(file)) return;
   const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -91,11 +85,7 @@ type StoredSession = Omit<SessionRec, "conversed" | "openForms" | "renew" | "mig
   question?: string;
 };
 
-/**
- * Make the state current, rewriting its logs once if anything was old. What projects from before agents could hand
- * each other work kept of that (the workflow's task agents, the tasks agents dispatched, the mail between agents)
- * is left out.
- */
+/** Rewrite the logs once if anything was old. What agents once handed each other (workflow agents, their tasks and mail) goes. */
 export function migrateState(paths: Paths, state: State): void {
   const retired = new Set([...state.agents.values()].filter(a => Object.hasOwn(a, "workflowOwner")).map(a => a.id));
   closeMcpQuestions(state, retired);
@@ -187,10 +177,7 @@ function clearedSinceMigration(transcript: Transcript): boolean {
 
 // ---- transcripts: as they are read ---------------------------------------------------------------------------------
 
-/**
- * A transcript record as current ones are. An input from before turns were recorded opened a turn of its own unless
- * it was steered into a running one: its message stands for that turn.
- */
+/** An input from before turns were recorded opened its own turn unless steered into one: its message stands for that turn. */
 export function currentRecord<R extends { update: any }>(record: R): R {
   const { update } = record;
   if (update?.sessionUpdate !== "user_message_chunk") return record;
@@ -199,10 +186,7 @@ export function currentRecord<R extends { update: any }>(record: R): R {
   return { ...record, update: { ...update, _meta: { ...update._meta, [OriginExt.key]: { kind: "user", ...origin, turnId: String(update.messageId) } } } };
 }
 
-/**
- * Who said an input of a transcript, if not the user: before all input was the user's, agents and xsb wrote into
- * conversations. Clients still show such records as they are; the model is told whose they were.
- */
+/** Who said a transcript input, if not the user: agents and xsb once wrote into conversations. The model is told whose. */
 export function legacySender(origin: OriginMeta): string | undefined {
   if (origin.kind === "user") return;
   const who = origin.kind === "agent" ? origin.agentId : "xsb";

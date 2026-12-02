@@ -1,9 +1,4 @@
-/**
- * The hub as an ACP v2 agent: what an editor, the CLI or the desktop app talks to.
- *
- * Each new ACP session starts an independent main conversation. Extensions expose
- * the conversations, their history and tasks, and the installed backends.
- */
+/** The hub as an ACP v2 agent to editors, the CLI and the desktop app. Each new ACP session starts a main conversation. */
 import { ConversationArchive, SessionControls, ToolServers, Agents, Backends, History, Boundaries, LanguageExt, MessageDelivery, Ledger, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, userVisibleUpdate } from "@xsb/protocol";
 import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xsb/protocol";
 import { describeBackends } from "./config.ts";
@@ -13,7 +8,6 @@ import type { LiveSession } from "./session.ts";
 import { historyPage, historyImage, historyFiles } from "./history.ts";
 import { newId, VERSION } from "./util.ts";
 
-/** One connected ACP client, as the hub sees it. */
 export class Client {
   readonly conn: Connection;
   /** Opted in to hub-wide events and to permission requests of unattended sessions. */
@@ -66,8 +60,6 @@ export class Client {
     });
     conn.onRequest("authenticate", () => ({}));
 
-    // ---- sessions (standard) ----------------------------------------------
-
     conn.onRequest("session/new", async (p) => {
       const session = hub.createConversation(p._meta?.[Agents.backendKey], p.title, Array.isArray(p.mcpServers) ? p.mcpServers : []);
       this.attach(session);
@@ -84,7 +76,7 @@ export class Client {
           if (view) conn.notify("session/update", { sessionId: session.id, update: view });
         }
       }
-      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.background.list } });
+      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.feed.state, background: session.background.list } });
       this.attach(session);
       return { ...setup(session), _meta: sessionMeta(session) };
     });
@@ -92,8 +84,7 @@ export class Client {
     conn.onRequest(History.page, (p) => {
       const session = hub.session(p.sessionId);
       if (p.before !== undefined && (!Number.isSafeInteger(p.before) || p.before < 0)) throw RpcError.invalidParams("invalid history cursor");
-      // Subscribe at the end of the log without reading it. Later pages stop at this same
-      // offset, so records arriving after attachment appear exactly once as live updates.
+      // Subscribe at the end of the log without reading it: later pages stop at this offset, so later records arrive once, live.
       const page = p.attachOnly === true && p.before === undefined
         ? { updates: [], cursor: session.transcript.bytes || null, deferred: true }
         : historyPage(session.transcript, session.id, p.before, 10);
@@ -113,22 +104,17 @@ export class Client {
     });
 
     conn.onRequest("session/list", () => {
-      const sessions = [...hub.live.values()]
-        .filter((s) => hub.state.agents.has(s.agentId) && hub.agent(s.agentId).conversation)
-        .filter((s) => !hub.agent(s.agentId).deleted && !hub.agent(s.agentId).archivedAt)
-        .map((s) => ({
-          sessionId: s.id,
-          cwd: hub.agent(s.agentId).workspace,
-          title: s.rec.title ?? s.agentId,
-          updatedAt: s.rec.updatedAt,
-          _meta: sessionMeta(s),
-        }));
+      const sessions = [...hub.live.values()].flatMap((s) => {
+        const agent = hub.state.agents.get(s.agentId);
+        if (!agent?.conversation || agent.deleted || agent.archivedAt) return [];
+        return [{ sessionId: s.id, cwd: agent.workspace, title: s.rec.title ?? s.agentId, updatedAt: s.rec.updatedAt, _meta: sessionMeta(s) }];
+      });
       return { sessions };
     });
 
     conn.onRequest("session/close", (p) => {
       const session = hub.session(p.sessionId);
-      // Closing detaches this client. The session belongs to the agent and lives on.
+      // Closing detaches this client; the session lives on.
       session.clients.delete(this);
       this.attached.delete(session);
       hub.requests.detach(session, this);
@@ -139,11 +125,12 @@ export class Client {
       const session = this.own(p.sessionId);
       if (!Array.isArray(p.prompt)) throw RpcError.invalidParams("prompt must be an array of content blocks");
       if (!p.prompt.length) throw RpcError.invalidParams("prompt must not be empty");
-      // Answered once it is in the conversation; the user's word never waits behind work (delivery.ts, `fromUser`).
-      const origin = userOrigin(p);
-      origin.messageId ??= newId("m");
+      // Answered once it is in the conversation (delivery.ts, `fromUser`). A client may name the message to recognise its echo.
+      const named = p._meta?.[OriginExt.key]?.messageId;
+      const messageId: string = typeof named === "string" ? named : newId("m");
+      const origin: OriginMeta = { kind: "user", messageId };
       // The same message sent again (its answer was lost): no second copy.
-      if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
+      if (hub.delivery.known(messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
       session.prompted(p.prompt);
       return hub.requests.forward(this, ctx.id, ctx.signal, () => hub.delivery.fromUser(session, p.prompt, origin, this));
     });
@@ -174,7 +161,7 @@ export class Client {
       const session = this.own(p.sessionId);
       // Its settings are the backend session's: a new conversation opens one here, given nothing yet (`backendFresh`).
       if (p.discover === true) await hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.ensure());
-      return session.composer.state();
+      return session.feed.controls();
     });
 
     // The user stops one background item; the turn and the rest of the list are untouched.
@@ -188,8 +175,6 @@ export class Client {
       const session = this.own(p.sessionId);
       return hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.setConfig(p));
     });
-
-    // ---- agents ------------------------------------------------------------
 
     conn.onRequest(Agents.list, (p) => {
       const blocked = hub.archive.blockedAgents();
@@ -232,15 +217,9 @@ export class Client {
     });
     conn.onRequest(Agents.purge, () => hub.purgeDeleted());
 
-    // ---- backends and tasks ---------------------------------------
-
     conn.onRequest(Backends.list, () => ({ backends: describeBackends() }));
     conn.onRequest(Tasks.list, (p) => ({
-      tasks: [...hub.state.tasks.values()].filter(
-        (t) =>
-          (!p.agentId || t.to.agentId === p.agentId) &&
-          (!p.status || t.status === p.status),
-      ),
+      tasks: [...hub.state.tasks.values()].filter((t) => (!p.agentId || t.to.agentId === p.agentId) && (!p.status || t.status === p.status)),
     }));
     // Only a client reaches this, on the user's word: the user may stop any task.
     conn.onRequest(Tasks.cancel, (p) => {
@@ -253,24 +232,18 @@ export class Client {
   }
 
   private attach(session: LiveSession): void {
-    const alreadyAttached = this.attached.has(session);
     session.clients.add(this);
+    if (this.attached.has(session)) return;
     this.attached.add(session);
-    if (!alreadyAttached) this.hub.requests.attach(session, this);
+    this.hub.requests.attach(session, this);
   }
 
   /** A session this client may drive. Attaching is implicit: the hub is local and single-user. */
   private own(sessionId: string): LiveSession {
     const session = this.hub.session(sessionId);
-    if (!this.attached.has(session)) this.attach(session);
+    this.attach(session);
     return session;
   }
-}
-
-/** Input from a client is the user's; the client may name the message to recognise it when it is echoed. */
-function userOrigin(params: any): OriginMeta {
-  const { messageId } = params._meta?.[OriginExt.key] ?? {};
-  return { kind: "user", ...(typeof messageId === "string" ? { messageId } : {}) };
 }
 
 function setup(session: LiveSession): Record<string, unknown> {

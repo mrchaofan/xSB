@@ -6,10 +6,7 @@ import { errorMessage } from "@xsb/protocol";
 import type { ContentBlock } from "@xsb/protocol";
 import { Paths } from "./paths.ts";
 
-/**
- * The backend refused the context as too long. Claude says "Prompt is too long"; Codex marks it
- * `codexErrorInfo: "contextWindowExceeded"` and says it "ran out of room in the model's context window".
- */
+/** The backend refused the context as too long, in Claude's or Codex's words. */
 export function contextOverflow(error: unknown): boolean {
   const data = (error as { data?: { errorKind?: string; codexErrorInfo?: unknown } } | null)?.data;
   return data?.errorKind === "context_length_exceeded" || data?.errorKind === "prompt_too_long" || data?.codexErrorInfo === "contextWindowExceeded" ||
@@ -26,8 +23,7 @@ export function contentTokens(content: ContentBlock[]): number {
 export function contextRef(paths: Paths, agentId: string, value: string) {
   const ref = createHash("sha256").update(value).digest("hex");
   const relativeFile = Paths.contextFile(agentId, ref);
-  const file = path.join(paths.project, relativeFile);
-  const dir = path.dirname(file);
+  const file = path.join(paths.project, relativeFile), dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   if (fs.existsSync(file)) return { ref, file, relativeFile };
   const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;

@@ -1,12 +1,11 @@
 /**
  * The hub's configuration files, one schema each, read tolerantly and written strictly:
  *
- *   ~/.xsb2_global/config.json   this machine: its backends and their limits, plugins turned off, consultation default
+ *   ~/.xsb2_global/config.json   this machine: backends and their limits, plugins turned off, consultation default
  *   ~/.xsb2_global/trust.json    project plugins this machine approved (plugins.ts)
- *   <project>/.xsb2/config.json  this project: its language, auto-archive, plugins turned off, consultation override
+ *   <project>/.xsb2/config.json  this project: language, auto-archive, plugins turned off, consultation override
  *
- * xsb starts backends; it does not install them, sign them in, or decide what they may do. Credentials and permission
- * modes are each backend's own settings, and a backend process simply inherits the hub's environment.
+ * xsb starts backends; it does not install them, sign them in, or decide what they may do.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -17,44 +16,36 @@ import { atomicWrite, ensureDirectory } from "@xsb/store";
 import { lockFile } from "./lock.ts";
 import type { Paths } from "./paths.ts";
 
-/**
- * A backend is a command that speaks ACP on stdio. That is the whole contract: the hub runs an agent's official ACP
- * entry point and a wrapper written for an agent without one (@xsb/adapter) through the same code.
- */
+/** A command that speaks ACP on stdio: an agent's official entry point and an @xsb/adapter wrapper alike. */
 export type BackendSpec = {
   /** Preserve AIR-only suggestions of released Codex adapters; false disables the compatibility handshake. */
   airCompatibility?: boolean;
-  /** Executable, looked up on PATH unless it is a path. */
+  /** Looked up on PATH unless it is a path. */
   command: string;
   args?: string[];
 };
 
-/**
- * The official ACP entry point of each agent that serves ACP v2 (the hub speaks nothing older). Gemini CLI and Grok
- * serve ACP v1 only. `backends` in the global config replaces entries by name or adds others, which must serve v2.
- */
+/** Official entry points that serve ACP v2 (Gemini CLI and Grok serve only v1). The global `backends` replaces or adds by name. */
 const BUILTIN_BACKENDS: Record<string, BackendSpec> = {
   claude: { command: "claude-agent-acp" },
   codex: { command: "codex-acp" },
 };
 
-/** How to get a built-in backend, for the error message only. */
+/** For the error message only. */
 export const INSTALL_HINT: Record<string, string> = {
   "claude-agent-acp": "npm i -g @agentclientprotocol/claude-agent-acp",
   "codex-acp": "npm i -g @agentclientprotocol/codex-acp",
 };
 
-/** Agents whose spec names no backend get this one. */
 export const DEFAULT_BACKEND = "claude";
 
 /**
- * Context limits, per backend on this machine (`backendLimits.<backend>`): xSB has no per-project or
- * per-conversation ones. Each has a default and the range a client may set (whole numbers).
+ * Context limits per backend on this machine (`backendLimits.<backend>`), each a default and a whole-number range.
  *
- *   sessionTokens            a cap the user sets on where a conversation goes on in a new backend session; by default
- *                            none: it renews at 80% of the window its backend reports (budget.ts, `limit`)
- *   promptTokens             the hub's estimated budget for standing instructions, input and handoff together
- *   contextReserveTokens     headroom kept within it for output, backend additions and estimation error
+ *   sessionTokens            a user cap on where a conversation goes on in a new backend session; by default none:
+ *                            it renews at 80% of the window its backend reports (budget.ts)
+ *   promptTokens             the estimated budget for standing instructions, input and handoff together
+ *   contextReserveTokens     headroom within it for output, backend additions and estimation error
  *   contextRecoveryAttempts  safe retries of a context refusal with no observed execution, per input; 0 disables
  */
 export const BACKEND_LIMITS = {
@@ -69,21 +60,19 @@ type PluginSettings = Record<string, { enabled?: boolean }>;
 
 type GlobalConfig = {
   version: 1;
-  /** Invite user input at consequential decisions in complex work. Defaults to false. */
   consultUser?: boolean;
   backends?: Record<string, BackendSpec>;
   backendLimits?: Record<string, Partial<BackendLimits>>;
-  /** Plugins turned off on this machine (plugins.ts). */
   plugins?: PluginSettings;
 };
 
 type ProjectConfig = {
   version: 2;
-  /** Set once from the first client that says which language its user reads (`LanguageExt`); the user's to edit. */
+  /** Set once from the first client that says which language its user reads; the user's to edit. */
   language?: Language;
-  /** Archive main conversations after seven days without messages. Enabled by default. */
+  /** Archive main conversations after seven days without messages; on by default. */
   autoArchive?: boolean;
-  /** Overrides the machine preference; absence inherits it. */
+  /** Absence inherits the machine's preference. */
   consultUser?: boolean;
   plugins?: PluginSettings;
 };
@@ -93,10 +82,7 @@ type Trust = { version: 1; approvals: PluginApproval[] };
 
 // ---- files -------------------------------------------------------------------
 
-/**
- * The machine's own folder in the user's home. Its name is not the project folder's (`.xsb2`, paths.ts): a workspace
- * may be the home folder itself, and the two must not be one folder. Nor is it the earlier layout's `.xsb`.
- */
+/** Not the project folder's name (`.xsb2`): a workspace may be the home folder itself. */
 export const GLOBAL_DIR = ".xsb2_global";
 export const globalDir = (): string => {
   const override = process.env.XSB_HOME;
@@ -120,15 +106,10 @@ export function updateJsonFile<T>(file: string, read: () => T, change: (value: T
   } finally { release(); }
 }
 
-/** A config file's object; missing is `fallback`. Throws `invalid_json` when it is not a JSON object. */
 function readJson(file: string, fallback: object): Record<string, any> {
   if (!fs.existsSync(file)) return { ...fallback };
   let value: unknown;
-  try {
-    value = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (e) {
-    throw failure("invalid_json", { file, detail: (e as Error).message });
-  }
+  try { value = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { throw failure("invalid_json", { file, detail: (e as Error).message }); }
   if (!object(value)) throw failure("invalid_json", { file, detail: "not a JSON object" });
   return value;
 }
@@ -149,7 +130,7 @@ const isBackendSpec = (value: unknown): value is BackendSpec => object(value) &&
   (value.airCompatibility === undefined || typeof value.airCompatibility === "boolean") &&
   (value.args === undefined || Array.isArray(value.args) && value.args.every((arg: unknown) => typeof arg === "string"));
 
-const consultUser: Check = (value, problem) => typeof value === "boolean" ? value : problem("Invalid consultation preference");
+const bool = (message: string): Check => (value, problem) => typeof value === "boolean" ? value : problem(message);
 const plugins: Check = (value) => {
   if (!object(value) || Object.values(value).some((v) => !object(v) || v.enabled !== undefined && typeof v.enabled !== "boolean")) throw new Error("Invalid plugin setting");
   return value;
@@ -159,7 +140,7 @@ const MACHINE: Schema = {
   versions: [1],
   initial: { version: 1 },
   fields: {
-    consultUser,
+    consultUser: bool("Invalid consultation preference"),
     plugins,
     backends: (value, problem) => object(value)
       ? Object.fromEntries(Object.entries(value).filter(([name, spec]) => isBackendSpec(spec) || problem(`Backend ${name}: invalid command or arguments`)))
@@ -188,10 +169,10 @@ const PROJECT: Schema = {
   versions: [2],
   initial: { version: 2 },
   fields: {
-    consultUser,
+    consultUser: bool("Invalid consultation preference"),
     plugins,
     language: (value, problem) => LANGUAGES.includes(value) ? value : problem("Invalid project language"),
-    autoArchive: (value, problem) => typeof value === "boolean" ? value : problem("Invalid auto-archive preference"),
+    autoArchive: bool("Invalid auto-archive preference"),
   },
 };
 
@@ -228,10 +209,7 @@ function validate(schema: Schema, value: Record<string, any>): void {
 
 const lastRead = new Map<string, Record<string, any>>();
 
-/**
- * A config for reading: what is invalid in it is left out and reported. A file that cannot be read at all is its
- * last valid content (`available`) or, failing that, empty: a broken file sets nothing and stops nothing.
- */
+/** A file that cannot be read at all is its last valid content (`available`) or empty: it sets nothing and stops nothing. */
 function readConfig<T>(schema: Schema, file: string): { config: T; available: boolean; issues: string[] } {
   try {
     const { config, issues } = clean(schema, readJson(file, schema.initial));
@@ -246,10 +224,7 @@ function readConfig<T>(schema: Schema, file: string): { config: T; available: bo
   }
 }
 
-/**
- * Change a config: read as written, change, refuse anything the schema does not take, write atomically. A file that
- * cannot be read is refused, not overwritten: what the user wrote in it is theirs, and an empty stand-in would wipe it.
- */
+/** A file that cannot be read is refused, not overwritten: what the user wrote in it is theirs. */
 function writeConfig<T>(schema: Schema, file: string, change: (config: T) => T): T {
   return updateJsonFile(file, () => readJson(file, schema.initial) as T, change, (value) => validate(schema, value as Record<string, any>));
 }
@@ -260,8 +235,9 @@ export const updateGlobalConfig = (change: (config: GlobalConfig) => GlobalConfi
 export const projectConfig = (paths: Paths): ProjectConfig => readConfig<ProjectConfig>(PROJECT, paths.config).config;
 export const updateProjectConfig = (paths: Paths, change: (config: ProjectConfig) => ProjectConfig): ProjectConfig =>
   writeConfig(PROJECT, paths.config, change);
+export const updateTrust = (change: (trust: Trust) => Trust): Trust => writeConfig(TRUST, trustPath(), change);
 
-/** Make a directory a project. Returns whether that also created the machine's config. */
+/** Make a directory a project; whether that also created the machine's config. */
 export function initProject(paths: Paths): boolean {
   if (path.resolve(paths.dir) === globalDir()) throw new Error("The global configuration directory must differ from the project data directory");
   fs.mkdirSync(paths.shared, { recursive: true });
@@ -280,7 +256,6 @@ export function initProject(paths: Paths): boolean {
 
 // ---- settings ------------------------------------------------------------------
 
-/** The project's working language, if a client or the user has set one. */
 export const projectLanguage = (paths: Paths): Language | undefined => projectConfig(paths).language;
 
 export function setProjectLanguage(paths: Paths, language: unknown): Language {
@@ -295,7 +270,6 @@ export function adoptProjectLanguage(paths: Paths, language: unknown): void {
   updateProjectConfig(paths, (config) => config.language ? config : { ...config, language: language as Language });
 }
 
-/** Model behavior belongs in durable Hub configuration, shared by every client and backend. */
 export function consultationSettings(paths?: Paths): { global: boolean; project: boolean | null; effective: boolean } {
   const global = globalConfiguration().config.consultUser === true;
   const project = paths ? projectConfig(paths).consultUser ?? null : null;
@@ -308,21 +282,17 @@ export function setConsultation(scope: "global" | "project", value: unknown, pat
   if (scope === "global") updateGlobalConfig((config) => ({ ...config, consultUser: value as boolean }));
   else {
     if (!paths) throw new Error("No workspace is open");
-    updateProjectConfig(paths, (config) => {
-      const { consultUser: _previous, ...rest } = config;
-      return value === null ? rest : { ...rest, consultUser: value as boolean };
-    });
+    updateProjectConfig(paths, ({ consultUser: _previous, ...rest }) => value === null ? rest : { ...rest, consultUser: value as boolean });
   }
   return consultationSettings(paths);
 }
 
-/** Every limit of a backend, from one read of the machine's config. */
 export function backendLimits(backend: string): BackendLimits {
   const set = globalConfiguration().config.backendLimits?.[backend];
   return Object.fromEntries(Object.entries(BACKEND_LIMITS).map(([name, range]) => [name, set?.[name as keyof BackendLimits] ?? range.default])) as BackendLimits;
 }
 
-/** The limits as a client shows them: each with its range, default and what this machine sets. */
+/** Each limit with its range, default and what this machine sets. */
 export function limitSettings() {
   const { config, issues } = globalConfiguration();
   return {
@@ -332,7 +302,7 @@ export function limitSettings() {
   };
 }
 
-/** Set a backend's context limit. A null value goes back to the default. */
+/** A null value goes back to the default. */
 export function setLimit(backend: string | null, name: string, value: unknown): ReturnType<typeof limitSettings> {
   const table: Record<string, Range> = BACKEND_LIMITS;
   if (!backend || !Object.hasOwn(table, name)) throw new Error(`unknown limit ${name}`);
@@ -347,62 +317,45 @@ export function setLimit(backend: string | null, name: string, value: unknown): 
 
 // ---- backends ------------------------------------------------------------------
 
-/** The backends of this machine. Read on every use, so an edit needs no hub restart. */
+/** Read on every use, so an edit needs no hub restart. A relative command path is relative to the machine's folder. */
 export function backends(): Record<string, BackendSpec> {
   const table = { ...BUILTIN_BACKENDS, ...globalConfiguration().config.backends };
   return Object.fromEntries(Object.entries(table).map(([name, spec]) => [name, { ...spec, command: !path.isAbsolute(spec.command) && /[\\/]/.test(spec.command) ? path.resolve(globalDir(), spec.command) : spec.command }]));
 }
 
-/** How to start the backend `name` for the agent `agent`. Throws `backend_unknown`. */
 export function backendSpec(name: string, agent: string): BackendSpec {
   const table = backends();
   if (!Object.hasOwn(table, name)) throw failure("backend_unknown", { agent, backend: name, known: Object.keys(table), config: globalConfigPath() });
   return table[name];
 }
 
-/**
- * The backends as a client is told of them: each with whether its command is found on `searchPath`, the PATH the hub
- * starts them with (this process's unless given).
- */
+/** `searchPath`: the PATH the hub starts backends with, this process's unless given. */
 export function describeBackends(searchPath?: string): BackendInfo[] {
-  return Object.entries(backends()).map(([name, spec]) => ({
-    name,
-    command: spec.command,
-    args: spec.args ?? [],
-    installed: findCommand(spec.command, searchPath) !== null,
-    installHint: INSTALL_HINT[spec.command],
-  }));
+  return Object.entries(backends()).map(([name, { command, args = [] }]) =>
+    ({ name, command, args, installed: findCommand(command, searchPath) !== null, installHint: INSTALL_HINT[command] }));
 }
 
-/** Absolute path of a command on `searchPath` (the process's PATH unless given), or null when it is not installed. */
+/** Absolute path of a command on `searchPath`, or null when it is not installed. */
 export function findCommand(command: string, searchPath = process.env.PATH ?? ""): string | null {
   const runnable = (file: string): boolean => {
-    try {
-      fs.accessSync(file, fs.constants.X_OK);
-      return fs.statSync(file).isFile();
-    } catch {
-      return false;
-    }
+    try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
   };
   if (/[\\/]/.test(command)) return runnable(command) ? path.resolve(command) : null;
   const exts = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
   for (const dir of searchPath.split(path.delimiter)) {
-    for (const ext of exts) {
-      const file = path.join(dir, command + ext);
-      if (dir && runnable(file)) return file;
-    }
+    for (const ext of exts) if (dir && runnable(path.join(dir, command + ext))) return path.join(dir, command + ext);
   }
   return null;
 }
 
 // ---- plugin trust --------------------------------------------------------------
 
-/** What trust.json records. One that cannot be read approves nothing: no earlier copy of it stands in. */
+/** An unreadable trust.json approves nothing: no earlier copy of it stands in. */
 export function pluginApprovals(): PluginApproval[] {
   try { return clean(TRUST, readJson(trustPath(), TRUST.initial)).config.approvals ?? []; } catch { return []; }
 }
 
-/** Fingerprints approved now: trust.json's approvals and revocations in order. */
+/** trust.json's approvals and revocations, in order. */
 export function approvedFingerprints(): Set<string> {
   const approved = new Set<string>();
   for (const record of pluginApprovals()) {
@@ -412,7 +365,6 @@ export function approvedFingerprints(): Set<string> {
   return approved;
 }
 
-export const updateTrust = (change: (trust: Trust) => Trust): Trust => writeConfig(TRUST, trustPath(), change);
 const recordTrust = (approval: PluginApproval): void => void updateTrust((trust) =>
   ({ ...trust, approvals: [...(trust.approvals ?? []).filter((a) => a.fingerprint !== approval.fingerprint), approval] }));
 export const recordPluginApproval = (project: string, plugin: string, fingerprint: string): void =>

@@ -1,7 +1,6 @@
 /**
- * The sessions' points: their lifecycle (immutable `LifecycleEvent`s) and their backends' ACP traffic. Observations
- * are nonblocking; causality never grants execution authority. With the kernel's points they make `HubHooks`: one
- * engine, one audit (docs/HUB-LIFECYCLE-HOOKS.md).
+ * The sessions' hook points: their lifecycle (immutable `LifecycleEvent`s) and their backends' ACP traffic.
+ * Observations never grant execution authority. With the kernel's points they make `HubHooks` (docs/HUB-LIFECYCLE-HOOKS.md).
  */
 import type { BackendRun, ExecutionSource, SessionUpdate, StopReason } from "@xsb/protocol";
 import type { Hooks } from "./hooks.ts";
@@ -22,25 +21,24 @@ export type SessionObserve = Record<LifecyclePoint, LifecycleEvent> & {
   /** Also emitted when an insertion receipt claims an already-running, unowned execution. */
   "acp.run_started": At & { run: BackendRun };
   "acp.run_ended": At & { run: BackendRun; stopReason: StopReason; origin?: unknown };
-  /** What the session's tool context says may have changed: its current turn, or whether that turn accepts tools. */
+  /** The session's current turn, or whether it accepts tools, may have changed. */
   "acp.turn_changed": At;
   /** The backend session was replaced, or cleared: what the model held is gone. */
   "acp.session_renewed": At;
 };
 
-/** Every point of the hub: the kernel's and the sessions'. */
 export type HubHooks = Hooks<KernelDecide & SessionDecide, KernelObserve & SessionObserve>;
 
 function freeze<T>(value: T): T {
   if (value && typeof value === "object") { for (const item of Object.values(value)) freeze(item); Object.freeze(value); }
   return value;
 }
+
 export class Lifecycle {
   private hooks: HubHooks;
   constructor(hooks: HubHooks) { this.hooks = hooks; }
   emit(point: LifecyclePoint, source: ExecutionSource, data: Record<string, unknown> = {}): void {
-    const event = freeze(structuredClone({ eventId: newId("evt"), ts: now(), source, data }));
-    this.hooks.emit(point, event);
+    this.hooks.emit(point, freeze(structuredClone({ eventId: newId("evt"), ts: now(), source, data })));
   }
   step(source: ExecutionSource, stepId: string, data: Record<string, unknown> = {}): { source: ExecutionSource; end(data?: Record<string, unknown>): void } {
     const captured = freeze(structuredClone({ ...source, stepId }));

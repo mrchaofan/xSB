@@ -89,8 +89,8 @@ test("session URL survives foreground idle and standard suggestions override AIR
   await until(() => !session.current && !!shown);
   assert.equal(shown.sessionId, session.id);
   assert.equal(shown.mode, "url");
-  await until(() => session.composer.state().suggestions.length > 0);
-  assert.equal(session.composer.state().suggestions[0].prompt[0].text, "Standard suggestion");
+  await until(() => session.feed.controls().suggestions.length > 0);
+  assert.equal(session.feed.controls().suggestions[0].prompt[0].text, "Standard suggestion");
   const payload = JSON.parse(updates.find(u => u.sessionUpdate === "agent_message_chunk").content.text);
   assert.equal(payload.blocks[0].type, "skill");
   assert.equal(typeof payload.idempotencyKey, "string", "standard prompt uses a stable Hub message identity");

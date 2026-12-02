@@ -328,7 +328,7 @@ test("background work asks for permission after its turn ended, outside any turn
   answer({ outcome: { outcome: "selected", optionId: "yes" } });
   await until(() => toolText(updates, "bg perm:"));
   assert.equal(toolText(updates, "bg perm:"), "bg perm: selected yes");
-  await until(() => !session.composer.state().background?.length);
+  await until(() => !session.feed.controls().background?.length);
   assert.equal(session.current, undefined, "answering does not start or claim a turn");
   assert.equal(session.toolContext().turns.length, 1);
 });
@@ -369,37 +369,37 @@ test("a background request ends with the backend binding that asked", async t =>
 test("the user stops one listed background item through the backend's tool_call/cancel", async t => {
   const { client, session, updates, send } = await setup(t);
   await send("!bgtool 100000 none\n!bgtool 100000 none");
-  await until(() => !session.busy && session.composer.state().background?.length === 2);
-  const [first, second] = session.composer.state().background!;
+  await until(() => !session.busy && session.feed.controls().background?.length === 2);
+  const [first, second] = session.feed.controls().background!;
   assert.equal(first.type, "tool_call");
   assert.equal(first.title, "Background build");
   assert.equal(first.cancellable, true);
   assert.ok(Date.parse(first.since!) <= Date.now());
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
-  await until(() => session.composer.state().background?.length === 1);
-  assert.equal(session.composer.state().background![0].id, second.id, "the rest of the list keeps running");
+  await until(() => session.feed.controls().background?.length === 1);
+  assert.equal(session.feed.controls().background![0].id, second.id, "the rest of the list keeps running");
   assert.ok(updates.some(u => u.sessionUpdate === "tool_call_update" && u.toolCallId === first.id && u.status === "cancelled"));
   // Stopping again what has ended is no error: there is nothing left to stop.
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: first.type, id: first.id });
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: second.type, id: second.id });
-  await until(() => !session.composer.state().background?.length);
+  await until(() => !session.feed.controls().background?.length);
 });
 
 test("background work that ended without the backend saying so leaves the list when the user stops it", async t => {
   const { client, session, send } = await setup(t);
   await send("!bgtool 50 silent");
-  await until(() => !session.busy && session.composer.state().background?.length === 1);
-  const [item] = session.composer.state().background!;
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
+  const [item] = session.feed.controls().background!;
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(session.composer.state().background?.length, 1, "the backend never reported its end");
+  assert.equal(session.feed.controls().background?.length, 1, "the backend never reported its end");
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
-  assert.deepEqual(session.composer.state().background, [], "the backend no longer runs it: it is over");
+  assert.deepEqual(session.feed.controls().background, [], "the backend no longer runs it: it is over");
 });
 
 test("a user stop leaves the backend's background work running and stoppable", async t => {
   const { client, session, send } = await setup(t);
   await send("!bgtool 100000 none");
-  await until(() => !session.busy && session.composer.state().background?.length === 1);
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
   const backend = session.binding.backend;
   const stopped = send("!sleep 5000");
   await until(() => session.busy);
@@ -407,17 +407,17 @@ test("a user stop leaves the backend's background work running and stoppable", a
   await stopped;
   await until(() => !session.busy);
   assert.equal(session.binding.backend, backend, "the stop kept the backend process");
-  const [item] = session.composer.state().background!;
+  const [item] = session.feed.controls().background!;
   assert.equal(item?.cancellable, true, "its background work goes on, and can still be stopped alone");
   await client.request(SessionControls.cancelBackground, { sessionId: session.id, type: item.type, id: item.id });
-  await until(() => !session.composer.state().background?.length);
+  await until(() => !session.feed.controls().background?.length);
 });
 
 test("background work leaves the list when the Hub closes the backend that ran it", async t => {
   const { session, send } = await setup(t);
   await send("!bgtool 100000 none");
-  await until(() => !session.busy && session.composer.state().background?.length === 1);
+  await until(() => !session.busy && session.feed.controls().background?.length === 1);
   session.clear();
   assert.equal(session.binding.backend, undefined, "clearing context closed the backend");
-  assert.deepEqual(session.composer.state().background, [], "nothing unreachable stays listed as stoppable");
+  assert.deepEqual(session.feed.controls().background, [], "nothing unreachable stays listed as stoppable");
 });

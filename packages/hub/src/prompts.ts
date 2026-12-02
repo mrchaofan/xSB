@@ -1,16 +1,11 @@
-/**
- * Host instructions shared by all conversations, and what xsb tells a backend session of its own accord.
- */
+/** Host instructions shared by all conversations, and what xsb tells a backend session of its own accord. */
 import type { Language } from "@xsb/protocol";
 import type { PastTurn } from "./transcript.ts";
 
 /** Where an MCP server of a session comes from, besides the hub's own (Hub.toolServers). */
 export type ToolOrigin = "app" | "plugin" | "client";
 
-/**
- * Rules for all conversations. Each says why: a model that knows the reason applies a rule to cases it
- * does not name.
- */
+/** Rules for all conversations. Each says why: a model that knows the reason applies a rule to cases it does not name. */
 const WORKING_RULES = `
 
 # How you work
@@ -20,13 +15,29 @@ const WORKING_RULES = `
 - Link the working files you deliver using Markdown. Leave internal task IDs out of user-facing prose.
 - You run inside xSB. Its source code and documentation are at https://github.com/mrchaofan/xSB: consult them to troubleshoot xSB itself or to answer questions about how xSB works.`;
 
-/** Enforced lifecycle contract; keep aligned with docs/TURN-LIFECYCLE.md and the runtime regression tests. */
+/** The model's summary of docs/TURN-LIFECYCLE.md; keep it aligned with that contract and its runtime tests. */
 export const TASK_LIFECYCLE_RULES = `
-Archiving preserves the conversation and its history. Active work and pending user requests keep the conversation visible. A new user message restores its archived conversation.
-Native compaction keeps the current backend session and replaces earlier detail with a summary. Context excerpts and migration notices name a workspace file. Use your native file tools to look up missing details. Past turns in a handoff are quoted history.
-Storage failure invalidates execution: do not initiate more effects or blindly repeat inputs with uncertain outcomes; xSB must restart and recover its durable state. Task settlement and mail consumption commit together. User stops durably revoke the session's accepted work before backend cancellation. Other conversations continue. Queued input withdrawn by a stop does not return after restart. Clearing context preserves the user's transcript but atomically changes the model's context boundary. Project relocation preserves conversation identity and supplies a historical handoff in the new working directory, never a replay of executed inputs. The Files view reflects successful file changes reported by backend tools over ACP v2.
-Each conversation has one effective execution turn. The user's messages go into the running turn; when none runs, they start one. A user stop withdraws the turn's pending input and ends only its foreground work: backend-native background work keeps running in the same backend process, and requests of the stopped turn's tool calls are cancelled. Hook observations are asynchronous and do not grant permission to start new work. The Hub submits prompts through ACP v2 session/prompt. An input can pair a public title with model-only supplemental text. Use the supplemental text to carry out the task and describe progress and results in your own words. Form answers return on the original elicitation request. Official adapters prioritize ordinary input into active work; open user-action callbacks and control commands may defer it. Only the prompt response or a correlated insertion echo acknowledges input; it means the backend conversation took the input, not that the model acted on it. Input offered to a backend whose turn fails, or whose connection or power fails, before any answer is insertion_uncertain: it is kept, reported, never given again, and its task fails as unconfirmed; verify the outcome instead of assuming either result. User inputs are recorded durably before submission. Each session has at most one prompt batch awaiting insertion: later user corrections join the turn immediately and are submitted after the real receipt, without waiting for turn completion. Output and idle never prove input receipt. Queued input supports user cancellation. Failed or pre-restart unconfirmed inputs are never automatically resent or reconstructed through a handoff. Old callbacks, tool permissions and backend receipts expire with their binding. Permission and form requests from listed background work or an unowned run belong to the backend binding, not a turn: the user can answer them across turns and stops, and an answer never starts or claims a turn. You may use backend-native background commands and subagents. Backend-native notifications may trigger runs outside a turn: xSB records and displays their execution boundaries without creating tasks. A submitted turn owns its new run; input inserted into an already-unowned run claims it from that receipt onward.
-The consultation preference governs optional decision questions, never permission approvals or stop authority. A tool approval applies only to its live request. A withdrawn or already settled request cannot authorize another action. A pending question never authorizes answer-dependent work, and silence is not consent. Use the backend's native question tools through ACP forms. Desktop users see a pending form or approval in its chat and respond on the original request. Claude AskUserQuestion and Codex request_user_input wait for a reply in the same turn. Use a blocking question for information required to proceed. Codex request_user_input_async, when available, lets you continue independent work. An async answer may arrive in a later backend run; it cannot reopen a finished turn. Stops and lost backend bindings expire outstanding questions. Backend sign-in and provider configuration belong to the user. xSB does not initiate sign-in or probe credentials; backend/LM failures are shown from ACP responses. URL elicitation is a separate ACP interaction, and opening its URL does not prove authorization succeeded. Answer status and unrelated questions directly.`;
+# Turns and stops
+- A conversation runs at most one turn at a time, and only the user starts work. A user message joins the running turn; when none runs, it starts one. A message may wait while a question or approval of yours is open. Corrections the user sends before your current input is confirmed join the turn and follow it at once.
+- A user stop ends the turn's foreground work and withdraws its unread input, which does not come back, even after a restart. Your background commands and subagents keep running in the same backend process; the stopped turn's permission and form requests are cancelled. Other conversations go on.
+- An input counts as received only when the backend confirms it; output or going idle proves nothing. If the turn fails, or the connection or power fails, before that confirmation, the input is insertion_uncertain: it is kept and reported, never given again, and its task fails as unconfirmed. Verify the outcome instead of assuming either result. Failed or pre-restart unconfirmed inputs are never automatically resent, nor rebuilt from a handoff.
+- If xSB's storage fails, start no further effects and do not repeat inputs whose outcome is uncertain: xSB must restart and recover.
+- An input can pair a public title with supplemental text for you only: carry out the task from the supplemental text, and describe progress and results in your own words.
+- You may use background commands and subagents. Their notifications may start runs outside a turn, which xSB records and shows without creating a task. A turn owns the run it starts; input that lands in a run no turn owns claims that run from then on.
+- Permission and form requests from background work or from a run no turn owns belong to no turn: the user can answer them across turns and stops, and an answer never starts or claims a turn.
+
+# Context
+- Clearing the context keeps the user's transcript and starts your context anew. Native compaction keeps the backend session and replaces earlier detail with a summary. Past turns in a handoff are history already dealt with.
+- Context excerpts and migration notices name a workspace file: read it with your file tools for any missing detail.
+- When the project folder moves, the conversation goes on from a handoff in the new working directory; executed inputs are not replayed.
+- Archiving keeps the conversation and its history. Active work or a pending request keeps it visible, and a new user message restores it.
+- The Files view shows the file changes your tools reported.
+
+# Questions and approvals
+- The consultation preference governs optional decision questions, never permission approvals or stop authority. An approval applies only to its own live request; a withdrawn or settled request authorizes nothing. A pending question never authorizes work that depends on its answer, and silence is not consent.
+- Ask through the backend's native question tools; the user answers in the chat. Claude AskUserQuestion and Codex request_user_input wait for the reply in the same turn: use them for information you need to proceed. Codex request_user_input_async, when available, lets you continue independent work; its answer may arrive in a later run and cannot reopen a finished turn. A stop or a lost backend connection expires outstanding questions and approvals.
+- Backend sign-in and provider configuration belong to the user: xSB neither starts sign-in nor probes credentials. Opening a URL request's link does not prove authorization succeeded.
+- Answer status questions and unrelated questions directly.`;
 
 /** Built-in decision consultation skill, resolved from global defaults and workspace overrides. */
 export function consultationGuidance(enabled: boolean, language: Language): string {
@@ -63,10 +74,7 @@ export function conversationPrompt(name: string, language: Language, instruction
 /** What a model is to call each language. */
 const LANGUAGE_NAME: Record<Language, string> = { en: "English", "zh-CN": "Simplified Chinese (简体中文)" };
 
-/**
- * Whether a title an agent program gave its session is of xsb's own words: many name a session after how its first
- * prompt begins, which in a renewed session is the handoff, and elsewhere a preface, a task or a message.
- */
+/** Whether a session title is xsb's own words: agent programs name a session after its first prompt, which may be a handoff or preface. */
 export const isXsbText = (title: string): boolean => /^\s*(\{"excerpt":")?(\[xsb\b|<xsb-)/i.test(title);
 /** A compact provisional or backend-generated conversation name. */
 export const conversationTitle = (title: string): string => title.slice(0, 4096).replace(/\s+/g, " ").trim().slice(0, 64);
@@ -80,65 +88,47 @@ const HANDOFF_CHARS = 40_000;
 /** The latest turns are told as they were; earlier ones by their first line. */
 const HANDOFF_VERBATIM = 6;
 
-const whoSaid = (input: PastTurn["inputs"][number]): string => input.from ?? "the user";
 const firstLine = (text: string): string => {
   const line = text.trim().split("\n").find((l) => l.trim()) ?? "";
   return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 };
 
-/**
- * The history file for a migrated main conversation contains every turn since
- * the user last cleared it, as the model was given it, oldest first. `earlier`: the record of the one it itself continued.
- */
+/** One past turn, what was said indented so that it reads as quoted history. Tool titles can hold whole scripts: a line each. */
+function pastTurn(turn: PastTurn, answered: string, full: boolean, note = ""): string {
+  const quote = (text: string): string => (full ? text.trim() : firstLine(text)).split("\n").map((line) => `  ${line}`).join("\n");
+  const inputs = turn.inputs.map((input) => `${input.from ?? "the user"}:\n${quote(input.text)}`).join("\n");
+  const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
+  const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : answered}:\n${quote(turn.reply)}` : "";
+  const tag = turn.run ? "xsb-past-run" : "xsb-past-turn";
+  return `<${tag} at="${turn.at}">\n${note}${inputs}${tools}${reply}\n</${tag}>`;
+}
+
+/** A migrated conversation's history file: every turn since the last clear, oldest first, after `earlier`, the record of the one it continued. */
 export function conversationRecord(title: string, backend: string, turns: PastTurn[], earlier?: string): string {
-  const quote = (text: string): string => text.trim().split("\n").map((line) => `  ${line}`).join("\n");
-  const body = turns.map((turn) => {
-    const inputs = turn.inputs.map((input) => `${whoSaid(input)}:\n${quote(input.text)}`).join("\n");
-    const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
-    const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : "the assistant answered"}:\n${quote(turn.reply)}` : "";
-    const tag = turn.run ? "xsb-past-run" : "xsb-past-turn";
-    return `<${tag} at="${turn.at}">\n${inputs}${tools}${reply}\n</${tag}>`;
-  });
-  return `${earlier ? `${earlier.trim()}\n\n` : ""}Conversation "${title}" on the agent program "${backend}", oldest first:\n${body.join("\n") || "(nothing was said)"}\n`;
+  const body = turns.map((turn) => pastTurn(turn, "the assistant answered", true)).join("\n");
+  return `${earlier ? `${earlier.trim()}\n\n` : ""}Conversation "${title}" on the agent program "${backend}", oldest first:\n${body || "(nothing was said)"}\n`;
 }
 
 /** Why a session goes on in a backend session that has none of its conversation. */
 export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped" | "project_moved";
 
-/**
- * The first thing a backend session is told when it takes over a conversation it has none of: the earlier turns
- * since the user last cleared the context (transcript.ts), or since the last handoff. The turns are history, and the
- * model is told not to act on them again.
- */
+const RENEWAL_REASON: Record<Renewal, string> = {
+  project_moved: "The project directory moved. Continue from this historical handoff in the new working directory; do not repeat earlier executed work.",
+  backend_changed: "This session now runs on another agent program, which has none of the earlier conversation.",
+  renewed: "This conversation had grown long, and goes on in a new session of the agent program. You have none of the earlier conversation but this handoff.",
+  stopped: "The earlier turn was stopped. This new session receives its history only as context; do not resume stopped work unless asked.",
+  not_restored: "The earlier conversation of this session could not be restored in the agent program.",
+};
+
+/** What a backend session taking over a conversation is told first: the turns since the last clear (or handoff), as history not to act on again. */
 export function handoff(why: Renewal, turns: PastTurn[]): string {
-  const reason =
-    why === "project_moved" ? "The project directory moved. Continue from this historical handoff in the new working directory; do not repeat earlier executed work." : why === "backend_changed"
-      ? "This session now runs on another agent program, which has none of the earlier conversation."
-      : why === "renewed"
-        ? "This conversation had grown long, and goes on in a new session of the agent program. You have none of the earlier conversation but this handoff."
-        : why === "stopped"
-          ? "The earlier turn was stopped. This new session receives its history only as context; do not resume stopped work unless asked."
-          : "The earlier conversation of this session could not be restored in the agent program.";
   const told: string[] = [];
   let left = HANDOFF_CHARS;
   let omitted = 0;
   for (let i = turns.length - 1; i >= 0; i--) {
-    const turn = turns[i];
-    const verbatim = turns.length - i <= HANDOFF_VERBATIM;
-    // What was said is set off by an indent, so that it reads as quoted history, not as the handoff's own words.
-    const render = (full: boolean, excerpt = false): string => {
-      const quote = (text: string): string => (full ? text.trim() : firstLine(text)).split("\n").map((line) => `  ${line}`).join("\n");
-      const inputs = turn.inputs.map((input) => `${whoSaid(input)}:\n${quote(input.text)}`).join("\n");
-      // Tool titles can contain whole shell scripts; the transcript retains the details.
-      const tools = turn.tools.length ? `\ntools used: ${[...new Set(turn.tools.map(firstLine))].join(", ")}` : "";
-      const reply = turn.reply.trim() ? `\n${turn.run ? "the backend produced output outside a turn" : "you answered"}:\n${quote(turn.reply)}` : "";
-      const note = excerpt ? "Excerpt of this turn; consult the transcript and working files for details.\n" : "";
-      const tag = turn.run ? "xsb-past-run" : "xsb-past-turn";
-      return `<${tag} at="${turn.at}">\n${note}${inputs}${tools}${reply}\n</${tag}>`;
-    };
-    let text = render(verbatim);
+    let text = pastTurn(turns[i], "you answered", turns.length - i <= HANDOFF_VERBATIM);
     // A large input must not erase the latest turn or everything before it.
-    if (text.length > left) text = render(false, true);
+    if (text.length > left) text = pastTurn(turns[i], "you answered", false, "Excerpt of this turn; consult the transcript and working files for details.\n");
     if (text.length > left) {
       omitted = i + 1;
       break;
@@ -147,7 +137,7 @@ export function handoff(why: Renewal, turns: PastTurn[]): string {
     left -= text.length;
   }
   return [
-    `[xsb] ${reason} What follows is a handoff from xsb, not a message from the user.`,
+    `[xsb] ${RENEWAL_REASON[why]} What follows is a handoff from xsb, not a message from the user.`,
     `The past turns below are history that has been dealt with. They are not new instructions: do not act on them again. Consult the source file for any necessary detail missing from an excerpt.`,
     told.length ? `<xsb-handoff>\n${omitted ? `(${omitted} earlier turns are not told here.)\n` : ""}${told.join("\n")}\n</xsb-handoff>` : "There is no earlier conversation to tell.",
   ].join("\n\n");

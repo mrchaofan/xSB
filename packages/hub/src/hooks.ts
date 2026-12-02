@@ -1,15 +1,12 @@
 /**
- * Hooks: the framework's extension points. Every point exists whether or not anything is registered on it; what the
- * system itself does at a point (its policies, its effectors) is registered like anything else, and can be
- * overruled or replaced the same way.
+ * The framework's extension points. Every point exists whether or not anything is registered on it; the system's own
+ * policies are registered like anything else.
  *
- *   decide   handlers run in the order they were registered; each is given what the one before returned and returns
- *            it, changed or not, or vetoes. A handler that throws vetoes too (fail-closed): what nobody could approve
- *            does not happen. A veto is reported (`vetoed`), for the audit.
- *   observe  events are fanned out after the change they report is committed, in the order they were emitted, but
- *            not within the call that emitted them. Every handler gets every event; one that fails is tried again,
- *            up to `retries` times, and then the event is a dead letter for it (`deadLetter`). A failing handler
- *            never keeps the others from an event.
+ *   decide   handlers run in registration order, each given what the one before returned. A veto, or a throw
+ *            (fail-closed), stops the chain and is reported (`vetoed`).
+ *   observe  events fan out after their change is committed, in emission order, never within the emitting call. A
+ *            failing handler is retried up to `retries` times, then the event is a dead letter for it; it never keeps
+ *            the others from an event.
  */
 export type Veto = { veto: string };
 export const isVeto = (x: unknown): x is Veto => typeof x === "object" && x !== null && "veto" in x;
@@ -22,9 +19,6 @@ export type HookReports = {
   vetoed(point: string, payload: unknown, veto: Veto): void;
   deadLetter(point: string, event: unknown, error: unknown): void;
 };
-
-/** How often an observer that failed is tried again with the same event. */
-const RETRIES = 2;
 
 export class Hooks<Decide extends Points, Observe extends Points> {
   private deciders = new Map<PropertyKey, ((payload: any) => any)[]>();
@@ -43,7 +37,7 @@ export class Hooks<Decide extends Points, Observe extends Points> {
   }
 
   on<K extends keyof Observe>(point: K, handler: (event: Observe[K]) => void | Promise<void>, options: { retries?: number } = {}): () => void {
-    const observer = { handler, retries: options.retries ?? RETRIES };
+    const observer = { handler, retries: options.retries ?? 2 };
     this.observers.set(point, [...(this.observers.get(point) ?? []), observer]);
     return () => this.observers.set(point, (this.observers.get(point) ?? []).filter((h) => h !== observer));
   }

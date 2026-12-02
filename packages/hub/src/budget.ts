@@ -1,8 +1,7 @@
 /**
- * How much of the model's context the session's backend session holds, and what the session puts in front of its next
- * prompt (docs/context-lifecycle-design.md 13): the usage the backend reports and the hub's estimate, the limit past
- * which the conversation is compacted or goes on in a new backend session, the prompt budget an input must fit (a text
- * too large for it goes to a file), and the prefaces: standing instructions, notices and the handoff.
+ * How much of the model's context the backend session holds, and what goes in front of the next prompt
+ * (docs/context-lifecycle-design.md 13): reported usage and the hub's estimate, the limit past which the conversation is
+ * compacted or renewed, the prompt budget an input must fit, and the prefaces (standing instructions, notices, handoff).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,7 +15,7 @@ import type { Input, LiveSession, PromptBatch } from "./session.ts";
 import type { SessionRec } from "./state.ts";
 import { turnsSinceCleared } from "./transcript.ts";
 
-/** How much of an input too large to give in full the model is shown before the path of the file it is saved in. */
+/** How much of an input too large to give in full the model is shown before the path of its file. */
 const PASTE_EXCERPT_BYTES = 4000;
 
 /** The source was frozen in the receiving agent's workspace when the user moved it. */
@@ -25,7 +24,7 @@ export const migrationPreface = (agentId: string, m: NonNullable<SessionRec["mig
   `to switch agent programs. The historical record is in the workspace file ${Paths.contextFile(agentId, m.ref)}. ` +
   `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
 
-/** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files. */
+/** How the user's input differs as the model gets it: images it cannot see, text saved to files. */
 const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boolean): DeliveredAs | undefined => {
   const imagesHidden = images ? 0 : content.filter((b) => b.type === "image").length;
   const spilled = content.flatMap((b, i) => {
@@ -37,19 +36,17 @@ const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boo
 };
 
 export class ContextBudget {
-  /** Context in use at the end of the backend's last report, in tokens. */
+  /** Context in use, and the window, as the backend last reported them. */
   used?: number;
-  /** The context window the backend reported. */
   size?: number;
   /** Counts the backend's usage reports. */
   revision = 0;
-  /** What the backend session holds, as the hub estimates it: its last report, and what was given since. */
+  /** The hub's estimate: the last report, and what was given since. */
   private estimated = 0;
   /** Standing instructions given as the system prompt. */
   private standingTokens = 0;
-  /** Text to put in front of the next prompt. */
   private prefaces: string[] = [];
-  /** Of them, the handoff: it yields room to the input. */
+  /** Of the prefaces, the handoff: it yields room to the input. */
   private handoffPreface?: string;
   private session: LiveSession;
 
@@ -63,17 +60,12 @@ export class ContextBudget {
     return this.session.hub.limits(this.session.agentId);
   }
 
-  // ---- what the model is given before the input ---------------------------------
-
-  /** Text to put in front of the next prompt of this session, whichever turn that is. */
+  /** Text to put in front of the next prompt, whichever turn that is. */
   preface(text: string): void {
     this.prefaces.push(text);
   }
 
-  /**
-   * The agent's standing instructions, for a backend session being bound: given as its system prompt
-   * (`asSystemPrompt`), or else in front of the next prompt (`instruct`). They must leave room for input.
-   */
+  /** The standing instructions of a backend session being bound must leave room for input. */
   standing(instructions: string, asSystemPrompt: boolean): void {
     this.standingTokens = asSystemPrompt ? textTokens(instructions) : 0;
     if (textTokens(instructions) + this.limits.contextReserveTokens > this.limits.promptTokens) {
@@ -86,10 +78,15 @@ export class ContextBudget {
     this.prefaces.push(asPreface(instructions));
   }
 
-  /** What a bound backend session is told of the context it continues: a migration's source, the context folder. */
-  notices(retainedContext: boolean): void {
+  /** A backend session is bound: what it holds, and what it is told of the context it continues. */
+  bound(resumed: boolean): void {
+    this.estimated = resumed ? this.used ?? this.standingTokens : this.standingTokens;
+    this.notices(resumed);
+  }
+
+  private notices(retainedContext: boolean): void {
     const { agentId, hub, rec } = this.session;
-    const moved = this.session.rec.migratedFrom;
+    const moved = rec.migratedFrom;
     if (moved) {
       const notice = migrationPreface(agentId, moved);
       if (!this.prefaces.includes(notice)) this.preface(notice);
@@ -103,15 +100,14 @@ export class ContextBudget {
     }
   }
 
-  /** What a new backend session is told of this session's conversation (prompts.ts, `handoff`). */
+  /** What a new backend session is told of this session's conversation. */
   handoff(why: Renewal): string | undefined {
     const { agentId, hub, rec } = this.session;
     const previous = rec.contextCheckpoint;
     const turns = turnsSinceCleared(this.session.transcript, !!previous);
     if (!turns.length && !previous) return undefined;
     const source = contextRef(hub.paths, agentId, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
-    const body = handoff(why, turns);
-    return body + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
+    return handoff(why, turns) + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
       (previous ? `\n\nThe preceding historical checkpoint is in ${Paths.contextFile(agentId, previous)}.` : "");
   }
 
@@ -121,14 +117,14 @@ export class ContextBudget {
     this.prefaces.push(this.handoffPreface);
   }
 
-  /** A handoff written for this conversation that no prompt has carried yet goes with the next one. */
+  /** A handoff no prompt has carried yet goes with the next one. */
   pendingHandoff(): void {
     const { agentId, hub, rec } = this.session;
     if (!rec.contextHandoffPending) return;
     this.carryHandoff(fs.readFileSync(path.join(hub.paths.project, Paths.contextFile(agentId, rec.contextHandoffPending)), "utf8"));
   }
 
-  /** The conversation is lost to the model: it is told nothing of it, neither by a handoff nor of a migration. */
+  /** The conversation is lost to the model: it is told nothing of it. */
   dropHandoff(): void {
     const moved = this.session.rec.migratedFrom;
     const notice = moved && migrationPreface(this.session.agentId, moved);
@@ -136,15 +132,9 @@ export class ContextBudget {
     this.handoffPreface = undefined;
   }
 
-  // ---- the prompt ---------------------------------------------------------------
-
-  /**
-   * The prompt that gives `inputs`: the prefaces, then each input as the model is given it (`spill`; `images`: whether
-   * the backend sees images). A handoff too large for what the input leaves is shortened to fit.
-   */
+  /** The prefaces, then each input as the model is given it. A handoff too large for what the input leaves is shortened. */
   compose(inputs: Input[], images: boolean): { content: ContentBlock[]; tokens: number } {
-    const { agentId, hub, rec } = this.session;
-    const limits = this.limits;
+    const { agentId, hub, rec } = this.session, limits = this.limits;
     if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
       const left = limits.promptTokens - limits.contextReserveTokens - this.standingTokens - contentTokens(inputs.flatMap((i) => i.content)) -
         contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text));
@@ -165,15 +155,11 @@ export class ContextBudget {
     return { content, tokens: contentTokens(content) };
   }
 
-  /** Whether a prompt of `tokens` fits the prompt budget, with the standing instructions and the reserve. */
   fits(tokens: number): boolean {
     return tokens + this.standingTokens + this.limits.contextReserveTokens <= this.limits.promptTokens;
   }
 
-  /**
-   * Why a turn's first prompt of `tokens` should wait for a compaction, or for a new backend session: the last turn
-   * left the conversation at its limit, or this prompt would take it past.
-   */
+  /** Why a turn's first prompt should wait for a compaction or a new backend session. */
   dueBeforePrompt(tokens: number): Error | undefined {
     if (this.session.rec.compact) return new Error("The conversation reached its context limit at the end of its last turn.");
     if (this.prefaces.length || (this.used ?? 0) <= 0) return undefined;
@@ -183,10 +169,7 @@ export class ContextBudget {
       `(estimated ${this.estimated} + input ${tokens} + reserve ${reserve}, last reported ${this.used})`);
   }
 
-  /**
-   * A prompt of `tokens` is given: it carries the prefaces, which are spent once it is in (`batchInserted`), and come
-   * back if it is not (`restore`).
-   */
+  /** A prompt carries the prefaces: spent once it is in, back if it is not (`restore`). */
   take(tokens: number): string[] {
     const carried = this.prefaces;
     this.prefaces = [];
@@ -194,7 +177,6 @@ export class ContextBudget {
     return carried;
   }
 
-  /** Standing instructions and handoffs from an unaccepted offer carry over to the next prompt. */
   restore(batch: PromptBatch): void {
     const owed = batch.prefaces.filter(p => !this.prefaces.includes(p));
     this.prefaces = [...owed, ...this.prefaces];
@@ -202,14 +184,11 @@ export class ContextBudget {
   }
 
   /**
-   * The user's input as the model is given it: a text block too large for the prompt budget (a huge paste) is saved,
-   * whole, to a file in the agent's context folder, and the model gets its beginning and the file's path to read the
-   * rest from. The transcript keeps what the user sent; nothing of it is lost or rejected for its size.
+   * A text block too large for the prompt budget is saved whole to the agent's context folder; the model gets its
+   * beginning and the file's path. Room: half of what the budget leaves; the largest blocks go first.
    */
   private spill(content: ContentBlock[]): ContentBlock[] {
     const limits = this.limits;
-    // Room for this input: half of what the prompt budget leaves. Its largest text blocks are saved first, until
-    // what remains fits; one block over the room on its own is always saved.
     const room = Math.max(2048, Math.floor((limits.promptTokens - limits.contextReserveTokens - this.standingTokens) / 2));
     const out = [...content];
     const largest = out.map((block, i) => ({ i, tokens: block.type === "text" ? textTokens(block.text ?? "") : 0 }))
@@ -225,32 +204,19 @@ export class ContextBudget {
     return out;
   }
 
-  // ---- what the backend session holds -------------------------------------------
-
-  /** A resumed backend session holds what it held: as last reported, or else the standing instructions. */
-  resumed(): void {
-    this.estimated = this.used ?? this.standingTokens;
-  }
-
-  /** A new backend session holds the standing instructions only. */
-  started(): void {
-    this.estimated = this.standingTokens;
-  }
-
   /** What the backend reported of its context is no longer so (a new backend session, another model). */
   invalidate(): void {
     this.used = undefined;
     this.size = undefined;
   }
 
-  /** The backend session is let go: what was owed to it, and all it held, go with it. */
+  /** The backend session is let go, with what was owed to it. */
   forget(): void {
     this.prefaces = [];
     this.invalidate();
     this.estimated = 0;
   }
 
-  /** The backend reported its usage. */
   usage(update: SessionUpdate): void {
     this.revision++;
     if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
@@ -260,10 +226,7 @@ export class ContextBudget {
     if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) this.size = update.size;
   }
 
-  /**
-   * The backend compacted the conversation in its own session (a completed `compaction_update`): the model holds its
-   * summary. The transcript gets one `compacted` boundary for each compaction.
-   */
+  /** A completed native compaction: the model holds its summary. One `compacted` boundary for each compaction. */
   compacted(update: SessionUpdate): void {
     const { session } = this;
     const rec = session.hub.state.sessions.get(session.id) ?? session.rec;
@@ -279,7 +242,7 @@ export class ContextBudget {
       ...(id ? { completedCompactions: { epoch, ids: [...ids, id] } } : {}),
     });
     this.notices(true);
-    session.composer.notify();
+    session.feed.controlsChanged();
   }
 
   /** Keep the last report with the session, where it changed. */
@@ -288,10 +251,7 @@ export class ContextBudget {
     if (this.used !== undefined && (this.used !== rec.used || this.size !== rec.contextSize)) this.session.save({ used: this.used, contextSize: this.size });
   }
 
-  /**
-   * Why the conversation should not go on as it is after a turn (one refused as too long: `error`): it reached its
-   * limit. Undefined while it has room.
-   */
+  /** Why the conversation should not go on as it is after a turn (`error`: it was refused as too long). */
   overLimit(error?: unknown): string | undefined {
     const overflow = error !== undefined && contextOverflow(error);
     const limit = this.limit();
@@ -301,11 +261,7 @@ export class ContextBudget {
       `turn-end context of ${occupied} tokens reached the local renewal limit of ${limit} (reported ${this.used ?? "unknown"}, estimated ${this.estimated})`;
   }
 
-  /**
-   * Where the conversation goes on in a new backend session: 80% of the window its backend reported, never a guess. A
-   * window not reported yet (a new backend session, which holds little, or a model just switched) renews nothing; its
-   * first response reports it. `sessionTokens`, if the user lowered it, and a limit learned from a refusal cap it.
-   */
+  /** 80% of the reported window, never a guess; capped by `sessionTokens` and a limit learned from a refusal. */
   private limit(): number {
     const window = this.size === undefined ? Infinity : this.size * 0.8;
     return Math.min(window, this.limits.sessionTokens, this.session.rec.contextRenewAt ?? Infinity);

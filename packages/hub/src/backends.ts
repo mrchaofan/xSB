@@ -1,7 +1,4 @@
-/**
- * The backend processes of the hub: at most one per agent, started when a
- * session of that agent first needs it.
- */
+/** The backend processes of the hub: at most one per agent, started when a session of it first needs one. */
 import { RpcError } from "@xsb/protocol";
 import type { AgentSpec } from "@xsb/protocol";
 import type { BackendEvents } from "./backend.ts";
@@ -13,7 +10,6 @@ export class BackendPool {
   private procs = new Map<string, Promise<Backend>>();
   /** Agent id -> its stopped process, until it has exited. A new one waits: a backend may lock a session it resumes. */
   private stopping = new Map<string, Promise<void>>();
-  /** The hub is stopping: no process starts any more (`close`). */
   private closed = false;
   private log: (line: string) => void;
   private events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent">;
@@ -23,15 +19,12 @@ export class BackendPool {
     this.events = events;
   }
 
-  /** The agent's process, started if there is none. */
   for(agent: AgentSpec): Promise<Backend> {
-    // A turn that asks now is cut short like any other at the stop: nothing is acknowledged; the next start settles it without giving it again.
+    // A turn that asks now is cut short like any other at the stop; the next start settles it without giving it again.
     if (this.closed) return Promise.reject(RpcError.cancelled());
     const running = this.procs.get(agent.id);
     if (running) return running;
-    const forget = (): void => {
-      if (this.procs.get(agent.id) === starting) this.procs.delete(agent.id);
-    };
+    const forget = (): void => { if (this.procs.get(agent.id) === starting) this.procs.delete(agent.id); };
     const starting: Promise<Backend> = (async () => {
       await this.stopping.get(agent.id);
       return Backend.start(agent.id, agent.backend, backendSpec(agent.backend, agent.id), agent.workspace, {
@@ -44,14 +37,11 @@ export class BackendPool {
       });
     })();
     this.procs.set(agent.id, starting);
-    starting.then(
-      (b) => this.log(`backend ${agent.id} up: ${b.info}`),
-      forget,
-    );
+    starting.then((b) => this.log(`backend ${agent.id} up: ${b.info}`), forget);
     return starting;
   }
 
-  /** Stop an agent's process. Its sessions bind to a new one on their next turn. */
+  /** Its sessions bind to a new process on their next turn. */
   stop(agentId: string): void {
     const proc = this.procs.get(agentId);
     if (!proc) return;
@@ -63,7 +53,7 @@ export class BackendPool {
     this.stopping.set(agentId, ended);
   }
 
-  /** Stop every process, start none from now on, and wait for all of them to exit. */
+  /** Stop every process, start none from now on, and wait for all to exit. */
   async close(): Promise<void> {
     this.closed = true;
     for (const agentId of [...this.procs.keys()]) this.stop(agentId);

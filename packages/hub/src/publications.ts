@@ -30,13 +30,9 @@ export function servePublications(hub: Hub, conn: Connection, lookup: (token: st
     }
     const { session, pluginId } = owner;
     const id = "publication_" + digest(JSON.stringify([session.id, pluginId, params.idempotencyKey]));
-    const contentHash = digest(params.markdown);
     const prior = session.transcript.fold(PUBLISHED).get(`${session.id} ${id}`);
-    if (prior !== undefined) {
-      if (prior !== contentHash) throw RpcError.invalidParams("This publication key already identifies different Markdown");
-      return { id };
-    }
-    session.feed.appendConversationEntry(id, { kind: "plugin", id: pluginId, label: pluginId }, params.markdown);
+    if (prior === undefined) session.feed.appendConversationEntry(id, { kind: "plugin", id: pluginId, label: pluginId }, params.markdown);
+    else if (prior !== digest(params.markdown)) throw RpcError.invalidParams("This publication key already identifies different Markdown");
     return { id };
   });
 }

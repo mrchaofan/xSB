@@ -1,7 +1,4 @@
-/**
- * AuditHook: the hub's events (`POINTS`), every veto and every dead letter, appended to `.xsb2/audit.jsonl`. It is a
- * record for people, not state: nothing reads it back.
- */
+/** The hub's events (`POINTS`), vetoes and dead letters, appended to `.xsb2/audit.jsonl`: a record for people, never read back. */
 import type { Store } from "@xsb/store";
 import type { HookReports } from "./hooks.ts";
 import type { HubHooks, SessionObserve } from "./lifecycle.ts";
@@ -10,17 +7,9 @@ import { now } from "./util.ts";
 
 const FILE = "audit.jsonl";
 
-/** What is audited: the life of tasks, messages and turns, and context renewals; not the backends' stream of updates, which the transcripts keep. */
-const POINTS: (keyof (KernelObserve & SessionObserve))[] = [
-  "task.created",
-  "task.started",
-  "task.ended",
-  "message.ledger",
-  "turn.ended",
-  "acp.session_renewed",
-];
+/** The life of tasks, messages and turns, and context renewals; the transcripts keep the backends' updates. */
+const POINTS: (keyof (KernelObserve & SessionObserve))[] = ["task.created", "task.started", "task.ended", "message.ledger", "turn.ended", "acp.session_renewed"];
 
-/** What the hooks report of vetoes and dead letters, written to the audit; and their log line. */
 export function auditReports(store: Store, log: (line: string) => void): HookReports {
   return {
     log,

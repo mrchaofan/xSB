@@ -1,17 +1,12 @@
 /**
- * What backends ask of a human: permissions, form questions (docs/ASK.md) and URL interactions.
+ * What backends ask of a human: permissions, form questions (docs/ASK.md) and URL interactions. The hub decides
+ * nothing: it asks the session's clients, else any observer. A client that cannot answer fails the request and is
+ * passed over; the first answer counts and the request is withdrawn from the others.
  *
- * The hub decides nothing and passes the request on: to the clients attached to the session, or failing that to any
- * observer. A client that cannot answer (it has no handler for the request: a script, a log) says so by failing it,
- * and is passed over. The first answer counts; the request is withdrawn from the other clients.
- *
- * A request of the session (a permission, a form) has the scope `LiveSession.requestScope` gave it: the running turn's,
- * which ends with that turn, or the backend binding's, for work outside turns, which outlives turns and stops. An
- * answer reaches the backend only while `LiveSession.answerable` says the scope still stands; otherwise the backend
- * is told the request was cancelled. When nobody connected can answer, a request waits for the next client, except
- * that a turn a client still waits on (a script's `xsb send`) is not left hanging.
- *
- * A URL interaction has no turn: it lives as long as the backend's request, or the client request it serves.
+ * A session request has the scope `LiveSession.requestScope` gave it: the running turn's, ending with that turn, or the
+ * backend binding's, outliving turns and stops. An answer reaches the backend only while `LiveSession.answerable`
+ * holds; else the backend is told it was cancelled. With nobody to ask, a request waits for the next client, unless a
+ * client still waits on its turn (`xsb send`). A URL interaction has no turn: it lives as long as the request it serves.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Ajv } from "ajv";
@@ -25,7 +20,6 @@ import { deferred, newId, type Deferred } from "./util.ts";
 
 const validator = new Ajv({ strict: false, validateFormats: false });
 
-/** A request of a backend, and how its kind differs. */
 type Ask<A> = {
   agentId: string;
   method: "session/request_permission" | "elicitation/create";
@@ -39,7 +33,6 @@ type Ask<A> = {
   lingers?: boolean;
   /** What the backend is told when no answer counts. */
   none: A;
-  /** The backend's answer for a client's answer that still counts. */
   take(answer: A): A;
   done?(answer: A, asked: Client[]): void;
 };
@@ -47,7 +40,6 @@ type Ask<A> = {
 type Pending<A = any> = Ask<A> & {
   signal: AbortSignal;
   answer: Deferred<A>;
-  /** Clients asked, each with what withdraws the request from it. */
   asked: Map<Client, AbortController>;
   /** Clients that failed the request, or left. */
   unable: Set<Client>;
@@ -69,10 +61,7 @@ export class Requests {
     this.hub = hub;
   }
 
-  /**
-   * Whether a request of the agent waits for a human. `any`: whatever is open. Of the rest, only those that hold work
-   * count: `turn` the running turn's, `question` its form questions, `background` those of work outside turns.
-   */
+  /** Whether a request of the agent waits for a human. Except for `any`, only requests that hold work count. */
   waitingOn(agentId: string, which: "any" | "turn" | "question" | "background" = "any"): boolean {
     return [...this.pending].some((p) => {
       if (p.agentId !== agentId) return false;
@@ -129,9 +118,8 @@ export class Requests {
   }
 
   /**
-   * A URL interaction, for a session of the backend, or for one of its requests in flight. Session ids belong to a
-   * backend connection, so it never reaches a later binding. A request-scoped one goes to the client whose request
-   * the backend's request serves (`forward`), under that client's own request id.
+   * A URL interaction for a backend session (never a later binding's), or for a backend request in flight: that one
+   * goes to the client whose request it serves (`forward`), under that client's own request id.
    */
   url(backend: Backend, request: UrlElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
     if (this.hub.stopping) return Promise.resolve({ action: "cancel" });
@@ -154,14 +142,14 @@ export class Requests {
     }, served ? AbortSignal.any([signal, served.signal]) : signal);
   }
 
-  /** The backend says an accepted URL interaction is complete: so are the clients told. */
+  /** The backend says an accepted URL interaction is complete. */
   complete(backend: Backend, elicitationId: string): void {
     const opened = this.opened.get(backend)?.get(elicitationId);
     this.opened.get(backend)?.delete(elicitationId);
     for (const client of opened?.clients ?? []) client.conn.notify("elicitation/complete", { elicitationId: opened!.id });
   }
 
-  /** Serve a client request: what the backend asks during it, scoped to the backend's request, goes to this client. */
+  /** Serve a client request: what the backend asks during it, scoped to its request, goes to this client. */
   async forward<T>(client: Client, requestId: string | number, signal: AbortSignal, call: () => Promise<T>): Promise<T> {
     const over = new AbortController();
     const served: Served = { client, requestId, signal: AbortSignal.any([signal, over.signal]), sent: [] };
@@ -198,8 +186,7 @@ export class Requests {
         );
       }
       if (targets.length) continue;
-      // Nobody to ask. A URL interaction is for now or never; a turn a client waits on is not left hanging. The rest
-      // waits for whoever comes next.
+      // Nobody to ask: a URL interaction is now or never, and a turn a client waits on is not left hanging.
       const caller = p.scope?.turnId ? p.session!.current?.first.from : undefined;
       if (!p.scope || caller && !caller.conn.isClosed) this.settle(p);
     }
@@ -221,9 +208,8 @@ export class Requests {
   }
 
   /**
-   * Cancel requests of the session. `binding`: all of them, the backend binding is over. `turn`: the turns', the turn
-   * that asked is over or stopped. `held`: the turn's that hold its work, as it ends normally: an async question
-   * lingers. `questions`: the turn's synchronous questions, which the user's ordinary message supersedes.
+   * Cancel requests of the session. `binding`: all. `turn`: the turns'. `held`: the turns' that hold work (an async
+   * question lingers). `questions`: the turns' synchronous questions, superseded by the user's message.
    */
   cancel(session: LiveSession, which: "binding" | "turn" | "held" | "questions"): void {
     for (const p of [...this.pending]) {
@@ -233,7 +219,6 @@ export class Requests {
     }
   }
 
-  /** The hub shuts down: nothing open can be answered. */
   close(): void {
     for (const p of [...this.pending]) this.settle(p);
   }
@@ -245,7 +230,7 @@ export class Requests {
     }
   }
 
-  /** A native form's card, as it stands, in the transcript; the session's index of open forms follows with it. */
+  /** A native form's card in the transcript, with the session's index of open forms. */
   private record(session: LiveSession, question: Question): void {
     const indexed = this.hub.state.sessions.get(session.id) ?? session.rec;
     const openForms = [...indexed.openForms.filter(form => form.id !== question.id), ...(question.state === "open" ? [question] : [])];
@@ -262,7 +247,6 @@ export class Requests {
     return p.answer.promise;
   }
 
-  /** End the request with a client's answer, or without one. */
   private settle<A>(p: Pending<A>, answer?: A): void {
     if (!this.pending.delete(p)) return;
     p.signal.removeEventListener("abort", p.drop);
@@ -275,5 +259,4 @@ export class Requests {
   }
 }
 
-/** Marks a request of work outside turns, for the client. */
 const background = (scope: RequestScope) => ({ [BackgroundRequest.key]: scope.toolCallId ? { toolCallId: scope.toolCallId } : {} });

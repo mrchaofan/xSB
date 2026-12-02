@@ -35,8 +35,7 @@ export class Archive {
       try { this.sweep(); } catch (error) { this.hub.log(`archive check failed: ${error}`); }
     };
     check();
-    this.timer = setInterval(check, 60_000);
-    this.timer.unref();
+    this.timer = setInterval(check, 60_000).unref();
   }
 
   close(): void { clearInterval(this.timer); }
@@ -52,21 +51,16 @@ export class Archive {
 
   /** One pass for a directory snapshot or sweep. The commit path reads live state anew. */
   blockedAgents(): Set<string> {
-    const { state } = this.hub;
-    const blocked = new Set<string>();
-    const add = (agentId: string) => { if (state.agents.has(agentId)) blocked.add(agentId); };
-    for (const session of this.hub.live.values()) {
-      if (session.hasExecution || this.hub.requests.waitingOn(session.agentId)) add(session.agentId);
-    }
-    for (const task of state.tasks.values()) {
-      if (isTerminal(task.status)) continue;
-      add(task.to.agentId);
-    }
-    for (const item of state.mail.values()) add(item.to.agentId);
-    return blocked;
+    const { state, live, requests } = this.hub;
+    const busy = [
+      ...[...live.values()].filter((s) => s.hasExecution || requests.waitingOn(s.agentId)).map((s) => s.agentId),
+      ...[...state.tasks.values()].filter((t) => !isTerminal(t.status)).map((t) => t.to.agentId),
+      ...[...state.mail.values()].map((m) => m.to.agentId),
+    ];
+    return new Set(busy.filter((id) => state.agents.has(id)));
   }
 
-  /** Send conversations' archive availability when their task, backend or request state changes, coalescing a burst of events. */
+  /** Tell clients of changed archive availability, once per burst of events. */
   refreshSoon(): void {
     if (this.refreshPending || this.hub.stopping) return;
     this.refreshPending = true;
@@ -111,13 +105,8 @@ export class Archive {
     const autoArchive = projectConfig(this.hub.paths).autoArchive ?? true;
     if (!autoArchive || this.hub.stopping) return { autoArchive };
     const cutoff = at - WEEK;
-    const candidates = new Map<string, AgentSpec>();
-    for (const agent of this.hub.state.agents.values()) {
-      if (agent.conversation && !agent.deleted && !agent.archivedAt &&
-          Date.parse(agent.createdAt) < cutoff && (!agent.restoredAt || Date.parse(agent.restoredAt) < cutoff)) {
-        candidates.set(agent.id, agent);
-      }
-    }
+    const candidates = new Map([...this.hub.state.agents.values()].filter((agent) => agent.conversation && !agent.deleted && !agent.archivedAt &&
+      Date.parse(agent.createdAt) < cutoff && (!agent.restoredAt || Date.parse(agent.restoredAt) < cutoff)).map((agent) => [agent.id, agent]));
     if (!candidates.size) return { autoArchive };
     const blocked = this.blockedAgents();
     for (const id of blocked) candidates.delete(id);

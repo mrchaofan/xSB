@@ -40,18 +40,15 @@ export function historyUpdate(raw: SessionUpdate, sessionId: string, offset: num
     }
     if (update.content !== undefined) {
       const changes = fileChanges(update.content);
-      const terminals = Array.isArray(update.content)
-        ? update.content.filter(b => b?.type === "terminal" && typeof b.terminalId === "string")
-        : [];
+      const terminals = Array.isArray(update.content) ? update.content.filter(b => b?.type === "terminal" && typeof b.terminalId === "string") : [];
       view.content = update.content === null ? null : [...terminals, ...(changes.length ? [{ type: "diff", changes }] : [])];
     }
     return view;
   }
   // Shown live; history pages leave them out (historyPage).
   if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") return update;
-  if (update.sessionUpdate === "state_update" || update.sessionUpdate === "agent_thought_chunk") {
-    return update.sessionUpdate === "agent_thought_chunk" ? { sessionUpdate: update.sessionUpdate, _meta: update._meta } : update;
-  }
+  if (update.sessionUpdate === "state_update") return update;
+  if (update.sessionUpdate === "agent_thought_chunk") return { sessionUpdate: update.sessionUpdate, _meta: update._meta };
 }
 
 type FileCall = {
@@ -125,8 +122,7 @@ export function historyPage(transcript: Transcript, sessionId: string, before?: 
       owners.add(owner);
     }
     reversed.push(update);
-    // Hold intervening records until their side of the boundary is known. This keeps queued acceptance
-    // and unrelated tool updates in chronological order, even with several runs or inputs per turn.
+    // Intervening records wait until their side of the boundary is known, so they stay in order across runs and inputs.
     if (owner && owners.has(owner)) first = { offset, length: reversed.length };
   }
   return { updates: reversed.reverse(), cursor: null };
