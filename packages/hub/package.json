@@ -1,6 +1,6 @@
 {
   "name": "@xsb/hub",
-  "version": "1.0.46",
+  "version": "1.0.47",
   "description": "The xsb hub daemon: an ACP agent to clients, an ACP client to every backend",
   "type": "module",
   "private": true,
@@ -12,8 +12,8 @@
     "xsb-hub": "bin/xsb-hub"
   },
   "dependencies": {
-    "@xsb/protocol": "1.0.46",
-    "@xsb/store": "1.0.46",
+    "@xsb/protocol": "1.0.47",
+    "@xsb/store": "1.0.47",
     "ajv": "^8.20.0",
     "cross-spawn": "^7.0.6"
   },
