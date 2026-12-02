@@ -1,0 +1,70 @@
+name: Recover v1.0.49
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: xsb-manual-release
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    if: github.repository == 'mrchaofan/xSB' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: '46922376484'
+          pattern: xsb-*
+          path: release
+          merge-multiple: true
+      - name: Verify original builds and both releases before publishing by ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse 'v1.0.49^{commit}')" = f4d8f6023293b1459fe5d6496313aa41cb6f128d
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { verifyBuilds, assertReleaseAssets, releaseIds } from './scripts/release-publish.mjs';
+          const context = { repository: 'mrchaofan/xSB', tag: 'v1.0.49', version: '1.0.49', runId: '46922376484',
+            workflowSha: '058728fcbacf19adb7fe3c445b592040ef715e77', sourceCommit: 'f4d8f6023293b1459fe5d6496313aa41cb6f128d' };
+          const assets = verifyBuilds('release', context);
+          const keep = 466569000, duplicate = 466574323;
+          const ids = releaseIds(context).sort((left, right) => left - right);
+          assert.deepEqual(ids, ids.includes(duplicate) ? [keep, duplicate] : [keep]);
+          const api = (id, ...args) => execFileSync('gh', ['api', `repos/${context.repository}/releases/${id}`, ...args], {encoding:'utf8'});
+          const verified = id => {
+            const release = JSON.parse(api(id));
+            assert.equal(release.id, id);
+            assert.equal(release.tag_name, context.tag);
+            assert.equal(release.author.login, 'github-actions[bot]');
+            assertReleaseAssets(release, assets);
+            return release;
+          };
+          const kept = verified(keep);
+          if (ids.includes(duplicate)) assert.equal(verified(duplicate).draft, true);
+          if (kept.draft) {
+            assert.ok(ids.includes(duplicate));
+            api(keep, '-X', 'PATCH', '-F', 'draft=false');
+          }
+          const published = verified(keep);
+          assert.equal(published.draft, false);
+          assert.equal(published.immutable, true);
+          if (ids.includes(duplicate)) {
+            assert.equal(verified(duplicate).draft, true);
+            api(duplicate, '-X', 'DELETE');
+          }
+          assert.deepEqual(releaseIds(context), [keep]);
+          NODE

@@ -25,6 +25,7 @@ export function releaseContext(env = process.env) {
     sourceCommit: env.RELEASE_COMMIT,
     workflowSha: env.GITHUB_SHA,
     runId: env.GITHUB_RUN_ID,
+    retry: Number(env.GITHUB_RUN_ATTEMPT ?? 1) > 1,
   };
 }
 
@@ -70,15 +71,32 @@ export function assertReleaseAssets(release, assets) {
   }
 }
 
+export function releaseIds(context, command = gh) {
+  const [owner, repo] = context.repository.split("/");
+  const query = `query($owner:String!, $repo:String!, $endCursor:String) {
+    repository(owner:$owner, name:$repo) { releases(first:100, after:$endCursor, orderBy:{field:CREATED_AT,direction:DESC}) {
+      nodes { databaseId tagName } pageInfo { hasNextPage endCursor }
+    } }
+  }`;
+  const pages = JSON.parse(command(["api", "graphql", "--paginate", "--slurp", "-f", `owner=${owner}`, "-f", `repo=${repo}`, "-f", `query=${query}`]));
+  assert.ok(pages.length && pages.at(-1).data.repository.releases.pageInfo.hasNextPage === false, "Incomplete release listing");
+  return pages.flatMap(page => page.data.repository.releases.nodes).filter(release => release.tagName === context.tag).map(release => {
+    assert.ok(Number.isSafeInteger(release.databaseId) && release.databaseId > 0, "Missing release ID");
+    return release.databaseId;
+  });
+}
+
 export function publishRelease(directory, context, command = gh) {
   const assets = verifyBuilds(directory, context, command);
-  // The tag endpoint only returns published releases; listing also includes authenticated drafts.
-  const endpoint = `repos/${context.repository}/releases?per_page=100`;
+  const endpoint = `repos/${context.repository}/releases`;
   const getRelease = () => {
-    const pages = JSON.parse(command(["api", endpoint, "--paginate", "--slurp"]));
-    const matches = pages.flat().filter((release) => release.tag_name === context.tag);
+    const matches = releaseIds(context, command);
     assert.ok(matches.length <= 1, "Multiple releases match the version tag");
-    return matches[0];
+    if (!matches.length) return;
+    const release = JSON.parse(command(["api", `${endpoint}/${matches[0]}`]));
+    assert.equal(release.id, matches[0]);
+    assert.equal(release.tag_name, context.tag);
+    return release;
   };
   // API failures propagate; only a successful listing without the tag means the release is missing.
   let release = getRelease();
@@ -93,16 +111,21 @@ export function publishRelease(directory, context, command = gh) {
     assert.ok(release.assets.every(({ name }) => assets.some((asset) => asset.name === name)), "Unexpected assets in release draft");
     command(["release", "upload", context.tag, ...files, "--repo", context.repository, "--clobber"]);
   } else {
+    assert.ok(!context.retry, "No existing release visible on retry; refusing to create another draft");
     command(["release", "create", context.tag, ...files, "--repo", context.repository, "--draft", "--verify-tag", "--generate-notes"]);
   }
+  const priorId = release?.id;
   release = getRelease();
   assert.ok(release, "Release not found after upload");
+  if (priorId) assert.equal(release.id, priorId);
   assert.equal(release.draft, true, "Release must remain a draft until all assets are verified");
   assert.equal(release.author.login, "github-actions[bot]");
   assertReleaseAssets(release, assets);
-  command(["release", "edit", context.tag, "--repo", context.repository, "--draft=false"]);
-  release = getRelease();
-  assert.ok(release, "Release not found after publication");
+  const publishedId = release.id;
+  command(["api", `${endpoint}/${publishedId}`, "-X", "PATCH", "-F", "draft=false"]);
+  release = JSON.parse(command(["api", `${endpoint}/${publishedId}`]));
+  assert.equal(release.id, publishedId);
+  assert.equal(release.tag_name, context.tag);
   assert.equal(release.draft, false);
   assert.equal(release.immutable, true, "Published release was not locked");
   assertReleaseAssets(release, assets);
