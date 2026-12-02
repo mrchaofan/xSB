@@ -14,7 +14,7 @@ import type { BackendSpec } from "./config.ts";
 import type { LiveSession } from "./session.ts";
 import { VERSION } from "./util.ts";
 
-export type BackendCaps = {
+type BackendCaps = {
   systemPrompt: boolean;
   skill?: boolean;
   inlineSkill?: boolean;

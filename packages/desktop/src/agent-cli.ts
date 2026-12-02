@@ -204,9 +204,9 @@ export function claudePlatform(platform: NodeJS.Platform, arch: string): string 
  * Claude Code's newest release, its program alone: what its official installer downloads and checks before it sets
  * the program up in the user's home. That setting up is not done: the app runs the program from its own folder.
  */
-async function downloadClaude(into: string, program: string, fetcher: typeof fetch = fetch): Promise<void> {
+async function downloadClaude(into: string, program: string): Promise<void> {
   const text = async (url: string) => {
-    const response = await fetcher(url, { signal: AbortSignal.timeout(30000) });
+    const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
     if (!response.ok) throw new Error(`Official download: HTTP ${response.status}`);
     return response.text();
   };

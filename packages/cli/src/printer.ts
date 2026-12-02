@@ -86,5 +86,5 @@ export class Printer {
 }
 
 function from(origin: OriginMeta | undefined): string {
-  return origin?.kind === "agent" ? origin.agentId : origin?.kind === "system" ? "xsb" : t.user;
+  return origin?.kind === "system" ? "xsb" : t.user;
 }

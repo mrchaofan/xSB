@@ -119,10 +119,11 @@ const agentText = (update: SessionUpdate): string | undefined =>
   update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" ? update.content.text :
   update.sessionUpdate === "agent_message" && Array.isArray(update.content) ? update.content.map((b: ContentBlock) => b.type === "text" ? b.text ?? "" : "").join("") : "";
 
-const discardReason = (why: unknown, stopped: boolean): DiscardReason => {
+/** Why an input the model never saw was discarded, from the error that kept it out; `stopped`: its turn was stopped. */
+export const discardReason = (why: unknown, stopped = false): DiscardReason => {
   const kind = (why as RpcError | undefined)?.data && typeof (why as RpcError).data === "object" ? ((why as RpcError).data as { errorKind?: string }).errorKind : undefined;
   return stopped || !why || (why instanceof RpcError && why.code === RpcError.CANCELLED) ? "stopped"
-    : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : /Target turn has ended or changed/.test(errorMessage(why)) ? "expired" : "failed";
+    : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : "failed";
 };
 
 export class LiveSession {
@@ -538,7 +539,7 @@ export class LiveSession {
   }
 
   private about(input: Input): About {
-    return { agentId: this.agentId, sessionId: this.id, from: { kind: "user" }, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
+    return { agentId: this.agentId, sessionId: this.id, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
   }
 
   private removeInput(input: Input): void {
@@ -838,7 +839,7 @@ export class LiveSession {
       // The prompt that started it may have been answered long ago: the failure goes where the user sees it.
       if (failure) this.feed.record({ type: "xsb.turn.failed", data: { turnId: turn.id, message: failure, data: (end.failure as RpcError).data } });
       this.note("xsb.turn.ended", { turnId: turn.id, stopReason: end.stopReason, ...(failure && { failure }) });
-      this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
+      this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure, inserted, continues },
         () => taskRecord(this.hub.state.view(this.stream, TRANSCRIPT).records, taskId!));
       this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
     });
@@ -915,7 +916,7 @@ export class LiveSession {
   /** The turn's input, given again after recovery, in order. Existing receipts stay valid. */
   private giveAgain(turn: Turn): void {
     for (const input of [...turn.inputs]) {
-      const given = input.item && this.kernel.submission(input.item);
+      const given = input.item && this.kernel.submission(input.item, true);
       if (isVeto(given)) { this.removeInput(input); this.discard(input, new Error(given.veto), "refused"); continue; }
       if (given) input.content = given;
       input.in = false;

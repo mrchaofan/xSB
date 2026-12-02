@@ -10,7 +10,7 @@
  * stream the project does not list is ignored, and removed at the next start (`prune`).
  */
 import fs from "node:fs";
-import type { AgentSpec, ContentBlock, LedgerEntry, McpServer, Origin, Plan, Question, Task, Addr } from "@xsb/protocol";
+import type { AgentSpec, ContentBlock, LedgerEntry, McpServer, Plan, Question, Task, Addr } from "@xsb/protocol";
 import { errorMessage } from "@xsb/protocol";
 import { Blobs, Projections, Streams } from "@xsb/store";
 import type { At, Event, Projector } from "@xsb/store";
@@ -36,8 +36,6 @@ export type SessionRec = {
   conversed: boolean;
   /** The agent's one conversation, where it does all its work; other sessions are history. */
   main: boolean;
-  /** The backend the backend session belongs to: it cannot be restored in another. */
-  backend?: string;
   /** Its next turn starts a new backend session with a handoff (past `limits.sessionTokens`, a stop, a move). */
   renew?: boolean | "stopped" | "project_moved";
   /** Before its next input the backend compacts natively (`/compact`); only if that fails does it renew with a handoff. */
@@ -79,11 +77,10 @@ export type SessionRec = {
 export type MailItem = {
   id: string;
   to: Addr;
-  from: Origin;
   /** The first input of a user task (`task`), or more on it (`message`). */
   kind: "message" | "task";
   taskId?: string;
-  prompt?: ContentBlock[];
+  prompt: ContentBlock[];
   ts: string;
 };
 

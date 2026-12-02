@@ -90,14 +90,6 @@ export type AgentCapabilities = {
   [k: string]: unknown;
 };
 
-export type ClientCapabilities = {
-  session?: { promptSuggestions?: object | null; commands?: { skill?: object | null } | null } | null;
-  auth?: { terminal?: object | null; [k: string]: unknown } | null;
-  elicitation?: { form?: object | null; url?: object | null; [k: string]: unknown } | null;
-  _meta?: Meta | null;
-  [k: string]: unknown;
-};
-export type InitializeRequest = { protocolVersion: number; info: Implementation; capabilities?: ClientCapabilities; _meta?: Meta | null };
 export type InitializeResponse = { protocolVersion: number; info: Implementation; capabilities?: AgentCapabilities; authMethods?: AuthMethod[]; _meta?: Meta | null };
 
 export type PromptResponse = { messageId: string };

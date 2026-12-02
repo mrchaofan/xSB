@@ -8,8 +8,6 @@
 import { languageOf } from "@xsb/protocol";
 import type { AgentState, Language, TaskStatus } from "@xsb/protocol";
 
-/** How a task's state is shown: its status, except that one replaced by a new task of its dispatcher says so. */
-
 export const language: Language = languageOf([process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]);
 
 const en = {
@@ -20,6 +18,8 @@ const en = {
   xsb sessions
   xsb chat [SESSION] [--backend NAME] [--history]
   xsb send SESSION MESSAGE
+  xsb tasks [--agent SESSION]
+  xsb tasks cancel TASK
   xsb backends | status | watch
   xsb hub start|stop|log|status
   xsb acp
@@ -68,6 +68,8 @@ const zh: typeof en = {
   xsb sessions
   xsb chat [SESSION] [--backend NAME] [--history]
   xsb send SESSION MESSAGE
+  xsb tasks [--agent SESSION]
+  xsb tasks cancel TASK
   xsb backends | status | watch
   xsb hub start|stop|log|status
   xsb acp

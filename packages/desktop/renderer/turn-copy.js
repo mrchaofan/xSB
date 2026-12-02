@@ -56,14 +56,7 @@ async function entryText(entry) {
   switch (entry.kind) {
     case "input": {
       if (entry.reply && !entry.discarded && !entry.unsent) return "";
-      const origin = entry.origin;
-      let sender = t("task.initiator.user");
-      if (origin.kind === "agent") {
-        const key = { task: "entry.from.task", task_result: "entry.from.result" }[origin.role] ?? "entry.from.message";
-        sender = t(key, { name: origin.agentId, task: origin.taskId });
-      } else if (origin.kind === "system") {
-        sender = t(origin.role === "task_result" ? "entry.from.systemResult" : "entry.from.system");
-      }
+      const sender = t(entry.origin.kind === "system" ? "entry.from.system" : "task.initiator.user");
       return [sender, await contentText(entry.content)].join("\n");
     }
     case "output": return contentText(entry.content);

@@ -2,9 +2,6 @@
 import type { Language } from "@xsb/protocol";
 import type { PastTurn } from "./transcript.ts";
 
-/** Where an MCP server of a session comes from, besides the hub's own (Hub.toolServers). */
-export type ToolOrigin = "app" | "plugin" | "client";
-
 /** Rules for all conversations. Each says why: a model that knows the reason applies a rule to cases it does not name. */
 const WORKING_RULES = `
 
@@ -22,7 +19,6 @@ export const TASK_LIFECYCLE_RULES = `
 - A user stop ends the turn's foreground work and withdraws its unread input, which does not come back, even after a restart. Your background commands and subagents keep running in the same backend process; the stopped turn's permission and form requests are cancelled. Other conversations go on.
 - An input counts as received only when the backend confirms it; output or going idle proves nothing. If the turn fails, or the connection or power fails, before that confirmation, the input is insertion_uncertain: it is kept and reported, never given again, and its task fails as unconfirmed. Verify the outcome instead of assuming either result. Failed or pre-restart unconfirmed inputs are never automatically resent, nor rebuilt from a handoff.
 - If xSB's storage fails, start no further effects and do not repeat inputs whose outcome is uncertain: xSB must restart and recover.
-- An input can pair a public title with supplemental text for you only: carry out the task from the supplemental text, and describe progress and results in your own words.
 - You may use background commands and subagents. Their notifications may start runs outside a turn, which xSB records and shows without creating a task. A turn owns the run it starts; input that lands in a run no turn owns claims that run from then on.
 - Permission and form requests from background work or from a run no turn owns belong to no turn: the user can answer them across turns and stops, and an answer never starts or claims a turn.
 
@@ -112,7 +108,7 @@ export function conversationRecord(title: string, backend: string, turns: PastTu
 /** Why a session goes on in a backend session that has none of its conversation; `migrated`: the user moved it from another agent program. */
 export type Renewal = "migrated" | "not_restored" | "renewed" | "stopped" | "project_moved";
 /** The conversation a migrated one continues (`title`, on `from`), and the agent program it goes on in. */
-export type Migration = { why: "migrated"; title: string; from: string; to: string };
+type Migration = { why: "migrated"; title: string; from: string; to: string };
 
 const RENEWAL_REASON: Record<Exclude<Renewal, "migrated">, string> = {
   project_moved: "The project directory moved. Continue from this historical handoff in the new working directory; do not repeat earlier executed work.",

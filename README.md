@@ -4,15 +4,14 @@ xSB 在一个工作区中管理多个独立的 Agent 会话。CLI 和 Electron �
 
 ## 结构
 
-npm workspaces 的 monorepo，六个库，依赖只向下（cli 与 desktop 并列，互不依赖）：
+npm workspaces 的 monorepo，五个库，依赖只向下（cli 与 desktop 并列，互不依赖）：
 
 | 库 | 职责 |
 | - | - |
 | [@xsb/desktop](packages/desktop) | 桌面应用（Electron），Hub 的一个 ACP 客户端；设计见 [docs/GUI.md](docs/GUI.md) |
 | [@xsb/cli](packages/cli) | `xsb` 命令，Hub 的一个 ACP 客户端 |
 | [@xsb/hub](packages/hub) | Hub 守护进程：会话与回合、后端进程、用户任务与输入台账、权限 |
-| [@xsb/adapter](packages/adapter) | 把没有 ACP 入口的三方 agent 封装成一个普通后端 |
-| [@xsb/store](packages/store) | 只追加的 JSONL 日志 + 预写日志 |
+| [@xsb/store](packages/store) | 只追加的 JSONL 日志，一行一次提交 |
 | [@xsb/protocol](packages/protocol) | 线上定义：JSON-RPC、ACP 类型、ACP 扩展、错误码 |
 
 ## 使用

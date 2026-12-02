@@ -79,7 +79,7 @@ export class Archive {
 
   update(agentId: string, archived: boolean): AgentSpec {
     const agent = this.hub.state.agent(agentId);
-    if (!agent?.conversation || agent.deleted) throw RpcError.notFound("main conversation");
+    if (!agent || agent.deleted) throw RpcError.notFound("main conversation");
     if (!!agent.archivedAt === archived) return agent;
     if (archived && this.blockedAgents().has(agentId)) throw failure("archive_busy");
     return this.write(agent, archived, Date.now());
@@ -89,7 +89,7 @@ export class Archive {
     const autoArchive = projectConfig(this.hub.paths).autoArchive ?? true;
     if (!autoArchive || this.hub.stopping || this.hub.readOnly) return { autoArchive };
     const cutoff = at - WEEK;
-    const candidates = new Map([...this.hub.state.agents.values()].filter((agent) => agent.conversation && !agent.deleted && !agent.archivedAt &&
+    const candidates = new Map([...this.hub.state.agents.values()].filter((agent) => !agent.deleted && !agent.archivedAt &&
       Date.parse(agent.createdAt) < cutoff && (!agent.restoredAt || Date.parse(agent.restoredAt) < cutoff)).map((agent) => [agent.id, agent]));
     if (!candidates.size) return { autoArchive };
     const blocked = this.blockedAgents();

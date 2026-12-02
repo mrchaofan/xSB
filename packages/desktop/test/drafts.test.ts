@@ -46,11 +46,6 @@ test("drafts keep file links and their surrounding text", () => {
   assert.deepEqual(loadDraft("refs"), blocks);
 });
 
-test("obsolete reference chips in stored drafts reopen as editable text", () => {
-  values.set("xsb.draft:older", JSON.stringify([{ type: "asset_reference", name: "brief", version: "v2" }]));
-  assert.deepEqual(loadDraft("older"), [{ type: "text", text: "brief@v2" }]);
-});
-
 test("unavailable storage keeps switching and clearing usable in memory", () => {
   failWrites = true;
   try {

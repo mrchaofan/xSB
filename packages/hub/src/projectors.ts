@@ -11,9 +11,9 @@ import { sessionOf } from "./state.ts";
 import { isMessage, updateOf } from "./transcript.ts";
 
 /** An agent as the project stream has it: its workspace relative to the project, so that the project can move. */
-export type StoredAgent = Omit<AgentSpec, "workspace"> & { workspace: PathRef };
+type StoredAgent = Omit<AgentSpec, "workspace"> & { workspace: PathRef };
 /** A session as the project knows it; the user's title for it is the project's word. */
-export type Registered = { agentId: string; main: boolean; title?: string };
+type Registered = { agentId: string; main: boolean; title?: string };
 
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -100,7 +100,6 @@ export const SESSION: Projector<SessionState> = {
       case "xsb.turn.executed": if (text(data.messageId)) rec.contextExecution = { messageId: data.messageId }; return;
       case "xsb.backend.bound":
         rec.backendSessionId = data.backendSessionId;
-        rec.backend = data.backend;
         rec.backendWorkspace = data.workspace;
         if (data.resumed) return;
         rec.backendFresh = true;

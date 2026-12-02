@@ -4,6 +4,7 @@ import type { CancelBackground, Connection, HistoryImage, OriginMeta } from "@xs
 import { describeBackends } from "./config.ts";
 import type { Hub } from "./hub.ts";
 import { isVeto } from "./hooks.ts";
+import { USER } from "./kernel.ts";
 import type { LiveSession } from "./session.ts";
 import { historyEnd, historyFiles, historyImage, historyPage, replay } from "./history.ts";
 import { newId, VERSION } from "./util.ts";
@@ -133,7 +134,7 @@ export class Client {
     on("session/list", () => {
       const sessions = [...hub.live.values()].flatMap((s) => {
         const agent = hub.state.agent(s.agentId);
-        if (!agent?.conversation || agent.deleted || agent.archivedAt) return [];
+        if (!agent || agent.deleted || agent.archivedAt) return [];
         return [{ sessionId: s.id, cwd: agent.workspace, title: s.rec.title ?? s.agentId, updatedAt: s.rec.updatedAt, _meta: sessionMeta(s) }];
       });
       return { sessions };
@@ -155,7 +156,7 @@ export class Client {
       // Answered once it is in the conversation (delivery.ts, `fromUser`). A client may name the message to recognise its echo.
       const named = p._meta?.[OriginExt.key]?.messageId;
       const messageId: string = typeof named === "string" ? named : newId("m");
-      const origin: OriginMeta = { kind: "user", messageId };
+      const origin: OriginMeta = { ...USER, messageId };
       // The same message sent again (its answer was lost): no second copy.
       if (hub.delivery.known(messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
       session.prompted(p.prompt);
@@ -205,7 +206,7 @@ export class Client {
 
     on(Agents.list, (p) => {
       const blocked = hub.archive.blockedAgents();
-      const agents = [...hub.state.agents.values()].filter(a => a.conversation && !a.deleted &&
+      const agents = [...hub.state.agents.values()].filter(a => !a.deleted &&
         (p?.includeArchived === true || !a.archivedAt));
       return { agents: agents.map(a => hub.agentInfo(a, blocked)) };
     });

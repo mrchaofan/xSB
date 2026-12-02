@@ -1,4 +1,4 @@
-import { agentOf, refreshRail, showArchiveTranscript, state } from "./app.js";
+import { agentOf, renderRail, showArchiveTranscript, state } from "./app.js";
 import { arkCard } from "./ark.js";
 import { backendControls, refreshBackendControls } from "./backend.js";
 import { backendTitle } from "./backend-state.js";
@@ -21,7 +21,7 @@ const toggle = (label, checked, change) => h("input", { type: "checkbox", class:
  * Esc 或关闭按钮关掉它。
  */
 const dialog = h("dialog", { class: "settings-dialog form", "aria-labelledby": "settings-title" });
-dialog.addEventListener("close", () => { if (!dialog.open) { state.settings = null; archivePage = undefined; refreshRail(); } });
+dialog.addEventListener("close", () => { if (!dialog.open) { state.settings = null; archivePage = undefined; renderRail(); } });
 
 export function closeSettings() {
   if (dialog.open) dialog.close();
@@ -125,7 +125,7 @@ function defaultBackendSection(failure) {
       h("select", { "aria-label": t("settings.defaultBackend"), "data-setting": "defaultBackend", disabled: !usable.length, onchange: (e) => {
         try { saveGlobalPreferences({ defaultBackend: e.target.value }); failure.textContent = ""; }
         catch (error) { failure.textContent = t("settings.saveFailed", { error: error.message }); }
-        refreshRail();
+        renderRail();
       } }, ...usable.map((b) => h("option", { value: b.name, selected: b.name === current }, backendTitle(b))))));
   };
   paint();
@@ -258,7 +258,7 @@ export function showSettings(key = "general", refresh = true) {
   const limits = key === "backends" ? xsb.limitSettings() : null;
   const backendCards = () => state.backends.map((backend) => {
     // 装好或找到了后端：默认后端的选项和左栏的“新建会话”跟着变。
-    const card = backendControls(backend, () => { defaults.paint(); refreshRail(); }, { card: true });
+    const card = backendControls(backend, () => { defaults.paint(); renderRail(); }, { card: true });
     const body = h("div", { class: "settings-card-body" });
     limits.then((all) => {
       if (all.issues?.length) limitsFailure.textContent = all.issues.join("\n");
@@ -298,7 +298,7 @@ export function showSettings(key = "general", refresh = true) {
     ["general", "workspace"].includes(key) && h("small", { class: "settings-saved", role: "status" }, t("settings.autoSave")))));
   if (!dialog.isConnected) document.body.append(dialog);
   if (!dialog.open) dialog.showModal();
-  refreshRail();
+  renderRail();
   dialog.querySelector(".settings-heading h1")?.focus({ preventScroll: true });
   if (key === "backends" && refresh) {
     xsb.backends().then((backends) => {
@@ -307,14 +307,10 @@ export function showSettings(key = "general", refresh = true) {
       state.backends = backends;
       if (sameNames) refreshBackendControls(); else backendList.replaceChildren(...backendCards());
       defaults.paint();
-      refreshRail();
+      renderRail();
       if (!backends.length) backendList.replaceChildren(h("p", { class: "hint" }, t("settings.backendsEmpty")));
     }, (error) => {
       if (current === revision && state.settings === "backends") failure.textContent = error.message;
     });
   }
-}
-
-export function settingsBack() {
-  if (state.settings) showSettings(state.settings); else closeSettings();
 }

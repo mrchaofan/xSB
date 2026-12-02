@@ -53,7 +53,7 @@ const mailOf = (task: Task) => [...state.mail.values()].find((m) => m.taskId ===
 /** The executor was given it. */
 const handed = (task: Task): Task => {
   const item = mailOf(task);
-  kernel.given([{ messageId: item.id, about: { agentId: task.to.agentId, sessionId: task.to.sessionId, from: item.from, taskId: task.id } }], "backend-1", item.id);
+  kernel.given([{ messageId: item.id, about: { agentId: task.to.agentId, sessionId: task.to.sessionId, taskId: task.id } }], "backend-1", item.id);
   return state.tasks.get(task.id)!;
 };
 const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { inserted?: string[] }, record = "", k = kernel) =>
@@ -68,37 +68,45 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   assert.deepEqual([state.tasks.get(t.id)!.status, state.tasks.get(t.id)!.result], ["completed", "DONE"]);
   assert.deepEqual(state.tasks.get(t.id)!.ended, { reason: "completed", stopper: SYSTEM });
   const u = handed(give(B, "by the user"));
-  const stopped = kernel.stop(u, USER, { status: "cancelled", reason: "cancelled", result: "Cancelled by the user." });
+  const stopped = kernel.stop(u, "Cancelled by the user.");
   assert.equal(stopped, undefined, "the task ends at once");
   assert.equal(state.tasks.get(u.id)!.status, "cancelled");
   assert.deepEqual(state.tasks.get(u.id)!.ended, { reason: "cancelled", stopper: USER });
-  assert.equal(kernel.stop(state.tasks.get(u.id)!, USER, { status: "cancelled", reason: "cancelled", result: "" }), undefined, "an ended task is not stopped again");
+  assert.equal(kernel.stop(state.tasks.get(u.id)!, ""), undefined, "an ended task is not stopped again");
   console.log("ok 1 one end for done and stopped");
 }
 
-// task.pre_stop: a veto keeps the task and is reported for the audit; a decider that throws vetoes (fail-closed).
+// task.pre_stop: a veto of a user stop keeps the task and is reported for the audit; a decider that throws vetoes
+// (fail-closed). What the hub fails is not asked: it ends however the deciders would answer.
 {
   const t = give(B, "kept");
   const audit = new Hooks(reports) as KernelHooks;
   const guarded = new Kernel(state, audit);
-  audit.decider("task.pre_stop", (p) => (p.stopper.kind === "system" ? { veto: "not the system's" } : p));
-  const refused = guarded.stop(t, SYSTEM, { status: "cancelled", reason: "cancelled", result: "" });
+  let keep = true;
+  audit.decider("task.pre_stop", (p) => (keep ? { veto: "keep it" } : p));
+  const refused = guarded.stop(t, "");
   assert.ok(isVeto(refused));
   assert.equal(state.tasks.get(t.id)!.status, "queued");
-  assert.match(vetoes.at(-1)!, /^task.pre_stop: not the system's/);
+  assert.match(vetoes.at(-1)!, /^task.pre_stop: keep it/);
+  keep = false;
   audit.decider("task.pre_stop", () => { throw new Error("quota"); });
-  const thrown = guarded.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  const thrown = guarded.stop(t, "");
   assert.deepEqual(thrown, { veto: "task.pre_stop: quota" });
   assert.equal(state.tasks.get(t.id)!.status, "queued");
   const whole = guarded.stopSession(B);
   assert.ok(isVeto(whole), "a user stop of a session is vetoed as a whole");
   assert.equal(state.tasks.get(t.id)!.status, "queued");
   assert.ok(state.mail.has(mailOf(t).id), "nothing was taken back by the vetoed stop");
-  kernel.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
-  console.log("ok 2 deciders veto, fail-closed");
+  kernel.stop(t, "");
+  const failed = give(B, "failed by the hub");
+  const asked = vetoes.length;
+  guarded.turnEnded({ taskId: failed.id, stopReason: "end_turn", failure: "could not bind", inserted: [] }, () => "");
+  assert.deepEqual([state.tasks.get(failed.id)!.status, state.tasks.get(failed.id)!.ended], ["failed", { reason: "error", stopper: SYSTEM }]);
+  assert.equal(vetoes.length, asked, "task.pre_stop is not asked");
+  console.log("ok 2 deciders veto user stops, fail-closed; the hub's failures are not asked");
 }
 
-// One open task per session; `message.pre_deliver` and `message.pre_submit` decide what is delivered, and as what.
+// One open task per session; `message.pre_submit` decides what is delivered, and as what.
 {
   const first = say(B, "opens a task"), more = say(B, "more of it");
   assert.ok(!isVeto(first) && !isVeto(more));
@@ -108,12 +116,14 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   assert.equal(state.ledger.get(first.item.id)!.state, "submitted");
   assert.equal(state.ledger.get(more.item.id)!.state, "submitted");
   let policy = true;
-  hooks.decider("message.pre_deliver", (p) => {
-    const said = p.item.prompt?.[0]?.type === "text" ? p.item.prompt[0].text : "";
+  const again: boolean[] = [];
+  hooks.decider("message.pre_submit", (p) => {
+    again.push(p.again);
+    const said = p.item.prompt[0]?.type === "text" ? p.item.prompt[0].text : "";
     if (policy && said === "boom") throw new Error("broken policy");
-    return policy && said === "nobody" ? { veto: "not deliverable" } : p;
+    if (policy && said === "nobody") return { veto: "not deliverable" };
+    return policy && said === "rewrite me" ? { ...p, prompt: [{ type: "text", text: "rewritten" }] } : p;
   });
-  hooks.decider("message.pre_submit", (p) => policy && p.prompt[0]?.type === "text" && p.prompt[0].text === "rewrite me" ? { ...p, prompt: [{ type: "text", text: "rewritten" }] } : p);
   const boom = say(B, "boom");
   assert.ok(isVeto(boom), "a delivery policy that throws refuses it (fail-closed)");
   assert.equal(state.ledger.get(`msg-${n}`)!.state, "discarded_unseen");
@@ -123,13 +133,14 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   assert.ok(!isVeto(rewritten));
   assert.deepEqual(rewritten.prompt, [{ type: "text", text: "rewritten" }]);
   assert.deepEqual(rewritten.item.prompt, [{ type: "text", text: "rewrite me" }], "the mail keeps what the user said");
-  kernel.stop(state.tasks.get(first.item.taskId!)!, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  kernel.stop(state.tasks.get(first.item.taskId!)!, "");
   const lost = say(B, "nobody");
   assert.ok(isVeto(lost));
   const lostTask = [...state.tasks.values()].at(-1)!;
   assert.equal(lostTask.status, "failed", "a task that cannot be delivered is an error");
   assert.equal(lostTask.ended?.reason, "error");
   assert.equal(kernel.openTask(B.sessionId), undefined);
+  assert.ok(again.length && again.every((a) => !a), "each was given for the first time");
   policy = false;
   console.log("ok 3 one open task; delivery decisions");
 }
@@ -168,7 +179,7 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   const vetoed = handed(give(B, "unjudged"));
   ended(vetoed, { stopReason: "end_turn" }, "OK", judging);
   assert.equal(state.tasks.get(vetoed.id)!.status, "running", "a throwing judge does not complete it (fail-closed)");
-  kernel.stop(state.tasks.get(vetoed.id)!, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  kernel.stop(state.tasks.get(vetoed.id)!, "");
 
   const old = handed(give(B, "pre-upgrade task"));
   const oldRecord = { ...old, produces: "frame", inputs: ["character/lead"] };
@@ -181,7 +192,7 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
 
 // The ledger only moves forward, from the receipts and the end of their turn; the stop of a turn decides the rest.
 {
-  const about = { agentId: "b", sessionId: "sx", from: { kind: "user" } as const };
+  const about = { agentId: "b", sessionId: "sx" };
   kernel.receipt("m1", about, "inserted");
   kernel.receipt("m2", about, "not_inserted");
   kernel.turnEnded({ stopReason: "cancelled", inserted: ["m1"] }, () => "");
@@ -225,7 +236,7 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   ];
   const t = give(B, "observed");
   assert.equal(state.tasks.get(t.id)!.status, "queued", "the commit stands");
-  kernel.stop(t, USER, { status: "cancelled", reason: "cancelled", result: "" });
+  kernel.stop(t, "");
   await new Promise(setImmediate);
   for (const off of offs) off();
   assert.equal(tries, 1);
@@ -245,7 +256,7 @@ const ended = (task: Task, report: Omit<TurnReport, "taskId" | "inserted"> & { i
   kernel.mark(mail.id, "inserted");
   assert.equal(kernel.stopSession(B), undefined);
   assert.deepEqual([state.tasks.get(t.id)!.status, state.tasks.get(t.id)!.ended], ["cancelled", { reason: "cancelled", stopper: USER }]);
-  assert.equal(kernel.stop(state.tasks.get(t.id)!, USER, { status: "cancelled", reason: "cancelled", result: "" }), undefined, "stopped once");
+  assert.equal(kernel.stop(state.tasks.get(t.id)!, ""), undefined, "stopped once");
   assert.equal(state.ledger.get(mail.id)!.state, "inserted", "the ledger keeps what happened");
   ended(t, { stopReason: "end_turn" }, "unrelated words");
   assert.equal(state.tasks.get(t.id)!.status, "cancelled", "a turn's end does not complete a stopped task");

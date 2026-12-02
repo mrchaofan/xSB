@@ -27,6 +27,7 @@ import fs from "node:fs";
 import net from "node:net";
 import type { WebContents } from "electron";
 import { Connection, errorMessage } from "@xsb/protocol";
+import pkg from "../package.json" with { type: "json" };
 import type { Pages } from "./pages.ts";
 import { BrowserDownloads } from "./browser-downloads.ts";
 import { address } from "./address.ts";
@@ -35,7 +36,7 @@ import type { BrowserContextSource } from "./browser-context.ts";
 import type { ToolContextState } from "@xsb/protocol";
 import { holdDebugger, injectedCommand } from "./page-input.ts";
 
-/** The pipe's first message identifies its Hub and working directory. */
+/** The pipe's first message identifies its Hub: the tool-context socket and token the Hub gave the launcher. */
 export const ATTACH = "_xsb/attach";
 export const SOCKET_ENV = "XSB_BROWSER_SOCKET";
 
@@ -347,7 +348,7 @@ export class Driven {
 // ---- the session and server ------------------------------------------------------
 
 type Tab = { id: string; contents: WebContents; driven: Driven };
-/** Resolved together so pages and files belong to the same workspace, even when cwd is a subdirectory. */
+/** Resolved together so pages and files belong to the same workspace. */
 export type BrowserTarget = { pages: Pages; project: string; sessionOf?: (agentId: string) => string | undefined };
 
 /** One MCP connection owns several pages but has exactly one action target. */
@@ -362,17 +363,15 @@ export class BrowserSession {
   private opened: string[] = [];
   private popupErrors: string[] = [];
   private lifetime = new AbortController();
-  private cwd: string;
-  private pagesFor: (cwd: string) => BrowserTarget | undefined;
-  private contextSource?: BrowserContextSource;
+  private pagesFor: () => BrowserTarget | undefined;
+  private contextSource: BrowserContextSource;
   private contextState?: ToolContextState;
-  private unwatch?: () => void;
+  private unwatch: () => void;
 
-  constructor(cwd: string, pagesFor: (cwd: string) => BrowserTarget | undefined, contextSource?: BrowserContextSource) {
-    this.cwd = cwd;
+  constructor(pagesFor: () => BrowserTarget | undefined, contextSource: BrowserContextSource) {
     this.pagesFor = pagesFor;
     this.contextSource = contextSource;
-    this.unwatch = contextSource?.watch((state) => this.setContext(state));
+    this.unwatch = contextSource.watch((state) => this.setContext(state));
   }
 
   private setContext(state: ToolContextState): void {
@@ -382,8 +381,8 @@ export class BrowserSession {
 
   async release(): Promise<void> {
     this.lifetime.abort();
-    this.unwatch?.();
-    this.contextSource?.close();
+    this.unwatch();
+    this.contextSource.close();
     await Promise.all([...this.tabs.values()].map(async tab => {
       try { await tab.driven.release(); }
       finally { this.pages?.releaseAgent(tab.id); }
@@ -414,7 +413,7 @@ export class BrowserSession {
   }
 
   private prepare(): void {
-    const target = this.pagesFor(this.cwd);
+    const target = this.pagesFor();
     if (!target || (this.project !== undefined && target.project !== this.project)) throw new Error("the xsb app has no window open for this workspace, so there is no side-panel browser to use. Tell the user to open the workspace in the xsb app; do not switch to another browser unless they ask for one.");
     // A Hub (and its MCP connection) can outlive its window. Reopening the same project gets a fresh panel.
     if (this.pages !== target.pages) {
@@ -490,7 +489,7 @@ export class BrowserSession {
     try {
       try {
         signal.throwIfAborted();
-        if (this.contextSource) this.setContext(await this.contextSource.snapshot());
+        this.setContext(await this.contextSource.snapshot());
         result = await this.perform(name, args, signal);
       } catch (e) {
         result = { content: [{ type: "text", text: errorMessage(e) }], isError: true };
@@ -585,8 +584,8 @@ export class BrowserSession {
   }
 }
 
-/** The app serves tools; the launcher attaches the Hub's tool context, or just a cwd for older launchers. */
-export function serveBrowser(socketPath: string, pagesFor: (cwd: string, contextSocket?: string) => BrowserTarget | undefined): net.Server {
+/** The app serves tools; the launcher attaches the Hub's tool context, which also says whose pages they are. */
+export function serveBrowser(socketPath: string, pagesFor: (contextSocket: string) => BrowserTarget | undefined): net.Server {
   fs.rmSync(socketPath, { force: true });
   const server = net.createServer((socket) => {
     const conn = new Connection(socket, socket, "browser");
@@ -595,12 +594,10 @@ export function serveBrowser(socketPath: string, pagesFor: (cwd: string, context
     let tail: Promise<unknown> = Promise.resolve();
     void conn.closed.then(() => browser?.release()).catch(e => console.error("Releasing browser pages:", errorMessage(e)));
     conn.onNotification(ATTACH, (p) => {
-      if (browser || typeof p.cwd !== "string" || !p.cwd) return;
-      if (p.contextSocket === undefined && p.contextToken === undefined) browser = new BrowserSession(p.cwd, pagesFor);
-      else if (typeof p.contextSocket === "string" && p.contextSocket && typeof p.contextToken === "string" && p.contextToken)
-        browser = new BrowserSession(p.cwd, cwd => pagesFor(cwd, p.contextSocket), new BrowserContext(p.contextSocket, p.contextToken));
+      if (browser || typeof p.contextSocket !== "string" || !p.contextSocket || typeof p.contextToken !== "string" || !p.contextToken) return;
+      browser = new BrowserSession(() => pagesFor(p.contextSocket), new BrowserContext(p.contextSocket, p.contextToken));
     });
-    conn.onRequest("initialize", (p) => ({ protocolVersion: p.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "xsb-browser-mcp", version: "0.2.0" }, instructions: BROWSER_INSTRUCTIONS }));
+    conn.onRequest("initialize", (p) => ({ protocolVersion: p.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "xsb-browser-mcp", version: pkg.version }, instructions: BROWSER_INSTRUCTIONS }));
     conn.onRequest("ping", () => ({}));
     conn.onRequest("tools/list", () => ({ tools: TOOLS }));
     conn.onRequest("tools/call", (p, { signal }) => {

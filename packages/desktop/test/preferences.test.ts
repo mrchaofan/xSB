@@ -22,19 +22,11 @@ Object.assign(globalThis, {
 const prefs = await import("../renderer/preferences.js");
 beforeEach(() => { values.clear(); classes.clear(); failWrites = false; prefs.applyPreferences(); });
 
-test("appearance survives a reload while each workspace retains its own task filter", async () => {
-  values.set("xsb.ui.global", '{"density":"compact"}');
-  dataset.density = "compact";
+test("appearance survives a reload", async () => {
   prefs.saveGlobalPreferences({ theme: "dark" });
-  prefs.saveWorkspacePreferences("/films/one", { showCompleted: true });
   const reloaded = await import("../renderer/preferences.js?reload");
   assert.equal(reloaded.globalPreferences().theme, "dark");
   assert.equal(dataset.theme, "dark");
-  assert.equal(dataset.density, undefined);
-  assert.equal("density" in reloaded.globalPreferences(), false);
-  assert.equal("density" in JSON.parse(values.get("xsb.ui.global")!), false);
-  assert.equal(reloaded.workspacePreferences("/films/one").showCompleted, true);
-  assert.equal(reloaded.workspacePreferences("/films/two").showCompleted, false);
   assert.equal(reloaded.globalPreferences().showTools, false);
 });
 
@@ -42,12 +34,10 @@ test("corrupt and obsolete saved preferences fall back to usable defaults", () =
   values.set("xsb.ui.global", "broken JSON");
   assert.deepEqual(prefs.globalPreferences(), prefs.GLOBAL_DEFAULTS);
   values.set("xsb.ui.global", '{"theme":"removed","density":null,"showTools":"false"}');
-  values.set("xsb.ui.workspace:/one", '{"showCompleted":true,"obsolete":123}');
   assert.deepEqual(prefs.globalPreferences(), prefs.GLOBAL_DEFAULTS);
-  assert.deepEqual(prefs.workspacePreferences("/one"), { showCompleted: true });
 });
 
-test("other windows update appearance and notify the task list, unrelated storage does not", () => {
+test("other windows update appearance and notify the listener, unrelated storage does not", () => {
   let updates = 0;
   prefs.onPreferencesChanged(() => updates++);
   values.set("xsb.ui.global", '{"theme":"dark","showTools":false}');
@@ -56,8 +46,7 @@ test("other windows update appearance and notify the task list, unrelated storag
   storageListener({ key: "xsb.ui.global" });
   assert.equal(dataset.theme, "dark");
   assert.equal(classes.has("hide-tools"), true);
-  storageListener({ key: "xsb.ui.workspace:/one" });
-  assert.equal(updates, 2);
+  assert.equal(updates, 1);
   values.clear();
   storageListener({ key: null });
   assert.equal(dataset.theme, "light");
@@ -80,10 +69,8 @@ test("a relocated project's identity preserves drafts and side state without ove
   values.set('xsb.side:["/old","s"]', '{"tab":"catalog"}');
   values.set("xsb.active:/old", "old-agent");
   values.set("xsb.active:identity", "new-agent");
-  values.set("xsb.ui.workspace:/old", '{"showCompleted":true}');
   prefs.migrateWorkspaceState({ id: "identity", path: "/new", previousPaths: ["/old"] });
   assert.equal(values.get('xsb.draft:["identity","s"]'), values.get('xsb.draft:["/old","s"]'));
   assert.equal(values.get('xsb.side:["identity","s"]'), '{"tab":"catalog"}');
   assert.equal(values.get("xsb.active:identity"), "new-agent");
-  assert.equal(prefs.workspacePreferences("identity").showCompleted, true);
 });

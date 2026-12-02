@@ -55,16 +55,16 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 
 | 点 | 何时触发 | 载荷 | 否决的后果 |
 | - | - | - | - |
-| `task.pre_stop` | 任务将被停止、`xsb.task.ended` 追加之前：用户停止会话（`Kernel.stopSession`，只问该会话未结束的那个任务）；`Kernel.stop`：会话不在时取消任务、取消开任务的排队输入，以及中枢让任务失败（拒收、turn 失败、插入未确认） | `{ task, stopper }` | 任务保持原状；用户停止整体不生效，会话照常工作。重启结算不问 |
+| `task.pre_stop` | 用户将停止任务、`xsb.task.ended` 追加之前：停止会话（`Kernel.stopSession`，只问该会话未结束的那个任务）；`Kernel.stop`：会话不在时取消任务、取消开任务的排队输入。只问用户的停止：中枢判定的失败（拒收、turn 失败、插入未确认）和重启结算直接结束任务，不问 | `{ task }`（停止方总是用户） | 任务保持原状；用户停止整体不生效，会话照常工作 |
 | `task.pre_complete` | turn 以 `end_turn` 结束、任务在运行且没有输入延续到下一轮时；与 `xsb.turn.ended` 同一事务，提交之前 | `{ task, result, verdict: "complete" }`；可改 `result`，或改 `verdict: "fail"` 并给 `why` | 任务不完结，保持运行，下一句话仍并入它 |
-| `message.pre_deliver` | 用户的话被接受时（`Kernel.accept`）：事务里已说了 `xsb.task.created`（开任务时）和 `xsb.inbox.added`，尚未提交，台账尚未记录 | `{ to, from, item }`（`item.kind`、`item.taskId` 表明是开任务还是并入） | 拒收：同一次提交里台账 `discarded_unseen`、离开收件箱、它开的任务以 `error` 结束；客户端的 prompt 以错误应答 |
-| `message.pre_submit` | 紧接 `message.pre_deliver` 之后，生成交给会话的内容；上下文恢复后重新交出输入之前再问一次 | `{ to, from, item, prompt }`；可改写 `prompt`（收件箱与对话记录保留原文） | 同上拒收；恢复时该输入从 turn 中丢弃 |
+| `message.pre_submit` | 生成交给会话的内容。首次在用户的话被接受时（`Kernel.accept`）：事务里已说了 `xsb.task.created`（开任务时）、`xsb.inbox.added` 和台账 `submitted`，尚未提交；上下文恢复后重新交出输入之前再问一次 | `{ to, item, prompt, again }`（`item.kind`、`item.taskId` 表明是开任务还是并入；`again`：首次为 `false`，恢复后重新交出为 `true`）；可改写 `prompt`（收件箱与对话记录保留原文） | 拒收：同一次提交里台账 `discarded_unseen`、离开收件箱、它开的任务以 `error` 结束；首次时客户端的 prompt 以错误应答，恢复时该输入从 turn 中丢弃 |
 | `acp.pre_unowned_run` | 后端报 `running`，而这段执行不属于任何 turn（无主 run），`xsb.run.started` 追加之前 | `{ agentId, sessionId, run, action: "show" }`；可改 `action: "stop"` | 与 `stop` 相同：请求后端取消这段执行。`xsb.run.started` 照写（执行确实开始了），不创建 turn 或任务 |
 
 ### 审查结论
 
-- **裁决点全部保留，时机不变**。事件化之后它们仍在“追加之前”：内核的三个点都在 `State.atomic` 里、事件提交之前；`acp.pre_unowned_run` 在 `xsb.run.started` 之前。
-- **`message.pre_deliver` 的时机仍合理**：它看到的任务和收件箱是事务里已说、未提交的视图，处理者可以读 `hub.state.tasks` 拿到新任务。否决时，开任务、拒收、任务结束合成一次提交，观察者看到的是同一个 `seq` 上的“建了又拒”，不会先收到一个之后才失败的任务。
+- **裁决点都在追加之前**：内核的三个点都在 `State.atomic` 里、事件提交之前；`acp.pre_unowned_run` 在 `xsb.run.started` 之前。
+- **`message.pre_submit` 的首次时机仍合理**：它看到的任务和收件箱是事务里已说、未提交的视图，处理者可以读 `hub.state.tasks` 拿到新任务。否决时，开任务、拒收、任务结束合成一次提交，观察者看到的是同一个 `seq` 上的“建了又拒”，不会先收到一个之后才失败的任务。
+- **`task.pre_stop` 只问用户的停止**：中枢判定的失败不是可以商量的停止，否决它只会让任务卡在 `queued` 或 `running`，所以直接结束。
 - **`task.pre_complete` 的载荷不变**：`result` 来自 `transcript` 投影，此时 turn 的输出已提交。
 - **`acp.pre_unowned_run` 不能阻止记录**：执行已经在后端开始，记录 `xsb.run.started` 是事实；`stop` 只决定是否取消它。载荷里的 `run` 是副本，改它不影响记录。
 - **请求不设钩子点，也不由观察驱动**：授权、表单、URL 交互（`requests.ts`）的撤销必须在状态变化的同一同步段里生效，所以由会话在状态变化处直接调用 `Requests.cancel`：turn 建立时撤销旧 turn 的请求，先于 `xsb.turn.started`；turn 结束时撤销本轮请求（正常结束保留异步问题），先于 `xsb.turn.ended`；用户停止撤销本轮请求，先于 `live.turn.changed`；换绑（先于 `xsb.backend.bound`）、进程退出和中枢关闭进程（`BackendBinding.retire` → `rotateBridge`）撤销该绑定的全部请求，都先于 `live.backend.detached`。观察者总是看到撤销之后的状态。请求的打开与结算只通过 `agentChanged` 刷新客户端看到的状态，不是扩展接口。

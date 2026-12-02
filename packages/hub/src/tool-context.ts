@@ -14,7 +14,7 @@ export function contextServer(server: McpServer, socket: string, token: string):
   ] };
 }
 
-/** Tools may observe runtime turns, but cannot enqueue mail. */
+/** Tools may observe their session's turns, read-only. */
 export function serveToolContext(hub: Hub, conn: Connection, lookup: (token: string) => ContextOwner | undefined): void {
   let owner: ContextOwner | undefined;
   let token = "";

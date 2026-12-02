@@ -59,13 +59,9 @@ test("a browser connection belongs to the Hub that launched it even with nested 
     t.after(() => ws.close());
     return ws;
   });
-  assert.equal(Workspace.forBrowser(projects, shared, projects[1].paths.socket("mcp")), projects[1]);
-  assert.equal(Workspace.forBrowser(projects, child, projects[0].paths.socket("mcp")), projects[0]);
-  assert.equal(Workspace.forBrowser(projects, child, "unknown.sock"), undefined);
-  assert.equal(Workspace.forBrowser(projects, path.join(child, "src")), projects[1]);
-  assert.equal(Workspace.forBrowser([projects[0]], child), undefined);
-  assert.equal(Workspace.forBrowser([projects[0]], shared), projects[0]);
-  assert.throws(() => Workspace.forBrowser(projects, shared), /several xsb workspaces/i);
+  assert.equal(Workspace.forBrowser(projects, projects[1].paths.socket("mcp")), projects[1]);
+  assert.equal(Workspace.forBrowser(projects, projects[0].paths.socket("mcp")), projects[0]);
+  assert.equal(Workspace.forBrowser(projects, "unknown.sock"), undefined);
 });
 
 test("tool status patches retain input/output and the original tool description", async () => {

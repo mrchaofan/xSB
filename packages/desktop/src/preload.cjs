@@ -7,14 +7,14 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 const METHODS = [
   "load", "pickFolder", "open", "newWindow", "closeWindow", "windowColors",
   "history", "showHistory", "send", "answerQuestion", "cancelMessage", "cancel", "cancelBackground", "clear", "permit",
-  "composerState", "setComposerOption", "newSession", "renameConversation", "setAvatar", "setBackend", "migrate", "deleteConversation", "cleanUp", "conversationFiles", "backends", "locateProgram", "cliConfig", "revealCliConfig", "installCli", "checkCli",
+  "composerState", "setComposerOption", "newSession", "renameConversation", "setAvatar", "setBackend", "migrate", "deleteConversation", "cleanUp", "conversationFiles", "backends", "locateProgram", "revealCliConfig", "installCli", "checkCli",
   "arkStatus", "arkModels", "arkLogin", "arkCancelLogin", "arkBind",
   "openPage", "page", "pageWindow", "overlay", "overlayDone",
   "limitSettings", "setLimit", "projectLanguage", "setProjectLanguage",
   "consultationSettings", "setConsultation",
   "setAutoArchive", "setConversationArchived",
   "plugins", "setPluginEnabled", "approvePlugin", "reloadPlugins", "revealPlugins",
-  "pluginApprovals", "revokePluginApproval",
+  "revokePluginApproval",
   "readClipboardImages", "copyText", "openArtifact", "revealArtifact", "refreshArtifact", "contextMenu",
 ];
 

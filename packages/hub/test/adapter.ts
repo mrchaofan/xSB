@@ -1,16 +1,16 @@
 /**
- * What an agent without an ACP entry point has to provide.
+ * What an agent without an ACP entry point has to provide, for the tests to
+ * run it as a backend (third-party-agent.ts).
  *
- * `serveAdapter` (serve.ts) turns an implementation of this into "a command
- * that speaks ACP on stdio", which is the only thing xsb knows a backend to
- * be. What differs between such agents belongs in the implementation and its
- * configuration; nothing upstream of it changes.
+ * `serveAdapter` (serve-adapter.ts) turns an implementation of this into "a
+ * command that speaks ACP on stdio", which is the only thing xsb knows a
+ * backend to be: the hub cannot tell it from an official ACP entry point.
  */
 import type { ContentBlock, McpServer, SessionUpdate, StopReason } from "@xsb/protocol";
 
 export type AdapterSession = {
   cwd: string;
-  /** Tools the agent must be able to reach, among them xsb's collaboration tools. */
+  /** Tools the agent must be able to reach. */
   mcpServers: McpServer[];
   /** Standing instructions. Only given when the adapter reports `systemPrompt`. */
   systemPrompt?: string;

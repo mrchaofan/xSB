@@ -29,10 +29,8 @@ import fs from "node:fs";
 import { updateJsonFile, atomicWrite } from "@xsb/hub";
 import path from "node:path";
 import { run, type AgentCli, type Runner } from "./agent-cli.ts";
-import type { Clis } from "./clis.ts";
+import { quote, type Clis } from "./clis.ts";
 
-/** The official overview of the plans, with where to buy one: arkcli itself buys only from a terminal. */
-export const PLAN_GUIDE = "https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-plan-overview";
 /** The plan's own routing model: Ark picks the model per request. */
 export const ROUTED_MODEL = "ark-code-latest";
 /** Profile and model names go into launcher scripts: only these characters. */
@@ -62,13 +60,6 @@ export type ArkState = "broken" | "unauthenticated" | "noPlan" | "ready";
 export type ArkStatus = { state: ArkState; version?: string; path?: string; issue?: "timeout" | "execution" | "auth"; plans: ArkPlan[]; bindings: Partial<Record<AgentCli, ArkBinding>> };
 export type ArkModel = { name: string; context?: number };
 export type ArkProfile = { profile: string; name: string; type: string; baseUrl: string };
-/**
- * Why xSB's agent that uses a plan cannot use it now: arkcli is signed out, the plan is gone or has expired, or arkcli
- * cannot be asked (it does not run, or gives no answer).
- */
-export type ArkProblem = "signedOut" | "planGone" | "unavailable";
-/** An agent's credentials when they are Ark's (`Ark.agentCheck`): its own sign-in is not what it uses then. */
-export type ArkAgentCheck = { state: "ready" | "unauthenticated" | "unknown"; via: "ark"; ark?: ArkProblem; issue?: "timeout" };
 
 /** The one JSON value arkcli answers: all of stdout, or the error envelope on stderr. Notices around it are skipped. */
 export function arkAnswer(stdout: string, stderr = ""): any {
@@ -97,8 +88,6 @@ const planOf = (p: any): ArkPlan | null => typeof p?.name === "string" && typeof
   ? { profile: p.name, name: String(p.display_name || p.name), type: p.type, tier: p.plan_tier || undefined, expiresAt: p.expires_at || undefined,
       expired: !!p.expires_at && Date.parse(p.expires_at) < Date.now() }
   : null;
-
-const shQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export class Ark {
   /** The shipped arkcli (`shippedArkcli`), or null where there is none. */
@@ -140,24 +129,6 @@ export class Ark {
     if (!status?.logged_in) return { state: "unauthenticated", version, path: file, issue: status ? undefined : auth.timedOut ? "timeout" : "auth", plans: [], bindings };
     const plans = (Array.isArray(status.profiles_summary) ? status.profiles_summary : []).map(planOf).filter((p: ArkPlan | null): p is ArkPlan => !!p);
     return { state: plans.some((p: ArkPlan) => !p.expired) ? "ready" : "noPlan", version, path: file, plans, bindings };
-  }
-
-  /**
-   * Whether xSB's `name` can use the plan it is bound to, as its sign-in is checked otherwise (agent-cli.ts): null when
-   * it uses its own configuration. Like that check, it asks arkcli locally and sends no model request.
-   */
-  async agentCheck(name: AgentCli): Promise<ArkAgentCheck | null> {
-    const binding = this.bindings()[name];
-    if (!binding) return null;
-    const status = await this.status();
-    if (status.state === "unauthenticated") {
-      return status.issue ? { state: "unknown", via: "ark", ark: "unavailable", ...(status.issue === "timeout" ? { issue: "timeout" as const } : {}) }
-        : { state: "unauthenticated", via: "ark", ark: "signedOut" };
-    }
-    if (status.state === "broken") return { state: "unknown", via: "ark", ark: "unavailable" };
-    const plan = status.plans.find((p) => p.profile === binding.profile);
-    if (!plan || plan.expired) return { state: "unauthenticated", via: "ark", ark: "planGone" };
-    return { state: "ready", via: "ark" };
   }
 
   private arkcli(): string {
@@ -284,7 +255,7 @@ export function arkLaunch(binding: ArkBinding | undefined, program: string, wind
   const lines = launchLines(binding, program, windows, arkcli);
   const claude = dir && claudeFiles(dir);
   if (program !== "claude" || windows || !claude || !agent || !fs.existsSync(claude.program)) return { lines };
-  return { lines: [...lines, `export XSB_ARK_CLAUDE=${shQuote(agent)} XSB_ARK_CLAUDE_SETTINGS=${shQuote(claude.settings)}`], executable: claude.program };
+  return { lines: [...lines, `export XSB_ARK_CLAUDE=${quote(agent)} XSB_ARK_CLAUDE_SETTINGS=${quote(claude.settings)}`], executable: claude.program };
 }
 
 function launchLines(binding: ArkBinding, program: string, windows: boolean, arkcli: string | null): string[] {
@@ -305,11 +276,11 @@ function launchLines(binding: ArkBinding, program: string, windows: boolean, ark
     ].filter(Boolean);
   }
   return [
-    `XSB_ARK_API_KEY=${arkcli ? `$(${shQuote(arkcli)} profile apikey get --profile ${shQuote(binding.profile)} --format json --transform api_key 2>/dev/null | tr -d '"\\r\\n')` : ""}`,
-    `[ -n "$XSB_ARK_API_KEY" ] || { echo ${shQuote(message)} >&2; exit 1; }`,
+    `XSB_ARK_API_KEY=${arkcli ? `$(${quote(arkcli)} profile apikey get --profile ${quote(binding.profile)} --format json --transform api_key 2>/dev/null | tr -d '"\\r\\n')` : ""}`,
+    `[ -n "$XSB_ARK_API_KEY" ] || { echo ${quote(message)} >&2; exit 1; }`,
     `export XSB_ARK_API_KEY`,
     ...unset.map((key) => `unset ${key}`),
-    ...Object.entries(env).map(([key, value]) => `export ${key}=${value.startsWith("$") ? `"${value}"` : shQuote(value)}`),
+    ...Object.entries(env).map(([key, value]) => `export ${key}=${value.startsWith("$") ? `"${value}"` : quote(value)}`),
   ];
 }
 

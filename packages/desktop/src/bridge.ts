@@ -64,19 +64,18 @@ export type Artifact = { missing?: boolean; sessionIds?: string[]; fileUri?: str
  */
 export type PageView = { sessionId?: string; id: string; url: string; title: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; window: boolean; pinned: boolean; agent: boolean; background?: boolean; controlling?: boolean; annotating?: boolean; annotations?: number; tone?: "claude" | "default"; error?: string; favicon?: string };
 
+/** How far something done to several agents got: their ids, and why it stopped if it did. */
+export type Progress = { done: string[]; failed?: string; error?: string };
+
 /**
  * `missing` is set when the backend is one of the known agents and its
  * program cannot be found: the program's name, for the user to say where it is (`locateProgram`, clis.ts).
  */
-/** How far something done to several agents got: their ids, and why it stopped if it did. */
-export type Progress = { done: string[]; failed?: string; error?: string };
-
 export type BackendView = { name: string; command: string; installed: boolean; missing?: string; cli?: "codex" | "claude"; configPath?: string;
-  /** What the user runs in a terminal to sign the agent's program in: by its path when the terminal would not find it. */
   /** The Volcengine Ark plan xSB's agent uses instead of its own configuration (ark.ts). */
   ark?: { profile: string; model: string } };
 
-export type { CliCheck, CliConfig } from "./agent-cli.ts";
+export type { CliCheck } from "./agent-cli.ts";
 export type { ArkModel, ArkPlan, ArkStatus } from "./ark.ts";
 
 /** Everything a window shows at first. A window without a workspace gets `{ workspace: null, recent }` instead. */

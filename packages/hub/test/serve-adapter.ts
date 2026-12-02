@@ -1,5 +1,5 @@
 /**
- * The one wrapper: serves ACP v2 on a byte stream pair and maps it onto an `AgentAdapter`.
+ * The wrapper of the tests' third-party agent: serves ACP v2 on a byte stream pair and maps it onto an `AgentAdapter`.
  *
  * The result is indistinguishable, to the hub, from an agent with an official ACP entry point. ACP v2's lifecycle is
  * kept here once for every adapter: a prompt is answered with its message id when it is inserted; work is reported

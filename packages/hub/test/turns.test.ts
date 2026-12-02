@@ -96,10 +96,10 @@ function setup(t: test.TestContext, reopen?: string) {
   };
   const unread = (id: string) => {
     if (!(session as any).offered) heldMessageIds.add(id);
-    const item: MailItem = { id, to: B, from: { kind: "user" }, kind: "message", prompt: [text(id)], ts: "" };
+    const item: MailItem = { id, to: B, kind: "message", prompt: [text(id)], ts: "" };
     state.commit(sessionStream(item.to.sessionId), [{ type: "xsb.inbox.added", data: { item: item } }]);
     kernel.mark(id, "submitted");
-    return session.steer({ item, origin: { ...item.from, messageId: id }, prompt: [text(id)] })!;
+    return session.steer({ item, origin: { kind: "user", messageId: id }, prompt: [text(id)] })!;
   };
   // Clear bounded stop timers even when an assertion fails before confirmation.
   t.after(async () => {
@@ -311,7 +311,7 @@ test("handoff content yields budget to the new instructions without losing its r
   const { ref, relativeFile } = contextRef(state.blobs, body);
   session.note("xsb.context.handoff", { ref });
   (session.context as any).handoffPreface = body;
-  session.context.preface(body);
+  (session.context as any).preface(body);
   const task = give(B, "x".repeat(20000)); await settle();
   assert.equal(session.current?.inserted, true);
   assert.ok(prompts[0].includes(relativeFile));
@@ -405,7 +405,7 @@ test("execution evidence survives restart and prevents an interrupted input bein
   (restarted.binding as any).ensure = () => { throw new Error("must not replay"); };
   hub.live.set(B.sessionId, restarted);
   const count = prompts.length;
-  restarted.enqueue({ item, origin: { ...item.from, messageId: item.id, taskId: task.id, role: "task" }, prompt: [text(task.instructions)] });
+  restarted.enqueue({ item, origin: { kind: "user", messageId: item.id, taskId: task.id, role: "task" }, prompt: [text(task.instructions)] });
   await settle();
   assert.equal(prompts.length, count);
   assert.equal(state.tasks.get(task.id)!.status, "failed");
@@ -534,8 +534,8 @@ test("after a restart, neither an unanswered nor a declined pre-restart input is
 
   // The backend's own -32800 is an answer: that input was not inserted, so a restart gives it again.
   const third = setup(t);
-  const item: MailItem = { id: "declined", to: third.B, from: { kind: "user" }, kind: "message", prompt: [text("declined once")], ts: "" };
-  const about = { agentId: third.B.agentId, sessionId: third.B.sessionId, from: item.from };
+  const item: MailItem = { id: "declined", to: third.B, kind: "message", prompt: [text("declined once")], ts: "" };
+  const about = { agentId: third.B.agentId, sessionId: third.B.sessionId };
   third.state.commit(sessionStream(item.to.sessionId), [{ type: "xsb.inbox.added", data: { item: item } }]);
   third.kernel.given([{ messageId: item.id, about }], "backend-b-1", item.id);
   third.kernel.declined([item.id]);

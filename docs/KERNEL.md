@@ -13,7 +13,7 @@ Delivery（delivery.ts）──先──▶ Kernel（kernel.ts）：用户任务
         └──后──▶ LiveSession ────┘ SessionLedger：输入交出、未收、回执、turn 结束
                  （session.ts）──ACP v2──▶ Backend（backend.ts）
                  部件：BackendBinding（binding.ts）、ContextBudget（budget.ts）、RunTracker（runs.ts）、
-                       BackgroundWork（background.ts）、SessionFeed（feed.ts）、Composer（composer.ts）
+                       BackgroundWork（background.ts）、SessionFeed（feed.ts，含输入框控件）
 ```
 
 - **Kernel 只操作抽象对象**：主体（`Principal`：用户或中枢）、任务、消息、事件。它不引用 ACP、会话、后端或客户端，也从不回调它们：所有调用都是别人调它。[test/kernel.test.ts](../packages/hub/test/kernel.test.ts) 不起任何进程就能测它。
@@ -37,7 +37,7 @@ claude-agent-acp 和 codex-acp 都实现了 ACP v2 草案（`@agentclientprotoco
 | `state_update`：`running` / `requires_action` / `idle`（带 `stopReason`） | run 的边界；turn 结束与隐式完结的信号 |
 | `session/resume`，`replayFrom` 重放历史 | 重启或换进程后恢复后端会话；客户端用它读取对话记录 |
 
-只说 v1 的后端在握手时被拒绝。没有 ACP 入口的三方 agent 由 [@xsb/adapter](../packages/adapter) 封装成 v2。
+只说 v1 的后端在握手时被拒绝。没有 ACP 入口的三方 agent 要自己包一层说 v2 的程序再登记为后端（[DESIGN.md](DESIGN.md) 2.3）。
 
 **turn** 是中枢授权的一段串行执行：从交给后端的第一条 prompt 起，到后端报 `idle` 且交出的输入都已有回执为止。每个会话同时只有一批 prompt 处于"已交给后端、未插入"，之后的用户输入在中枢里等这批回执。
 
@@ -79,7 +79,7 @@ queued ──输入交给后端──► running ──► 结束
 | 点 | 类型 | 内置处理者 |
 | - | - | - |
 | `task.pre_stop` / `task.pre_complete` | 裁决 | 无 |
-| `message.pre_deliver` / `message.pre_submit` | 裁决 | 无 |
+| `message.pre_submit` | 裁决 | 无 |
 | `xsb.task.`（订阅） | 观察 | 推给客户端（`tasks/update`）、归档刷新 |
 | `xsb.ledger.marked`（订阅） | 观察 | 推给客户端（`messages/update`） |
 
@@ -88,7 +88,7 @@ queued ──输入交给后端──► running ──► 结束
 
 ## 6. 投递
 
-`Delivery.fromUser` 在会话流的一次提交里（`State.atomic`）：写入"已接受"（`xsb.input.accepted`，显示为 `dev.xsb/accepted`），再由 `Kernel.accept` 开任务或并入、把消息放进收件箱、问 `message.pre_deliver`（否决则拒收）、台账记 `submitted`、问 `message.pre_submit` 生成给会话的内容（否决则拒收）。拒收的消息记 `discarded_unseen` 并离开收件箱，它开的任务以 `error` 结束。事务提交后才交给会话：会话有运行中且未停止的 turn 就并入（`steer`），否则排队自成一轮（`enqueue`）。等插入回执后应答客户端。
+`Delivery.fromUser` 在会话流的一次提交里（`State.atomic`）：写入"已接受"（`xsb.input.accepted`，显示为 `dev.xsb/accepted`），再由 `Kernel.accept` 开任务或并入、把消息放进收件箱、台账记 `submitted`、问 `message.pre_submit` 生成给会话的内容（否决则拒收；上下文恢复后重新交出时再问一次，`again` 为真）。拒收的消息记 `discarded_unseen` 并离开收件箱，它开的任务以 `error` 结束。事务提交后才交给会话：会话有运行中且未停止的 turn 就并入（`steer`），否则排队自成一轮（`enqueue`）。等插入回执后应答客户端。
 
 同一 messageId 再发：已插入就直接应答，在途就等原来那份的回执，已丢弃或插入未确认就返回该状态，从不投第二份。
 

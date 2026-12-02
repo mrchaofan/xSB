@@ -36,7 +36,6 @@ import type { Publisher } from "./publications.ts";
 import { Paths } from "./paths.ts";
 import { Requests } from "./requests.ts";
 import { conversationPrompt, conversationRecord, migrationHandoff } from "./prompts.ts";
-import type { ToolOrigin } from "./prompts.ts";
 import { contextRef } from "./context.ts";
 import { historyFiles } from "./history.ts";
 import { TRANSCRIPT, turnsSinceCleared } from "./transcript.ts";
@@ -122,7 +121,7 @@ export class Hub {
       if (agentId && this.toolsPending.has(agentId)) setImmediate(() => this.retool(agentId));
     });
     this.on("live.turn.changed", () => this.archive.refreshSoon());
-    // One conversation per agent (docs/DESIGN.md): sessions a client once opened besides it are history, not live.
+    // One conversation per agent (docs/DESIGN.md): its main session is the one that runs.
     for (const rec of this.state.sessions.values()) if (rec.main) this.track(new LiveSession(this, rec));
   }
 
@@ -188,10 +187,9 @@ export class Hub {
   }
 
   async shutdown(): Promise<void> {
-    this.stopping = true;
+    this.fence();
     this.archive.close();
     this.requests.close();
-    this.fence();
     await this.backends.close();
     if (!this.failedStorage) this.state.close();
     fs.rmSync(this.paths.socket("acp"), { force: true });
@@ -239,11 +237,8 @@ export class Hub {
   }
 
   /** The plugins' tool servers (read from their folders on every use), then the client's; a name taken earlier is not repeated. */
-  toolServers(clientMcp: McpServer[] = []): { server: McpServer; from: ToolOrigin; pluginId?: string; revision?: string }[] {
-    const all = [
-      ...activePlugins(this.paths).map((t) => ({ ...t, from: "plugin" as const })),
-      ...clientMcp.map((server) => ({ server, from: "client" as const })),
-    ];
+  toolServers(clientMcp: McpServer[] = []): { server: McpServer; pluginId?: string; revision?: string }[] {
+    const all = [...activePlugins(this.paths), ...clientMcp.map((server) => ({ server }))];
     const seen = new Set<string>();
     return all.filter((t) => !seen.has(t.server.name) && seen.add(t.server.name));
   }
@@ -316,7 +311,7 @@ export class Hub {
   ): LiveSession {
     const id = initial?.agentId ?? newId("chat"), sessionId = newId("ses"), named = title?.trim();
     backendSpec(backend, id);
-    const agent: AgentSpec = { id, conversation: true, name: named || (this.language === "zh-CN" ? "新会话" : "New session"),
+    const agent: AgentSpec = { id, name: named || (this.language === "zh-CN" ? "新会话" : "New session"),
       description: "", backend, workspace: this.paths.project, createdAt: now() };
     this.state.atomic(() => {
       this.state.commit(sessionStream(sessionId), [
@@ -397,12 +392,10 @@ export class Hub {
       return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file;
     });
     const handoff = migrationHandoff({ why: "migrated", title, from: agent.backend, to: backend }, turns, record.relativeFile, files);
-    const created = this.createConversation(backend, title, undefined, {
+    return this.createConversation(backend, title, undefined, {
       agentId: newId("chat"), migratedFrom: { title, backend: agent.backend, ref: record.ref },
       boundary: { kind: "migrated", backend, from: title, handoff: true }, handoff: contextRef(this.state.blobs, handoff).ref,
     });
-    this.agentChanged(created.agentId);
-    return created;
   }
 
   /** `Agents.delete`: a user stop first, then its turn's end; work that will not end in time refuses it. Records stay until `purgeDeleted`. */
@@ -460,17 +453,11 @@ export class Hub {
     return { conversations: deleted.length, bytes };
   }
 
+  /** A conversation's main session: made with it (`createConversation`). */
   mainSession(agentId: string): LiveSession {
     const rec = this.state.mainSession(agentId);
-    if (rec) return this.live.get(rec.id)!;
-    this.agent(agentId);
-    const sessionId = newId("ses");
-    this.state.atomic(() => {
-      this.state.commit(sessionStream(sessionId), [{ type: "xsb.session.started", data: { agentId, main: true } }]);
-      this.state.commit(PROJECT, [{ type: "xsb.session.created", data: { sessionId, agentId, main: true } }]);
-    });
-    const session = this.track(new LiveSession(this, this.state.session(sessionId)!));
-    this.agentChanged(agentId);
+    const session = rec && this.live.get(rec.id);
+    if (!session) throw RpcError.notFound(`main conversation of ${agentId}`);
     return session;
   }
 
@@ -488,7 +475,7 @@ export class Hub {
     session.bridgeToken = newId("tok");
   }
 
-  /** Every stdio tool receives read-only runtime identity, never messaging rights. */
+  /** Every stdio tool receives the read-only runtime identity of its session (tool-context.ts). */
   withToolContext(server: McpServer, session: LiveSession): McpServer {
     if (server.type !== "stdio") return server;
     for (const [token, owner] of this.contextTokens)

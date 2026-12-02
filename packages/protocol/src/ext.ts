@@ -33,7 +33,6 @@ export const NS = "dev.xsb";
  * of sessions nobody is attached to, so an unattended agent is never stuck.
  */
 export type AgentSpec = {
-  conversation?: boolean;
   /** Bundled avatar ID. Empty or absent uses the default. */
   avatar?: string;
   id: string;
@@ -226,7 +225,7 @@ export type Principal = { kind: "user" } | { kind: "system" };
 export type EndReason = "completed" | "failed" | "cancelled" | "error" | "interrupted";
 
 /** Captured when work is accepted, independent of the turn active when an observer handles it. */
-export type ExecutionSource = { agentId: string; sessionId: string; turnId: string | null; backendSessionId?: string; contextEpoch?: number; stepId?: string };
+export type ExecutionSource = { agentId: string; sessionId: string; turnId: string | null; backendSessionId?: string; contextEpoch?: number };
 
 export type Task = {
   source?: ExecutionSource;
@@ -268,7 +267,7 @@ export const Tasks = {
  * -32800 of a prompt cancelled before it. Current output or idle never advances input confirmation.
  */
 export type LedgerState = "submitted" | "inserted" | "inserted_unprocessed" | "discarded_unseen" | "insertion_uncertain";
-export type LedgerEntry = { messageId: string; agentId: string; sessionId: string; from: Origin; taskId?: string; state: LedgerState; ts: string; discardReason?: DiscardReason; offered?: { backendSessionId: string; key: string } };
+export type LedgerEntry = { messageId: string; agentId: string; sessionId: string; taskId?: string; state: LedgerState; ts: string; discardReason?: DiscardReason; offered?: { backendSessionId: string; key: string } };
 export const Ledger = {
   update: `_${NS}/messages/update`,
   /**
@@ -337,7 +336,7 @@ export const Discarded = { key: `${NS}/discarded` } as const;
  * it is that message.
  */
 export type Discarded = { messageId: string; origin: OriginMeta; content: ContentBlock[]; reason?: DiscardReason; detail?: string };
-export type DiscardReason = "stopped" | "failed" | "too_large" | "refused" | "expired" | "abandoned" | "uncertain" | "interrupted";
+export type DiscardReason = "stopped" | "failed" | "too_large" | "refused" | "abandoned" | "uncertain" | "interrupted";
 
 /**
  * The user's message as xsb accepted it, before it is in the model's conversation: recorded, so that a reader of the
@@ -467,10 +466,8 @@ export function languageOf(tags: (string | undefined)[]): Language {
 /**
  * Origin: who a message in a session came from.
  *
- * A session receives input from its user. Records from before agents stopped
- * handing work to each other also name agents and the hub (`agent`, `system`).
- * ACP has one input kind (the user message), so the source is carried
- * as `_meta["dev.xsb/origin"]` on
+ * A session receives input from its user. ACP has one input kind (the user
+ * message), so the source is carried as `_meta["dev.xsb/origin"]` on
  *   - `session/prompt` params                (towards an agent)
  *   - `user_message_chunk` updates           (towards a client)
  * A party that ignores it sees an ordinary user message.
@@ -498,17 +495,12 @@ export type BackendRun = { id: string; turnId: string | null };
 /** On session_info_update: a durable boundary. On backend output: the execution it came from. */
 export type RunUpdate = BackendRun & { state: "running" | "idle"; stopReason?: StopReason; origin?: unknown };
 
-export type Origin =
-  | { kind: "user" }
-  | { kind: "agent"; agentId: string; sessionId: string }
-  | { kind: "system" };
-
-export type OriginMeta = Origin & {
+export type OriginMeta = Principal & {
   messageId?: string;
   taskId?: string;
   turnId?: string;
-  /** What the message is: free text, a task, or a task's result. */
-  role?: "message" | "task" | "task_result";
+  /** What the message is: more of a task, or its first. */
+  role?: "message" | "task";
   /** True when it went into running work. */
   steered?: boolean;
 };

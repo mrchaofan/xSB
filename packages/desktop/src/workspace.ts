@@ -1,4 +1,3 @@
-import { TerminalViews } from "./terminal-views.ts";
 /**
  * One project's workspace: an ACP connection to the project's hub, turned into
  * what the renderer shows (bridge.ts).
@@ -10,19 +9,21 @@ import { TerminalViews } from "./terminal-views.ts";
  * requests the user has not yet answered.
  */
 import { randomUUID } from "node:crypto";
+import pkg from "../package.json" with { type: "json" };
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-import { findProject, hubSocket, initProject } from "@xsb/hub";
+import { atomicWrite, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
 import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
-import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
+import type { Activity, Artifact, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
 import { append } from "./content.ts";
 import type { Content } from "./content.ts";
 import { artifactKind, artifactPath } from "./artifact-link.ts";
+import { TerminalViews } from "./terminal-views.ts";
 
 export const ARTIFACT_SCHEME = "xsb-artifact";
 
@@ -121,7 +122,7 @@ export class Workspace {
     const workspace = new Workspace(paths, conn, say, emit, notify, interactions);
     await conn.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      info: { name: "xsb-desktop", version: "0.1.0" },
+      info: { name: "xsb-desktop", version: pkg.version },
       // An observer of all agents, and a transcript: sent its own input too, when it gets into the conversation.
       capabilities: { session: { promptSuggestions: {}, commands: { skill: {} } }, elicitation: { form: {}, ...(interactions.url ? { url: {} } : {}) }, _meta: { [Agents.capability]: {}, [History.capability]: {}, [SessionControls.capability]: {}, [OriginExt.capability]: {}, [LanguageExt.key]: language } },
     }).catch(error => { workspace.close(); throw error; });
@@ -214,18 +215,9 @@ export class Workspace {
     return this.agents.get(agentId)?.mainSessionId;
   }
 
-  /** Each Hub gives its browser launcher its own tool-context socket. Older launchers provide only their cwd. */
-  static forBrowser(projects: Iterable<Workspace>, cwd: string, contextSocket?: string): Workspace | undefined {
-    const known = [...projects];
-    if (contextSocket !== undefined) return known.find(w => w.paths.socket("mcp") === contextSocket);
-    const real = (dir: string): string => {
-      try { return fs.realpathSync.native(dir); } catch { return path.resolve(dir); }
-    };
-    const dir = real(cwd);
-    const root = findProject(dir);
-    const matches = known.filter(w => w.paths.project === root || [...w.agents.values()].some(agent => real(agent.workspace) === dir));
-    if (matches.length > 1) throw new Error("Several xsb workspaces use this directory. Restart the agent with the current browser launcher to select its workspace.");
-    return matches[0];
+  /** Each Hub gives its browser launcher its own tool-context socket: the workspace whose Hub that is. */
+  static forBrowser(projects: Iterable<Workspace>, contextSocket: string): Workspace | undefined {
+    return [...projects].find(w => w.paths.socket("mcp") === contextSocket);
   }
 
   /** Everything of the workspace that the window shows at first. What changes afterwards arrives as events. */
@@ -277,9 +269,9 @@ export class Workspace {
   }
 
   /** The backends of this machine, as the hub that starts them sees them now. */
-  async backends(): Promise<BackendView[]> {
+  async backends(): Promise<BackendInfo[]> {
     const { backends } = await this.conn.request<{ backends: BackendInfo[] }>(Backends.list);
-    return backends.map((b) => ({ name: b.name, command: [b.command, ...b.args].join(" "), installed: b.installed }));
+    return backends;
   }
 
   // ---- agents and their transcripts -------------------------------------------
@@ -356,7 +348,6 @@ export class Workspace {
     return session;
   }
 
-  /** Show an entry of an agent's transcript, in place of the one with its id if there is one. Nothing, once the agent is gone. */
   private imageReferences(update: SessionUpdate): SessionUpdate {
     const content = (block: any) => {
       const ref = block?._meta?.[History.imageKey] as HistoryImage | undefined;
@@ -484,6 +475,7 @@ export class Workspace {
     if (!this.replaying && (prior === false || !complete)) this.emit({ agentId, partialTurnIds: this.partialTurnIds(agentId) });
   }
 
+  /** Show an entry of an agent's transcript, in place of the one with its id if there is one. Nothing, once the agent is gone. */
   private put(agentId: string, entry: Entry): void {
     const entries = this.transcripts.get(agentId);
     if (!entries) return;
@@ -849,10 +841,7 @@ export class Workspace {
   }
 
   private writeOutbox(outbox: Record<string, unknown>): void {
-    fs.mkdirSync(path.dirname(this.outboxFile), { recursive: true });
-    const temporary = `${this.outboxFile}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(outbox));
-    fs.renameSync(temporary, this.outboxFile);
+    atomicWrite(this.outboxFile, JSON.stringify(outbox));
   }
 
   /** Kept on disk until xsb has the message: a restart in between still shows it, as not delivered. */
@@ -1056,10 +1045,6 @@ export class Workspace {
   }
 
   // ---- artifacts --------------------------------------------------------------
-
-  canServeArtifact(file: string): boolean {
-    return this.artifacts.has(file);
-  }
 
   private resolveArtifactLink(href: string, agentId?: string, baseFile?: string): string {
     const agent = agentId ? this.agents.get(agentId) : undefined;

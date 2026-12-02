@@ -16,7 +16,7 @@ import { atomicWrite, ensureDirectory } from "@xsb/store";
 import { lockFile } from "./lock.ts";
 import type { Paths } from "./paths.ts";
 
-/** A command that speaks ACP on stdio: an agent's official entry point and an @xsb/adapter wrapper alike. */
+/** A command that speaks ACP on stdio: an agent's official entry point, or a wrapper of one without. */
 export type BackendSpec = {
   /** Preserve AIR-only suggestions of released Codex adapters; false disables the compatibility handshake. */
   airCompatibility?: boolean;
@@ -77,7 +77,7 @@ type ProjectConfig = {
   plugins?: PluginSettings;
 };
 
-export type PluginApproval = { fingerprint: string; project: string; plugin: string; approvedAt: string; revokedAt?: string };
+type PluginApproval = { fingerprint: string; project: string; plugin: string; approvedAt: string; revokedAt?: string };
 type Trust = { version: 1; approvals: PluginApproval[] };
 
 // ---- files -------------------------------------------------------------------
@@ -235,7 +235,7 @@ export const updateGlobalConfig = (change: (config: GlobalConfig) => GlobalConfi
 export const projectConfig = (paths: Paths): ProjectConfig => readConfig<ProjectConfig>(PROJECT, paths.config).config;
 export const updateProjectConfig = (paths: Paths, change: (config: ProjectConfig) => ProjectConfig): ProjectConfig =>
   writeConfig(PROJECT, paths.config, change);
-export const updateTrust = (change: (trust: Trust) => Trust): Trust => writeConfig(TRUST, trustPath(), change);
+const updateTrust = (change: (trust: Trust) => Trust): Trust => writeConfig(TRUST, trustPath(), change);
 
 /** Make a directory a project; whether that also created the machine's config. */
 export function initProject(paths: Paths): boolean {

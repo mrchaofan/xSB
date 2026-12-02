@@ -244,7 +244,7 @@ export class BackendBinding {
    * Its exit no longer reaches onBackendGone, so the binding ends here.
    */
   retire(reason: string, sessionId?: string): void {
-    if (sessionId) this.backend?.close?.(sessionId);
+    if (sessionId) this.backend?.close(sessionId);
     this.session.hub.rotateBridge(this.session);
     this.session.hub.backends.stop(this.session.agentId);
     this.detach(reason);

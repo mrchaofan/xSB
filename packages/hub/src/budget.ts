@@ -56,7 +56,7 @@ export class ContextBudget {
   }
 
   /** Text to put in front of the next prompt, whichever turn that is. */
-  preface(text: string): void {
+  private preface(text: string): void {
     this.prefaces.push(text);
   }
 

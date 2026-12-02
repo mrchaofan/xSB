@@ -33,9 +33,7 @@ xsb 在一个工作区中管理多个主 Agent。每个 Agent 是一个长期存
    │
 @xsb/hub        Hub 守护进程：会话与回合、后端进程、用户任务与台账、权限
    │      │
-   │   @xsb/store      只追加的 JSONL + 预写日志，不了解 Hub 的任何概念
-   │
-   │   @xsb/adapter    把没有 ACP 入口的 agent 封装成后端；Hub 不依赖它，只通过 ACP 与它启动的进程对话
+   │   @xsb/store      只追加的 JSONL，一行一次提交，单行即原子；不了解 Hub 的任何概念
    │      │
 @xsb/protocol   线上的一切：JSON-RPC、用到的 ACP 类型、ACP 扩展及其数据形状、错误码
 ```
@@ -43,8 +41,7 @@ xsb 在一个工作区中管理多个主 Agent。每个 Agent 是一个长期存
 | 库 | 职责 | 不做什么 |
 | - | - | - |
 | [@xsb/protocol](../packages/protocol) | 两个进程之间说的每一句话的定义 | 不含任何行为；不依赖其他库 |
-| [@xsb/store](../packages/store) | 事件日志的持久化与跨文件原子性 | 不知道日志里记的是什么 |
-| [@xsb/adapter](../packages/adapter) | 三方 agent 的唯一封装：`AgentAdapter` → stdio 上的 ACP | 不补能力；缺的由 Hub 统一补 |
+| [@xsb/store](../packages/store) | 事件流（只追加 JSONL，单行提交原子；不跨文件）、投影、blob 与 manifest 的持久化 | 不知道日志里记的是什么 |
 | [@xsb/hub](../packages/hub) | 系统的全部行为 | 不实现 agent loop；不依赖 CLI |
 | [@xsb/desktop](../packages/desktop) | 窗口里的交互（[GUI.md](GUI.md)） | 与 CLI 相同；也不依赖 CLI |
 | [@xsb/cli](../packages/cli) | 终端上的交互 | 不读写 `.xsb3/` 下的状态，一切经 ACP |
@@ -61,8 +58,8 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `binding.ts` | 会话的后端绑定：恢复或新建后端会话、交接、模型设置、原生压缩，撤销与释放 |
 | `budget.ts` | 会话的上下文容量：用量与估算、续接阈值、提示预算与超长输入落盘、请求前缀（常驻指令、提示、交接） |
 | `runs.ts` / `background.ts` | 后端的 run（开始、认领、结束、插入窗口）；工具调用、终端与后台列表的来源 |
-| `feed.ts` / `composer.ts` | 会话写进对话记录、推给客户端的内容（含用户输入的待送达、已送达、已丢弃）；输入框显示的设置、命令、建议与后台工作 |
-| `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt` / `steer` / `cancel` / 每个 Agent 至多一个进程的进程池 |
+| `feed.ts` | 会话写进对话记录、推给客户端的内容（含用户输入的待送达、已送达、已丢弃），以及输入框的控件（`SessionControls`：后端的设置与命令、上下文用量、可停的后台工作、提示建议） |
+| `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt`（所有输入都走 `session/prompt`，插话也是）/ `cancel` / `cancelBackground` / 每个 Agent 至多一个进程的进程池 |
 | `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账（[KERNEL.md](KERNEL.md)）；裁决点的引擎（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)），观察即订阅事件流（`Hub.on`） |
 | `extensions.ts` | 进程内扩展的接口：写自己命名空间的事件、注册投影、观察、blob（[STORAGE.md](STORAGE.md) 第 5 节） |
 | `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
@@ -71,6 +68,13 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `state.ts` / `projectors.ts` | 事件流与投影：一次提交一个流、事务内的簿记视图、跨会话的任务/收件箱/台账表 / 簿记投影（智能体、会话登记、会话记录、任务、收件箱、台账） |
 | `daemon.ts` | 后台进程：独占一个项目、启动、停止 |
 | `config.ts` / `paths.ts` | 机器配置、项目配置与插件信任记录，各一份 schema（读时略去无效字段并报告，写时拒绝）/ `.xsb3/` 的布局与 manifest |
+| `archive.ts` | 归档：主会话的归档、恢复与七天无消息自动归档，只改 Agent 的元数据 |
+| `plugins.ts` | 插件：三处同构的插件文件夹、`.mcp.json` 解析、项目插件的确认与指纹 |
+| `tool-context.ts` / `publications.ts` | 给插件进程的本地 socket：只读的运行状态（turn 身份与起止，不能投递）/ 插件向主会话发布 Markdown（见 2.1） |
+| `context.ts` | 放进模型上下文的内容的共用准入：上下文超长判定、token 估算、超长内容落盘并给引用 |
+| `lock.ts` | 由操作系统持有的文件锁（SQLite 独占事务），进程一结束即释放（见 5） |
+| `air-compat.ts` / `codex-config.ts` / `prompt-capabilities.ts` | 后端兼容的窄边界：AIR 握手与旧提示建议格式 / 每个 codex-acp 进程的配置 / 原生技能引用的位置约定 |
+| `util.ts` | 版本号、不传给子进程的环境变量（`withhold`）、id 等小工具 |
 | `transcript.ts` / `history.ts` | 会话流里的对话：事件到客户端更新的映射、大内容进出 blob、交接与任务记录读的 `transcript` 投影 / 桌面的历史分页、图片与文件列表（`files` 投影） |
 
 ## 2. 接入后端
@@ -84,8 +88,11 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `~/.xsb2_global/config.json`（这台机器） | `backends.<名称>.command` | 启动该后端的可执行文件，按 PATH 查找 |
 | | `backends.<名称>.args` | 启动参数 |
 | | `plugins.<名称>.enabled` | 在这台机器上停用某个插件（见下） |
-| `<项目>/.xsb3/config.json`（这个项目） | `defaultAgent` | 普通 ACP 客户端不指定时连到哪个 Agent |
-| | `language` | Agent 的工作语言（`en` 或 `zh-CN`），见 3.4 |
+| | `backendLimits.<后端>.<限额>` | 按后端区分的上下文限额（续接阈值、提示预算、预留余量、上下文恢复重试，见 [config.ts](../packages/hub/src/config.ts) 的 `BACKEND_LIMITS`） |
+| | `consultUser` | 关键决策是否征询用户的默认值 |
+| `<项目>/.xsb3/config.json`（这个项目） | `language` | Agent 的工作语言（`en` 或 `zh-CN`），见 3.4 |
+| | `autoArchive` | 七天无消息自动归档主会话，默认开 |
+| | `consultUser` | 覆盖这台机器的征询默认值 |
 | | `plugins.<名称>.enabled` | 在这个项目里停用某个插件 |
 
 **插件（工具服务，MCP）**（[plugins.ts](../packages/hub/src/plugins.ts)）：每个插件一个文件夹，放在三个结构相同的插件文件夹里——应用自带 `<应用>/plugins/<名称>/`（在代码旁边的 `dist/plugins`，中枢按自身位置相对找到，不靠环境变量或绝对路径，不在 asar 内）、这台机器 `~/.xsb2_global/plugins/<名称>/`、项目 `.xsb3/plugins/<名称>/`。内置插件和用户添加的插件完全同构，区别只是插件文件夹在哪；后面的同名代替前面的。插件文件夹采用各智能体程序通用的结构：`.mcp.json` 按 MCP 客户端的通用写法声明工具服务（`{"mcpServers": {"<服务名>": {"command", "args", "env"}}}`，网络服务写 `{"type": "http", "url", "headers"}`；也可以省去 `mcpServers` 这一层），`README.md` 给人看；`commands/`、`agents/`、`skills/`、`hooks/` 目前不读。一个插件可以有多个服务，服务名是 `.mcp.json` 里的键（两个插件的服务同名时取后面的）。插件里不写自己的位置：以 `./` 开头的命令或参数是插件文件夹里的文件，`${CLAUDE_PLUGIN_ROOT}` 是插件文件夹（与为 Claude Code 写的插件一致），`${变量名}`、`${变量名:-默认值}` 取中枢的环境变量；命令 `node` 指应用自带的 Node。给模型的说明由服务自己在 MCP `initialize` 的 `instructions` 里给出，系统提示词只列服务名。内置的 browser 也是这样的文件夹（`.mcp.json` 启动打包出的 `./server.mjs`）。添加插件就是放入文件夹，重启桌面端或调用 `_dev.xsb/tools/apply`；中枢在启动后端时读取，按名称排序，工具与提示词不变的会话不会被重启。项目插件随项目走，要在这台机器上确认（按项目路径、名称、`.mcp.json` 以及它启动时用到的插件文件夹内文件的内容算指纹，任一改动都要重新确认；这些文件再加载的其他文件不在指纹内）后才启动。文件夹缺失或被删、`.mcp.json` 缺失或格式错误、名称不合规、配置文件损坏，都只让那个插件标为"无法使用"并跳过，不影响会话和桌面端。
@@ -128,23 +135,15 @@ Gemini CLI（0.68）和 Grok（1.0.88）的 ACP 入口只说 v1，不内置；�
 | `session.additionalDirectories` | 把共享目录挂进去 | 只在说明文字里给出绝对路径 |
 | `session.prompt.image` | 图片原样送达 | 换成一句"这里附了一张图片，你看不到"，其余内容照常；对话记录里保留原图 |
 
-### 2.3 没有 ACP 入口的三方 agent：同一条链路，只有末端不同
+### 2.3 没有 ACP 入口的三方 agent
 
-```
-Hub ── Backend ──ACP──▶ claude-agent-acp / codex-acp / …              官方 ACP agent
-                └─ACP──▶ serveAdapter(AgentAdapter 的实现) ──▶ 三方 agent
-```
-
-- **一个**通用封装，不按 agent 各写一个：[@xsb/adapter](../packages/adapter) 的 `serveAdapter` 在 stdio 上提供 ACP v2（插入回执、工作状态、工作中来的 prompt 扣住或插入、取消时以 -32800 回应未插入的），把请求映射到 `AgentAdapter`（`newSession`、`prompt`、`cancel`，可选的 `resume`、`steer`，和一组能力声明）。agent 之间的差别放在这个接口的实现和它的配置里。
-- 封装出来的程序在 `~/.xsb2_global/config.json` 里登记为一个普通后端（`command`、`args`）。
-- Hub 不知道它是封装。对 Hub 来说后端只有一个契约："一条在 stdio 上说 ACP 的命令"。官方入口和封装由同一份代码启动、调度、报错（[backend.ts](../packages/hub/src/backend.ts)），配置里也没有区分两者的字段。
-- 封装不补能力：适配器没声明的能力不通告，Hub 按 2.2 的表同样补齐。所以"补能力"的代码只有一份，对官方 agent 和三方 agent 都生效。
+xsb 不自带三方 agent 的封装库。对 Hub 来说后端只有一个契约："一条在 stdio 上说 ACP v2 的命令"。没有 ACP 入口的 agent 由用户自己（或其发布方）包一层 ACP v2 程序，在 `~/.xsb2_global/config.json` 里登记为普通后端（`command`、`args`），由同一份代码启动、调度、报错（[backend.ts](../packages/hub/src/backend.ts)），配置里也没有区分官方入口和封装的字段。封装没声明的能力，Hub 按 2.2 的表同样补齐，所以"补能力"的代码只有一份。Hub 的测试夹具（[packages/hub/test](../packages/hub/test)）里有一个这样的三方 agent。
 
 ### 2.4 xsb 不管的事，以及错误码
 
 xsb 只负责启动后端，**不安装、不登录、不决定权限**：
 
-- 不安装：命令不在 PATH 上就报错，不会 `npx` 下载。（桌面应用同样不安装；它自带 claude 和 codex 的 ACP 封装，并在启动 Hub 之前把它们放到 PATH 上，见 GUI.md 第 8 节。）
+- 不安装：命令不在 PATH 上就报错，不会 `npx` 下载。（桌面应用自带 claude 和 codex 的 ACP 封装，并在启动 Hub 之前把它们放到 PATH 上；claude、codex 程序本体只在用户操作时从官方渠道装进应用自己的目录，不改用户的 shell 配置和 PATH，见 [CLI_SETUP.md](CLI_SETUP.md)。）
 - 不处理凭据：配置里没有 env 或密钥字段，后端进程原样继承启动 Hub 时的环境，登录状态用各后端自己的 CLI 和设置。
 - 不决定权限：是否询问、是否 bypass 是后端自己的设置。后端若发来权限请求，Hub 一律转给人（见 4）。
 
@@ -222,11 +221,11 @@ Hub 不知道读报错的人用什么语言，所以它不负责措辞。凡是�
 
 客户端在 `clientCapabilities._meta["dev.xsb/agents"]` 声明后成为"观察者"：收到上面的通知，并且会收到**无人值守会话**的权限请求（见 4）。
 
-不认识扩展的编辑器可以为每个 Agent 配一个入口：`xsb acp --agent <id>`。
+不认识扩展的编辑器用 `xsb acp`（可加 `--project <目录>`）把 stdio 接到项目的 Hub 上，当作普通 ACP agent：`session/new` 新建一个对话（用默认后端），`session/resume` 打开已有的。`xsb acp` 只转发字节，不选 Agent。
 
 ### 3.3 来源标注：`dev.xsb/origin`
 
-一个会话的输入可能来自用户或 Hub 自己，而 ACP 只有一种输入（用户消息）。来源写在 `_meta["dev.xsb/origin"]` 里：`{ kind: "user" | "agent" | "system", agentId?, sessionId?, messageId?, taskId?, role?, steered? }`。不认识它的一方看到的就是一条普通用户消息。
+一个会话的输入可能来自用户或 Hub 自己，而 ACP 只有一种输入（用户消息）。来源写在 `_meta["dev.xsb/origin"]` 里：`{ kind: "user" | "system", messageId?, taskId?, turnId?, role?, steered? }`。不认识它的一方看到的就是一条普通用户消息。
 
 **自己的输入何时进入会话。** 按 ACP 的惯例，客户端不会收到自己发出的输入。在 `capabilities._meta["dev.xsb/origin"]` 声明后，客户端自己的输入也会像别人的一样送给它，时机是它插入会话的那一刻。客户端在 `session/prompt` 的 `_meta["dev.xsb/origin"].messageId` 里给消息起名，回来的 `user_message_chunk` 和 `session/prompt` 的应答都带同一个 `messageId`。没有声明的客户端不收到自己的输入。
 
@@ -299,14 +298,14 @@ turn、插话和停止的规范见 [turn 生命周期契约](TURN-LIFECYCLE.md)�
 - `@xsb/store`：流的单行提交、末行写坏截断、分段与倒序读取；投影的重放、快照与作废、上抬函数、订阅。
 - `@xsb/hub`，storage：写入一批事件后重启，从流重放与从快照恢复的投影都与重启前相同；末行写坏截断；只读模式下读取照常、写命令被拒；中断的创建与清理在下次启动收尾。
 - `@xsb/hub`，Kernel 单测（不起任何进程）：统一收口、裁决链否决与 fail-closed、投递去向（插话、轮次、丢弃）、隐式完结与 `task.pre_complete`、用户停止与确认后落账、台账的推进、观察者的隔离与死信、重启不重放、放弃。
-- `@xsb/hub`，turns / stop / elicitations 与端到端（真实 Hub、真实 socket，后端用脚本化的 mock ACP v2 agent，分立即插入与扣住两种）：一个会话至多一个有效 turn、用户插话并入当前 turn、串行插入回执、停止撤回未读输入并保留后端进程、旧 turn 迟到的授权与表单请求被取消、失败后在新进程恢复且不重复输入、上下文边界与交接、重启后状态重建与历史回放、五种后端错误码、经 `@xsb/adapter` 封装的三方 agent。
+- `@xsb/hub`，turns / stop / elicitations 与端到端（真实 Hub、真实 socket，后端用脚本化的 mock ACP v2 agent，分立即插入与扣住两种）：一个会话至多一个有效 turn、用户插话并入当前 turn、串行插入回执、停止撤回未读输入并保留后端进程、旧 turn 迟到的授权与表单请求被取消、失败后在新进程恢复且不重复输入、上下文边界与交接、重启后状态重建与历史回放、五种后端错误码、测试夹具里的三方 ACP agent。
 - `@xsb/cli`：真实的后台 Hub，经 ACP v2。按需启动、开关参数解析、退出码、同一项目拒绝第二个 Hub、停止后状态保留。
 
 未验证：
 
 - 真实的 claude、codex 后端在 ACP v2 下的完整流程只做过冒烟验证（`packages/hub/test/live-smoke.ts`）。
 - 工作语言只验证了写进系统说明；真实模型是否始终用它写交付物，没有验证。
-- `@xsb/adapter` 只用测试里的玩具 agent 验证过，没有接过真实的三方 agent；它目前不支持权限请求。
+- 没有接过真实的三方 agent。
 
 ## 7. 已知取舍
 

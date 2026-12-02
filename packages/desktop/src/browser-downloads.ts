@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { DownloadItem, Session, WebContents } from "electron";
-import { Paths } from "@xsb/hub";
+import { Paths, atomicWrite } from "@xsb/hub";
 import { errorMessage } from "@xsb/protocol";
 import type { ToolContextState, TurnWindow } from "@xsb/protocol";
 
@@ -181,9 +181,7 @@ export class BrowserDownloads {
   private changed(): void { this.revision++; this.persist(); }
   private persist(): void {
     try {
-      fs.mkdirSync(path.dirname(this.manifest), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(`${this.manifest}.tmp`, JSON.stringify({ downloads: [...this.records.values()].map((entry) => this.read(entry)) }, null, 2), { mode: 0o600 });
-      fs.renameSync(`${this.manifest}.tmp`, this.manifest);
+      atomicWrite(this.manifest, JSON.stringify({ downloads: [...this.records.values()].map((entry) => this.read(entry)) }, null, 2));
     } catch (e) {
       for (const { record } of this.records.values()) record.error ??= `Download ledger could not be saved: ${errorMessage(e)}`;
     }

@@ -35,7 +35,7 @@ function conversation(hub: Hub, paths: Paths, name: string) {
   return { session, transcript, file };
 }
 
-const listed = (hub: Hub) => [...hub.state.agents.values()].filter((a) => a.conversation && !a.deleted).map((a) => a.name);
+const listed = (hub: Hub) => [...hub.state.agents.values()].filter((a) => !a.deleted).map((a) => a.name);
 
 test("a deleted conversation leaves the list at once; cleaning up removes its files and records for good", async (t) => {
   const { hub, paths, stopped } = setup(t);

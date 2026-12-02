@@ -47,17 +47,13 @@ const plugin = (name, entry) => ({
   ...node,
   input: entry,
   output: { file: `dist/plugins/${name}/server.mjs`, format: "esm", codeSplitting: false },
-  plugins: [{ name: "manifest", writeBundle: () => {
-    fs.cpSync(`plugins/${name}`, `dist/plugins/${name}`, { recursive: true });
-    fs.rmSync(`dist/plugins/${name}/package.json`, { force: true });
-  } }],
+  plugins: [{ name: "manifest", writeBundle: () => fs.cpSync(`plugins/${name}`, `dist/plugins/${name}`, { recursive: true }) }],
 });
 
 /** The pages' files that are not code: copied as they are. mock.js is only loaded outside Electron. */
 const pages = {
   name: "pages",
   writeBundle() {
-    fs.rmSync("dist/presets", { recursive:true,force:true });
     // Retired shipped plugins must not survive an incremental build.
     const shippedPlugins = new Set(fs.readdirSync("plugins"));
     if (fs.existsSync("dist/plugins")) {

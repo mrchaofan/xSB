@@ -17,7 +17,7 @@ import { now, withhold } from "./util.ts";
 const BIN = path.join(shipped("bin"), "xsb-hub");
 
 /** `owner`: the process the hub lives as long as (the desktop app), if one started it so. */
-export type HubInfo = { pid: number; startedAt: string; owner?: number };
+type HubInfo = { pid: number; startedAt: string; owner?: number };
 
 /** Names the owner a hub is started for; the hub watches the pipe it is given on stdin and stops when it closes. */
 const OWNER_ENV = "XSB_HUB_OWNER";

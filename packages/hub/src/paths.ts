@@ -25,7 +25,7 @@ import { lockFile } from "./lock.ts";
 
 export type PathRef = { base: "project" | "data" | "external"; path: string };
 
-export const DIR = ".xsb3";
+const DIR = ".xsb3";
 
 /** Companion executables live next to the source or bundled module. */
 export const shipped = (name: string): string => fileURLToPath(new URL(`../${name}/`, import.meta.url));
@@ -64,7 +64,6 @@ export function findProject(start = process.cwd()): string | null {
 export class Paths {
   readonly project: string;
   readonly dir: string;
-  moved = false;
   /** What `requires` names that this build does not understand: the project is then only read (`readOnly`). */
   missing: string[] = [];
   private manifest?: Manifest;
@@ -77,8 +76,8 @@ export class Paths {
   get readOnly(): boolean { return this.missing.length > 0; }
 
   /**
-   * Record where the project is now (`manifest.json`): a project found elsewhere than it was recorded has moved
-   * (`moved`), unless it is a copy, which takes a new identity. `siblingRoots`: other projects the desktop is opening.
+   * Record where the project is now (`manifest.json`): a project found elsewhere than it was recorded has moved,
+   * unless it is a copy, which takes a new identity. `siblingRoots`: other projects the desktop is opening.
    * A manifest that requires what this build does not know is left as it is.
    */
   prepare(siblingRoots: string[] = []): void {
@@ -90,9 +89,9 @@ export class Paths {
       const opened = openManifest(this.dir, { id: randomUUID(), root: this.project });
       const found = opened.manifest;
       this.missing = opened.missing;
-      this.moved = found.root !== this.project;
-      const previousRoots = [...new Set([...roots(found.previousRoots), ...(this.moved ? [found.root] : [])])];
-      const id = this.isCopy(found.id, this.moved ? [found.root] : [], siblingRoots) ? randomUUID() : found.id;
+      const moved = found.root !== this.project;
+      const previousRoots = [...new Set([...roots(found.previousRoots), ...(moved ? [found.root] : [])])];
+      const id = this.isCopy(found.id, moved ? [found.root] : [], siblingRoots) ? randomUUID() : found.id;
       this.manifest = { ...found, id, root: this.project, previousRoots };
       if (!this.readOnly && JSON.stringify(this.manifest) !== JSON.stringify(found)) writeManifest(this.dir, this.manifest);
     } finally { release(); }

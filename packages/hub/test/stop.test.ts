@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import type { Addr, Task } from "@xsb/protocol";
 import { Hooks, isVeto } from "../src/hooks.ts";
-import { Kernel, USER } from "../src/kernel.ts";
+import { Kernel } from "../src/kernel.ts";
 import { Paths } from "../src/paths.ts";
 import { State } from "../src/state.ts";
 import { register } from "./fixtures.ts";
@@ -29,7 +29,7 @@ function setup(t: test.TestContext, cleanup = true) {
   /** What the user asks of a session with no open task. */
   const give = (to: Addr, title: string) => state.tasks.get(say(to, title).taskId!)!;
   /** The backend is given input of a session: it is in flight until its receipt. */
-  const offer = (to: Addr, id: string) => kernel.given([{ messageId: id, about: { ...to, from: { kind: "user" }, taskId: state.mail.get(id)?.taskId } }], "backend", id);
+  const offer = (to: Addr, id: string) => kernel.given([{ messageId: id, about: { ...to, taskId: state.mail.get(id)?.taskId } }], "backend", id);
   const hand = (task: Task) => { offer(task.to, `m-${task.title}`); return state.tasks.get(task.id)!; };
   const stopped = (task: Task) => state.tasks.get(task.id)!.status === "cancelled";
   return { dir, state, hooks, kernel, A, B, C, say, give, offer, hand, stopped };
@@ -74,7 +74,7 @@ test("ordinary task cancellation preserves unrelated queued work", (t) => {
   const { state, kernel, B, C, give, hand, stopped } = setup(t);
   const running = hand(give(B, "cancel only this"));
   const queued = give(C, "keep this");
-  assert.equal(kernel.stop(running, USER, { status: "cancelled", reason: "cancelled", result: "cancel one" }), undefined);
+  assert.equal(kernel.stop(running, "cancel one"), undefined);
   assert.ok(stopped(running));
   assert.equal(state.tasks.get(queued.id)?.status, "queued");
   assert.ok(state.mail.has(`m-${queued.title}`));

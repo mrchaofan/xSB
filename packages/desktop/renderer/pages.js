@@ -11,7 +11,7 @@ import { t } from "./i18n.js";
 import { showWeb } from "./page-slot.js";
 import { annotateButton, showAnnotateBar } from "./annotate.js";
 
-export const sessionPages = () => (state.pages ?? []).filter(p => p.sessionId === rootSession());
+export const sessionPages = () => state.pages.filter(p => p.sessionId === rootSession());
 const pageOf = id => sessionPages().find(p => p.id === id);
 const titleOf = (page) => (!page.url || page.url === "about:blank" ? t("tabs.new") : page.title || page.url);
 const address = $("#web-url");
@@ -188,7 +188,7 @@ function launcher() {
     h("button", { class: "launcher-item", disabled: disabled || !session, onclick }, h("span", { class: "launcher-icon", html: icon }),
       h("span", { class: "row-text" }, h("strong", {}, title), h("small", {}, hint)));
   return h("div", { class: "launcher" },
-    state.pages && item(ICON.globe, t("side.launcher.browser"), t("side.launcher.browserHint"), newTab),
+    item(ICON.globe, t("side.launcher.browser"), t("side.launcher.browserHint"), newTab),
     item(ICON.grid, t("tabs.artifacts"), t("side.launcher.filesHint"), () => selectTab("catalog")));
 }
 

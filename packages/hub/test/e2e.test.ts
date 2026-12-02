@@ -2,7 +2,7 @@ import { MessageDelivery, ConversationArchive } from "@xsb/protocol";
 /**
  * End to end: a real hub, real sockets, and scripted
  * agents in place of models: test/mock-agent.ts speaks ACP itself, and
- * test/third-party-agent.ts does not and is wrapped with @xsb/adapter.
+ * test/third-party-agent.ts does not and is wrapped by test/serve-adapter.ts.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -463,7 +463,7 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   await prompt(session.id,"again");
   assert.equal(said.get(session.id),"echo: again\n");
 }
-// 14. An agent without ACP, wrapped with @xsb/adapter, goes through the same chain as the others.
+// 14. An agent without ACP, wrapped by test/serve-adapter.ts, goes through the same chain as the others.
 {
   const e = (await create("wrapped")).id;
   await prompt(e, "hello");

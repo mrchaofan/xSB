@@ -1,11 +1,11 @@
 /**
- * An agent that does not speak ACP, wrapped with @xsb/adapter: the hub runs it
+ * An agent that does not speak ACP, wrapped by serve-adapter.ts: the hub runs it
  * as it runs any backend. It has no steering (the wrapper holds what comes
  * while it works) and cannot resume (the hub hands its sessions over). It answers every prompt with what it heard; "wait <ms>"
  * in a prompt makes it take that long (a cancel ends the wait).
  */
-import { serveAdapter } from "@xsb/adapter";
-import type { AgentAdapter } from "@xsb/adapter";
+import { serveAdapter } from "./serve-adapter.ts";
+import type { AgentAdapter } from "./adapter.ts";
 import { textOf } from "@xsb/protocol";
 
 const sessions = new Map<string, { instructed: boolean; stop?: () => void }>();

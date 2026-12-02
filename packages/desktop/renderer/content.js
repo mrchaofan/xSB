@@ -10,7 +10,6 @@ import { openDialog } from "./form.js";
 import { ICON, fill, h } from "./dom.js";
 import { t } from "./i18n.js";
 import { annotationImage, expandAnnotation } from "./web-annotation.js";
-export { fromClipboard } from "./clipboard.js";
 
 // 模型和其他 Agent 写的内容不可信。脚本由 DOMPurify 去掉；外链图片也去掉，否则一张图片的地址就能把对话内容带出去。
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
