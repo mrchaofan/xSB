@@ -35,7 +35,7 @@ export type BackendSpec = {
  * The official ACP entry point of each agent that serves ACP v2 (the hub speaks nothing older). Gemini CLI and Grok
  * serve ACP v1 only. `backends` in the global config replaces entries by name or adds others, which must serve v2.
  */
-export const BUILTIN_BACKENDS: Record<string, BackendSpec> = {
+const BUILTIN_BACKENDS: Record<string, BackendSpec> = {
   claude: { command: "claude-agent-acp" },
   codex: { command: "codex-acp" },
 };
@@ -46,7 +46,7 @@ export const INSTALL_HINT: Record<string, string> = {
   "codex-acp": "npm i -g @agentclientprotocol/codex-acp",
 };
 
-export type GlobalConfig = {
+type GlobalConfig = {
   version: 1;
   /** Invite user input at consequential decisions in complex work. Defaults to false. */
   consultUser?: boolean;
@@ -58,10 +58,6 @@ export type GlobalConfig = {
   /** Fingerprints of the project plugins this machine approved (plugins.ts). */
   approvedPlugins?: string[];
 };
-/**
- * `language` is the language the project's agents speak and write,.
- * It is set once, from the first client that says which language its user reads (`LanguageExt`), and is the user's to edit.
- */
 /**
  * Limits, all on this machine (~/.xsb2_global/config.json): xSB has no per-project or per-conversation ones. Each has a
  * default and the range a client may set (whole numbers); this table is the one place they are defined.
@@ -81,11 +77,15 @@ export const BACKEND_LIMITS = {
   toolOutputTokens: { default: 4_000, min: 500, max: 200_000 },
   contextRecoveryAttempts: { default: 1, min: 0, max: 3 },
 } as const;
-export type BackendLimit = keyof typeof BACKEND_LIMITS;
+type BackendLimit = keyof typeof BACKEND_LIMITS;
 type Range = { default: number; min: number; max: number };
 
-export type ProjectConfig = {
+type ProjectConfig = {
   version: 1 | 2;
+  /**
+   * The language the project's agents speak and write. It is set once, from the first client that says which language
+   * its user reads (`LanguageExt`), and is the user's to edit.
+   */
   language?: Language;
   /** Archive main conversations after seven days without messages. Enabled by default. */
   autoArchive?: boolean;
@@ -95,16 +95,11 @@ export type ProjectConfig = {
   plugins?: Record<string, { enabled?: boolean }>;
 };
 
-export const CONFIG_VERSION = 2;
+const CONFIG_VERSION = 2;
 
 const inRange = (range: Range, value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= range.min && value <= range.max;
 
-
-/** A limit of a backend: what this machine sets for it, or the default. */
-export function backendLimit(backend: string, name: BackendLimit): number {
-  return backendLimits(backend)[name];
-}
 
 /** Every limit of a backend, from one read of the machine's config. */
 export function backendLimits(backend: string): Record<BackendLimit, number> {
@@ -198,13 +193,12 @@ function readJson<T>(file: string, fallback: T): T {
   return value as T;
 }
 
-/** Write a config file whole or not at all: a reader never sees it half written. */
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 const backendSpec = (value: unknown): value is BackendSpec => object(value) && typeof value.command === "string" && !!value.command.trim() &&
   (value.airCompatibility === undefined || typeof value.airCompatibility === "boolean") &&
   (value.args === undefined || Array.isArray(value.args) && value.args.every((arg: unknown) => typeof arg === "string"));
 
-export function validateGlobal(config: GlobalConfig): void {
+function validateGlobal(config: GlobalConfig): void {
   if (config.version !== 1) throw new Error(`Unsupported global configuration version: ${config.version}`);
   if (config.consultUser !== undefined && typeof config.consultUser !== "boolean") throw new Error("Invalid consultation preference");
   if (config.backends !== undefined && (!object(config.backends) || Object.values(config.backends).some(v => !backendSpec(v)))) throw new Error("Invalid backend command or arguments");
@@ -225,10 +219,6 @@ function validateProject(config: ProjectConfig): void {
   if (config.consultUser !== undefined && typeof config.consultUser !== "boolean") throw new Error("Invalid consultation preference");
 }
 
-/**
- * Change a config file: read strictly, change, write atomically. A file that cannot be read is refused, not
- * overwritten: what the user wrote in it is theirs, and an empty stand-in would wipe it.
- */
 const goodGlobal = new Map<string, GlobalConfig>();
 const goodProject = new Map<string, ProjectConfig>();
 
@@ -274,17 +264,20 @@ export function globalConfiguration(): { config: GlobalConfig; available: boolea
 }
 
 /** The machine's config for reading, empty when it cannot be read: a broken file sets nothing and stops nothing. */
-export const machineConfig = (): GlobalConfig => globalConfiguration().config;
+const machineConfig = (): GlobalConfig => globalConfiguration().config;
 /** The project's config for reading, likewise. */
 export const projectConfig = (paths: Paths): ProjectConfig => {
   try { const config = loadProjectConfig(paths); goodProject.set(paths.config, config); return config; }
   catch { return goodProject.get(paths.config) ?? lastGoodJson<ProjectConfig>(paths.config) ?? { version: CONFIG_VERSION }; }
 };
 
-/** Change the machine's config (`updateJson`). */
+/**
+ * Change the machine's config: read strictly, change, write atomically (`updateJsonFile`). A file that cannot be read
+ * is refused, not overwritten: what the user wrote in it is theirs, and an empty stand-in would wipe it.
+ */
 export const updateGlobalConfig = (change: (config: GlobalConfig) => GlobalConfig): GlobalConfig =>
   updateJsonFile(globalConfigPath(), loadGlobalConfig, change, validateGlobal);
-/** Change the project's config (`updateJson`). */
+/** Change the project's config, likewise. */
 export const updateProjectConfig = (paths: Paths, change: (config: ProjectConfig) => ProjectConfig): ProjectConfig =>
   updateJsonFile(paths.config, () => loadProjectConfig(paths), change, validateProject);
 
@@ -314,21 +307,11 @@ export function initProject(paths: Paths): boolean {
   return initGlobalConfig();
 }
 
-export const loadGlobalConfig = (): GlobalConfig => {
+const loadGlobalConfig = (): GlobalConfig => {
   const config = readJson<GlobalConfig>(globalConfigPath(), { version: 1 });
   if (config.version !== 1) throw new Error(`Unsupported global configuration version: ${config.version}`);
   return config;
 };
-
-export function saveGlobalConfig(config: GlobalConfig): void {
-  updateGlobalConfig(() => config);
-}
-
-/** Explicit import may replace damaged JSON; ordinary setting edits must never overwrite it. */
-export function replaceGlobalConfig(config: GlobalConfig): void {
-  validateGlobal(config);
-  updateJsonFile(globalConfigPath(), () => config, () => config, validateGlobal);
-}
 
 /** Create the global config if there is none. Returns whether it did. */
 function initGlobalConfig(): boolean {

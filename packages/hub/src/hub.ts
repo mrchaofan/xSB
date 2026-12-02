@@ -69,7 +69,7 @@ export class Hub {
   readonly elicitations: Elicitations;
   readonly lifecycle: Lifecycle;
   readonly urlElicitations: UrlElicitations;
-  /** Set by `shutdown`: turns that die with it stay unacknowledged and run again on the next start. */
+  /** Set by `shutdown`: nothing starts, and turns cut short by it stay unacknowledged; the next start settles them without replaying them (Kernel.resume). */
   stopping = false;
 
   private servers: net.Server[] = [];
@@ -257,7 +257,6 @@ export class Hub {
    * every use) and those of the client that made it. A name taken earlier is not repeated.
    */
   toolServers(
-    agent: AgentSpec,
     clientMcp: McpServer[] = [],
   ): { server: McpServer; from: ToolOrigin; pluginId?: string; revision?: string }[] {
     const all = [
@@ -276,7 +275,7 @@ export class Hub {
   /** What a conversation's backend session is started with that a plugin change can alter: its tools and prompt. */
   toolsKeyFor(session: LiveSession): string {
     const agent = this.agent(session.agentId);
-    return toolsKey(this.toolServers(agent, session.clientMcp)) + this.systemPromptFor(agent, session.clientMcp);
+    return toolsKey(this.toolServers(session.clientMcp)) + this.systemPromptFor(agent, session.clientMcp);
   }
 
   /** Agents whose conversation was working when the tool servers changed (`applyTools`). */
@@ -315,11 +314,16 @@ export class Hub {
   }
 
   systemPromptFor(agent: AgentSpec, clientMcp: McpServer[] = []): string {
-    const tools = this.toolServers(agent, clientMcp).map((t) => t.server.name).join("\n");
+    const tools = this.toolServers(clientMcp).map((t) => t.server.name).join("\n");
     const instructions = [`Working directory: ${agent.workspace}.`, this.instructions(agent.id), tools].filter(Boolean).join("\n\n");
     return conversationPrompt(agent.name, projectLanguage(this.paths), instructions, consultationSettings(this.paths).effective);
   }
 
+  /**
+   * The agent's one conversation: where the user and xsb reach it, and where it does all its work, one
+   * turn at a time. The hub is its only registry: it is made here, once, and never by a delivery or a backend.
+   * `clientMcp`: the MCP servers of the client that made it, passed on next to the hub's own.
+   */
   createConversation(
     backend = DEFAULT_BACKEND,
     title?: string,
@@ -377,11 +381,6 @@ export class Hub {
     return session;
   }
 
-  /**
-   * The agent's one conversation: where the user and xsb reach it, and where it does all its work, one
-   * turn at a time. The hub is its only registry: it is made here, once, and never by a delivery or a backend.
-   * `clientMcp`: the MCP servers of the client that made it, passed on next to the hub's own.
-   */
   /**
    * Move a main conversation onto another backend (`Agents.migrate`): a new conversation on it, whose model reads the
    * frozen workspace snapshot of the old one. Its first message names that file. Only the
@@ -523,7 +522,7 @@ export class Hub {
   backendToolServers(origin: LiveSession, bound: () => boolean): McpServer[] {
     this.revokePublications(origin.id);
     const session = this.publicationDestination(origin);
-    return this.toolServers(this.agent(origin.agentId), origin.clientMcp).map(tool => {
+    return this.toolServers(origin.clientMcp).map(tool => {
       const server = this.withToolContext(tool.server, origin);
       if (server.type !== "stdio" || !tool.pluginId || !session) return server;
       const token = randomBytes(32).toString("hex");

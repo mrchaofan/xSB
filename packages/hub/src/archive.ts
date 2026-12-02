@@ -62,7 +62,7 @@ export class Archive {
     return blocked;
   }
 
-  /** Send parents' availability when their task, backend or request state changes, coalescing a burst of events. */
+  /** Send conversations' archive availability when their task, backend or request state changes, coalescing a burst of events. */
   refreshSoon(): void {
     if (this.refreshPending || this.hub.stopping) return;
     this.refreshPending = true;

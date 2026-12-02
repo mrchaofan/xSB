@@ -65,7 +65,7 @@ type Declared = { type?: string; command?: string; args?: string[]; env?: Record
 /** `servers`: by name, as written. `text`: the `.mcp.json` as written, for the fingerprint. */
 type Found = { name: string; scope: PluginScope; dir: string; servers?: Record<string, Declared>; text?: string; problem?: PluginProblem };
 
-export const MANIFEST = ".mcp.json";
+const MANIFEST = ".mcp.json";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 /** xSB's historical built-in namespace stays reserved for existing sessions. */
 const named = (name: string) => NAME.test(name) && name !== "xsb";

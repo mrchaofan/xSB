@@ -10,8 +10,7 @@
  *     wal.jsonl                        write-ahead log for multi-file changes
  *     agents/<id>/instructions.md      what this agent is (free text, user-edited)
  *     agents/<id>/sessions/<sid>.jsonl transcript of one session
- *     agents/<id>/scratch/             the agent's own drafts and intermediate files
- *     shared/                          files agents hand to each other
+ *     shared/                          a directory every backend session is also given (additionalDirectories)
  *     run/                             lock, pid, sockets, log of the running hub
  */
 import { createHash, randomUUID } from "node:crypto";
@@ -168,10 +167,6 @@ export class Paths {
   }
   instructions(id: string): string {
     return path.join(this.agentDir(id), "instructions.md");
-  }
-  /** Where an agent keeps its drafts and intermediate files; it works in the project directory, with the others. */
-  scratch(id: string): string {
-    return path.join(this.agentDir(id), "scratch");
   }
 
   // Store-relative names (the store is rooted at `.xsb2/`).

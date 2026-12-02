@@ -8,7 +8,7 @@ export { hubSocket, readHubInfo, stopHub } from "./daemon.ts";
 export { Paths, findProject } from "./paths.ts";
 export { consultationSettings, setConsultation, describeBackends, findCommand, globalConfigPath, initProject, limitSettings, projectLanguageSetting, setLimit, setProjectLanguage } from "./config.ts";
 export { approvePlugin, ensurePluginRoot, listPlugins, setPluginEnabled } from "./plugins.ts";
-export { WITHHELD_ENV, withhold } from "./util.ts";
+export { withhold } from "./util.ts";
 export type { PluginProblem, PluginScope, PluginView } from "./plugins.ts";
 export { pluginApprovals, revokePluginApproval } from "./trust.ts";
 export { atomicWrite } from "@xsb/store";

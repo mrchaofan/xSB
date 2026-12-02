@@ -36,7 +36,7 @@ type Emit = (event: Event) => void;
  * What the user is told of even when they are not looking (main.ts makes it a notification of the system):
  * the work they set going is over, or went wrong, or waits for them. `detail` is in the words it came in.
  */
-export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "confirm" | "permission" | "question" | "background"; detail: string; entryId?: string };
+export type Notice = { agentId: string; name: string; kind: "done" | "failed" | "cancelled" | "interrupted" | "permission" | "question" | "background"; detail: string; entryId?: string };
 type Notify = (notice: Notice) => void;
 type Tool = Extract<Entry, { kind: "tool" }>;
 
@@ -152,9 +152,6 @@ export class Workspace {
     });
     conn.onNotification(Agents.removed, (p) => this.onAgentRemoved(p.id));
     conn.onNotification(Tasks.update, (p) => this.onTask(p.task));
-    conn.onNotification(Agents.asks, (p) => {
-      this.notify({ agentId: p.agentId, kind: "confirm", detail: p.question });
-    });
     conn.onRequest("session/request_permission", (p, ctx) => this.onPermission(p, ctx.signal));
     conn.onRequest("elicitation/create", (p: ElicitationRequest, ctx) => p.mode === "url"
       ? interactions.url?.(p, ctx.signal) ?? { action: "decline" }

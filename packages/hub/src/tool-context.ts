@@ -14,7 +14,7 @@ export function contextServer(server: McpServer, socket: string, token: string):
   ] };
 }
 
-/** Tools may observe runtime turns, but cannot enqueue mail or invoke team tools. */
+/** Tools may observe runtime turns, but cannot enqueue mail. */
 export function serveToolContext(hub: Hub, conn: Connection, lookup: (token: string) => ContextOwner | undefined): void {
   let owner: ContextOwner | undefined;
   let token = "";

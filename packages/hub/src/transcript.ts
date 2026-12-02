@@ -64,18 +64,16 @@ function insertionOrder(records: Record[]): Record[] {
 }
 
 /**
- * The turns of a session since its context was last cleared, oldest first. A turn begins with input that is not
- * steered into a running one; the agent's reply is the text of its last message before the next turn.
+ * The turns of a session since its context was last cleared, oldest first; with `stopAtRenewal`, only those since the
+ * last handoff. A turn begins with input that is not steered into a running one; the agent's reply is the text of its
+ * last message before the next turn.
  */
-export function turnsSinceCleared(store: Store, agentId: string, sessionId: string, bounds?: { maxChars: number; stopAtRenewal: boolean }): PastTurn[] {
+export function turnsSinceCleared(store: Store, agentId: string, sessionId: string, stopAtRenewal = false): PastTurn[] {
   const records: { ts: string; update: any }[] = [];
-  let chars = 0;
   for (const rec of store.readBackward(Paths.transcript(agentId, sessionId))) {
     const boundary = boundaryOf(rec.update);
-    if ((boundary?.kind === "cleared" || boundary?.kind === "not_restored") || (bounds?.stopAtRenewal && boundary?.handoff)) break;
+    if ((boundary?.kind === "cleared" || boundary?.kind === "not_restored") || (stopAtRenewal && boundary?.handoff)) break;
     if (conversationEvent(rec.update)) continue;
-    chars += JSON.stringify(rec).length;
-    if (bounds && chars > bounds.maxChars) break;
     records.push(rec as { ts: string; update: any });
   }
   records.reverse();
@@ -143,7 +141,7 @@ export function turnsSinceCleared(store: Store, agentId: string, sessionId: stri
 }
 
 /** How long the record of a task's work may be, in characters, before its messages are shortened. */
-export const RECORD_LIMIT = 12_000;
+const RECORD_LIMIT = 12_000;
 /** How much is kept of a message that is shortened. */
 const SHORT = 300;
 /** How much is kept of an input other than the user's: its first line, at most this long. */

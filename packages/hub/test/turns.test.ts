@@ -293,7 +293,7 @@ test("user input during context recovery joins that turn before backend insertio
   kernel.post({ to: B, from: { kind: "user" }, kind: "message", taskId: task.id, prompt: [text("new user constraint")] });
   await settle();
   assert.equal(session.current, turn);
-  assert.ok(session.current!.inputs.some(i => i.prompt.some(b => b.type === "text" && b.text === "new user constraint")));
+  assert.ok(session.current!.inputs.some(i => i.content.some(b => b.type === "text" && b.text === "new user constraint")));
   finish(); await settle();
   assert.equal(session.current!.first.item!.taskId, task.id);
   assert.match(prompts.at(-1)!, /new user constraint/, "accepted corrections are in the first recovered model request");
@@ -648,7 +648,7 @@ test("a turn that fails with input given and unanswered fences the backend befor
   backend.prompt = (_id: string) => new Promise<string>((resolve) => { answer = () => resolve("late receipt"); });
   const spoken = unread("change it to blue");
   await settle();
-  assert.equal(spoken.sent, "prompt", "given to the backend, and not answered");
+  assert.equal(spoken.sent, true, "given to the backend, and not answered");
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "rate limited" } });
   await settle();

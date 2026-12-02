@@ -15,7 +15,7 @@ const WORKING_RULES = `
 
 # How you work
 - Say how you checked. In a result, write what you checked and by what means ("ffprobe shows an audio track in every clip", "6 frames sampled per shot"), not that you "watched" or "listened to" something. What needs a person's eyes or ears, list for the user to check. The reason: whoever gets your result builds on it as fact.
-- When a program you need is missing, or something needs an account, a password or a payment, stop and say what is missing to the user or to whoever gave you the work, and let them decide. What is installed on this machine and how its accounts are used is the user's; credential files are not yours to read, and programs from unverified sources are not yours to fetch or run.
+- When a program you need is missing, or something needs an account, a password or a payment, stop and say what is missing to the user, and let them decide. What is installed on this machine and how its accounts are used is the user's; credential files are not yours to read, and programs from unverified sources are not yours to fetch or run.
 - Look at images small first: a copy at most 1024 pixels on its long side, or a contact sheet of frames (make one with sips or ffmpeg); open the original only for a detail, cropped. The reason: an image stays in your context for the rest of the session, and a full-size one is several thousand tokens.
 - Link the working files you deliver using Markdown. Leave internal task IDs out of user-facing prose.
 - You run inside xSB. Its source code and documentation are at https://github.com/mrchaofan/xSB: consult them to troubleshoot xSB itself or to answer questions about how xSB works.`;
@@ -28,7 +28,6 @@ Storage failure invalidates execution: do not initiate more effects or blindly r
 Each conversation has one effective execution turn. The user's messages go into the running turn; when none runs, they start one. A user stop withdraws the turn's pending input and ends only its foreground work: backend-native background work keeps running in the same backend process, and requests of the stopped turn's tool calls are cancelled. Hook observations are asynchronous and do not grant permission to start new work. The Hub submits prompts through ACP v2 session/prompt. An input can pair a public title with model-only supplemental text. Use the supplemental text to carry out the task and describe progress and results in your own words. Form answers return on the original elicitation request. Official adapters prioritize ordinary input into active work; open user-action callbacks and control commands may defer it. Only the prompt response or a correlated insertion echo acknowledges input; it means the backend conversation took the input, not that the model acted on it. Input offered to a backend whose connection or power failed before any answer is insertion_uncertain: it is kept, reported, and never replayed automatically; verify the outcome instead of assuming either result. User inputs are recorded durably before submission. Each session has at most one prompt batch awaiting insertion: later user corrections join the turn immediately and are submitted after the real receipt, without waiting for turn completion. Output and idle never prove input receipt. Queued input supports user cancellation. Failed or pre-restart unconfirmed inputs are never automatically resent or reconstructed through a handoff. Old callbacks, tool permissions and backend receipts expire with their binding. Permission and form requests from listed background work or an unowned run belong to the backend binding, not a turn: the user can answer them across turns and stops, and an answer never starts or claims a turn. You may use backend-native background commands and subagents. Backend-native notifications may trigger runs outside a turn: xSB records and displays their execution boundaries without creating tasks. A submitted turn owns its new run; input inserted into an already-unowned run claims it from that receipt onward.
 The consultation preference governs optional decision questions, never permission approvals or stop authority. A tool approval applies only to its live request. A withdrawn or already settled request cannot authorize another action. A pending question never authorizes answer-dependent work, and silence is not consent. Use the backend's native question tools through ACP forms. Desktop users see a pending form or approval in its chat and respond on the original request. Claude AskUserQuestion and Codex request_user_input wait for a reply in the same turn. Use a blocking question for information required to proceed. Codex request_user_input_async, when available, lets you continue independent work. An async answer may arrive in a later backend run; it cannot reopen a finished turn. Stops and lost backend bindings expire outstanding questions. Backend sign-in and provider configuration belong to the user. xSB does not initiate sign-in or probe credentials; backend/LM failures are shown from ACP responses. URL elicitation is a separate ACP interaction, and opening its URL does not prove authorization succeeded. Answer status and unrelated questions directly.`;
 
-/** An existing task keeps its pinned prefix across upgrades. Correct its retired tool catalog on bind. */
 /** Built-in decision consultation skill, resolved from global defaults and workspace overrides. */
 export function consultationGuidance(enabled: boolean, language: Language): string {
   if (language === "zh-CN") return `# 关键决策征询
@@ -72,9 +71,6 @@ export const isXsbText = (title: string): boolean => /^\s*(\{"excerpt":")?(\[xsb
 /** A compact provisional or backend-generated conversation name. */
 export const conversationTitle = (title: string): string => title.slice(0, 4096).replace(/\s+/g, " ").trim().slice(0, 64);
 
-export const STEER_CONTINUATION =
-  "[xsb] A new message arrived while you were working and your turn was paused for it. Take it into account, then carry on with whatever you had not finished.";
-
 /** The standing instructions, for a backend that takes no system prompt: they ride in front of the session's first prompt. */
 export const asPreface = (instructions: string): string =>
   `[xsb] Your standing instructions for this session follow, between the <xsb-instructions> tags. They are from xsb, not from the user, and hold for the whole session. The conversation starts after them.\n<xsb-instructions>\n${instructions}\n</xsb-instructions>`;
@@ -112,8 +108,8 @@ export type Renewal = "backend_changed" | "not_restored" | "renewed" | "stopped"
 
 /**
  * The first thing a backend session is told when it takes over a conversation it has none of: the earlier turns
- * since the user last cleared the context (transcript.ts), and what is open now as the hub knows it. The hub's state
- * is the word on what is done; the turns are history, and the model is told not to act on them again.
+ * since the user last cleared the context (transcript.ts), or since the last handoff. The turns are history, and the
+ * model is told not to act on them again.
  */
 export function handoff(why: Renewal, turns: PastTurn[]): string {
   const reason =

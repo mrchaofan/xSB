@@ -9,12 +9,12 @@ import { Paths } from "../src/paths.ts";
 import { turnsSinceCleared } from "../src/transcript.ts";
 import { handoff } from "../src/prompts.ts";
 
-function readTurns(updates: any[], bounds?: Parameters<typeof turnsSinceCleared>[3]) {
+function readTurns(updates: any[], stopAtRenewal?: boolean) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-transcript-"));
   try {
     const store = new Store(dir);
     updates.forEach((update) => store.append(Paths.transcript("a", "s"), { ts: "2026-01-01T00:00:00Z", update }, false));
-    return turnsSinceCleared(store, "a", "s", bounds);
+    return turnsSinceCleared(store, "a", "s", stopAtRenewal);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -25,15 +25,14 @@ const input = (id: string, text: string, steered = false) => ({
 });
 const reply = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
-test("a display-only publication between reply chunks uses none of the model's handoff budget", () => {
+test("a display-only publication between reply chunks is left out of the turns a handoff tells", () => {
   const publication = { sessionUpdate: "session_info_update", _meta: { [ConversationEvent.key]: {
     schemaVersion: 1, id: "report", sessionId: "s", source: { kind: "plugin", id: "audit", label: "Audit" },
     markdown: "Only the user sees this.\n".repeat(1000),
   } } };
   const history = [input("u", "Inspect the file"), reply("Before. "), reply("After.")];
-  const bounds = { maxChars: 1024, stopAtRenewal: true };
-  const turns = readTurns([history[0], history[1], publication, history[2]], bounds);
-  assert.deepEqual(turns, readTurns(history, bounds));
+  const turns = readTurns([history[0], history[1], publication, history[2]], true);
+  assert.deepEqual(turns, readTurns(history, true));
   assert.equal(turns[0].reply, "Before. After.");
 });
 

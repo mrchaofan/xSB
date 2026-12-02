@@ -36,7 +36,7 @@ export class BackendPool {
 
   /** The agent's process, started if there is none. */
   for(agent: AgentSpec): Promise<Backend> {
-    // A turn that asks now is cut short like any other at the stop: nothing is acknowledged, it runs on the next start.
+    // A turn that asks now is cut short like any other at the stop: nothing is acknowledged; the next start settles it without giving it again.
     if (this.closed) return Promise.reject(RpcError.cancelled());
     const running = this.procs.get(agent.id);
     if (running) return running;
@@ -73,8 +73,6 @@ export class BackendPool {
     });
     this.stopping.set(agentId, ended);
   }
-
-  async stopAndWait(agentId: string): Promise<void> { this.stop(agentId); await this.stopping.get(agentId); }
 
   /** Stop every process, start none from now on, and wait for all of them to exit. */
   async close(): Promise<void> {

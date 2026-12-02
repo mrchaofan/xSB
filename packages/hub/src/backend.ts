@@ -1,6 +1,3 @@
-import { AIR_COMPATIBILITY } from "./air-compat.ts";
-import { codexQuestionConfig } from "./codex-config.ts";
-import { skillPrompt } from "./prompt-capabilities.ts";
 /**
  * One backend agent process, driven as a plain ACP v2 client over stdio.
  *
@@ -9,6 +6,9 @@ import { skillPrompt } from "./prompt-capabilities.ts";
  * adapters prioritize ordinary input into active work; input callbacks and control commands
  * may defer it. A response acknowledges insertion, independently of execution completion.
  */
+import { AIR_COMPATIBILITY } from "./air-compat.ts";
+import { codexQuestionConfig } from "./codex-config.ts";
+import { skillPrompt } from "./prompt-capabilities.ts";
 import spawn from "cross-spawn";
 import type { ChildProcess } from "node:child_process";
 import { Connection, OriginExt, PROTOCOL_VERSION, RpcError, failure, text } from "@xsb/protocol";

@@ -68,8 +68,6 @@ let permissionAsked = 0;
 /** What the test's client answers to a permission request; the first option when unset. */
 let permissionChoice: string | undefined;
 const removed: string[] = [];
-/** Agents that said they wait for the user (`ask_user`), with their question. */
-const asks: string[] = [];
 
 /**
  * A client of the hub over ACP v2. `turn` sends a prompt and resolves with how the work it went into ended: the
@@ -117,7 +115,6 @@ async function connect(): Promise<Client> {
     }
   });
   conn.onNotification(Agents.removed, ({ id }) => removed.push(id));
-  conn.onNotification(Agents.asks, ({ agentId, question }) => asks.push(`${agentId}: ${question}`));
   conn.onRequest("session/request_permission", (p) => {
     permissionAsked++;
     return { outcome: { outcome: "selected", optionId: permissionChoice ?? p.options[0].optionId } };

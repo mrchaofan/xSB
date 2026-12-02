@@ -95,8 +95,8 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   const session = new LiveSession(hub as any, state.sessions.get(B.sessionId)!);
   const input = (id: string, inserted: boolean): Input => ({
     messageId: id, origin: { kind: "user" as const, messageId: id },
-    prompt: [{ type: "text" as const, text: id }], content: [{ type: "text" as const, text: id }],
-    inserted: deferred<void>(), sent: "prompt" as const, in: inserted,
+    content: [{ type: "text" as const, text: id }],
+    inserted: deferred<void>(), sent: true, in: inserted,
   });
   const first = input("first", true), pending = input("pending", false);
   pending.batch = [pending];

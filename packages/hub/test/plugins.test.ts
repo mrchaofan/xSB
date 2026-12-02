@@ -137,7 +137,7 @@ test("conversations get the active plugins in name order; only a change restarts
   const hub = new Hub(paths.project);
   const session = hub.createConversation("claude", "talk");
   const agent = hub.agent(session.agentId);
-  assert.deepEqual(hub.toolServers(agent).map((t) => t.server.name), ["alpha", "zeta"]);
+  assert.deepEqual(hub.toolServers().map((t) => t.server.name), ["alpha", "zeta"]);
   assert.match(hub.systemPromptFor(agent), /alpha\nzeta/);
   const stopped: string[] = [];
   (hub as any).backends = { stop: (id: string) => stopped.push(id) };

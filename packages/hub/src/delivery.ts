@@ -201,9 +201,9 @@ export class Delivery {
    * A turn begins with what the user said without it being a task (`LiveSession.resume`, `pump`): unless a task of
    * the user's is open there, it is a new one, given already. Returns its id.
    */
-  userTurn(session: LiveSession, input: { prompt: ContentBlock[] }): string | undefined {
+  userTurn(session: LiveSession, prompt: ContentBlock[]): string | undefined {
     if (this.hub.kernel.userTask(session.id)) return undefined;
-    return this.hub.kernel.adoptUser({ agentId: session.agentId, sessionId: session.id }, input.prompt).id;
+    return this.hub.kernel.adoptUser({ agentId: session.agentId, sessionId: session.id }, prompt).id;
   }
 
   /** Mail was given to the backend: the tasks it brings are its executor's now. */

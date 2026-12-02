@@ -382,7 +382,7 @@ export class Kernel {
   }
 
   /** The executor's turn that had a task could not run: the task is an error. */
-  fail(task: Task, why: string): void {
+  private fail(task: Task, why: string): void {
     this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `The agent could not run the task: ${why}` });
   }
 
@@ -453,7 +453,7 @@ export class Kernel {
 /** Ledger states of mail a backend had taken into its conversation (`seen`: records from before receipts). */
 export const TAKEN_IN = new Set<LedgerState>(["inserted", "seen", "inserted_unprocessed"]);
 /** Ledger states of mail that ended without getting into the conversation, or without knowing whether it did. */
-export const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
+const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
 
 /** What the ledger says a message is about. */
 export const aboutOf = (item: MailItem): Receipt["about"] =>

@@ -10,7 +10,7 @@ export const VERSION: string = pkg.version;
  * program of xSB runs on Electron as Node; each start that needs it sets it itself. Handed down, it would make any
  * Electron app an agent starts (`electron .`, `code`) run as Node instead.
  */
-export const WITHHELD_ENV = ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"] as const;
+const WITHHELD_ENV = ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"] as const;
 
 /** `env` without the withheld variables (`WITHHELD_ENV`), changed in place. */
 export function withhold<T extends Record<string, string | undefined>>(env: T): T {

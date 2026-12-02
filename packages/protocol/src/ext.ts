@@ -142,7 +142,6 @@ export const Agents = {
    * request _dev.xsb/agents/set { agentId, title?, avatar?, backend? } -> { agent: AgentInfo }
    */
   set: `_${NS}/agents/set`,
-  asks: `_${NS}/agents/asks`,
   /**
    * Move a main conversation that has been given to its agent program onto another backend: a new conversation, whose
    * model can read the saved history from a file in its workspace. Refused while a turn of it runs.
@@ -209,11 +208,6 @@ export type BackendInfo = {
  */
 /** One session of one agent: where mail comes from and goes to. */
 export type Addr = { agentId: string; sessionId: string };
-
-/** What an agent's id may be. It names a directory and is a word of a command line, so it starts with a letter or a digit. */
-export const AGENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
-/** What a role, a skill or an MCP server may be called. */
-export const NAME = /^[\w-]+$/;
 
 /**
  * `interrupted`: xsb was quit while the task was unfinished and the user chose not to have it continued. It has
@@ -321,9 +315,9 @@ export type Boundary = {
 };
 
 /**
- * A turn that mail started (a task, a message, results) and that failed. Nobody waits on such a turn, so its failure
- * is recorded in the transcript and shown to whoever watches the session:
- *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/turn_failed": { message, data? } } }
+ * A turn that failed, or work a restart cut short (no `turnId`). The prompt that started it may have been answered
+ * long ago, so its failure is recorded in the transcript and shown to whoever watches the session:
+ *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/turn_failed": { turnId?, message, data? } } }
  * `data` is the error's, with a `reason` a client can word for its reader (errors.ts).
  */
 export const TurnFailure = { key: `${NS}/turn_failed` } as const;

@@ -763,13 +763,11 @@ test("each terminal task notifies once while other conversations are still worki
     change({ id: status, status });
     change({ id: status, status, result: "more detail" });
   }
-  // A turn going idle is not a task settlement, and an unrelated request must not suppress completion.
-  peer.emit(Agents.asks, { agentId: "a", question: "Which cast?" });
+  // A turn going idle is not a task settlement.
   peer.emit(Agents.update, { agent: agent("a") });
   await ws.load();
   assert.deepEqual(notices.map(n => [n.kind, n.name, n.detail]), [
     ["done", "b", "draw"], ["failed", "b", "draw"], ["cancelled", "b", "draw"], ["interrupted", "b", "draw"],
-    ["confirm", "a", "Which cast?"],
   ]);
   ws.close();
 });
