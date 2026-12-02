@@ -1,6 +1,6 @@
 {
   "name": "@xsb/store",
-  "version": "1.0.42",
+  "version": "1.0.43",
   "description": "Event streams, blobs, manifest and projections",
   "type": "module",
   "private": true,
