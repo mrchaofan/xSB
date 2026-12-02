@@ -1,10 +1,12 @@
 import { agentOf, refreshRail, showArchiveTranscript, state } from "./app.js";
 import { arkCard } from "./ark.js";
 import { backendControls, refreshBackendControls } from "./backend.js";
+import { backendTitle } from "./backend-state.js";
 import { ICON, fill, h } from "./dom.js";
 import { confirmDialog, field, select } from "./form.js";
 import { language, t } from "./i18n.js";
 import { globalPreferences, saveGlobalPreferences } from "./preferences.js";
+import { defaultBackend } from "./new-session.js";
 import { pluginsSection } from "./tools.js";
 
 const GLOBAL_KEYS = ["general", "backends", "tools"];
@@ -111,6 +113,23 @@ function consultationSection(scope) {
     if (current === revision) failure.textContent = t("settings.saveFailed", { error: error.message });
   });
   return section(t("settings.aiCollaboration"), body, h("p", { class: "hint" }, t("settings.consultation.applies")), failure);
+}
+
+/** 新建会话默认用哪个后端（存在这台设备上，preferences.js）；只列已安装的。后端列表刷新后调 paint 重画。 */
+function defaultBackendSection(failure) {
+  const body = h("div", { class: "settings-card-body" });
+  const paint = () => {
+    const usable = state.backends.filter((b) => b.installed);
+    const current = defaultBackend();
+    fill(body, settingRow(t("settings.defaultBackend"), t("settings.defaultBackendHint"),
+      h("select", { "aria-label": t("settings.defaultBackend"), "data-setting": "defaultBackend", disabled: !usable.length, onchange: (e) => {
+        try { saveGlobalPreferences({ defaultBackend: e.target.value }); failure.textContent = ""; }
+        catch (error) { failure.textContent = t("settings.saveFailed", { error: error.message }); }
+        refreshRail();
+      } }, ...usable.map((b) => h("option", { value: b.name, selected: b.name === current }, backendTitle(b))))));
+  };
+  paint();
+  return { el: section(t("settings.newSession"), body), paint };
 }
 
 /**
@@ -233,12 +252,13 @@ export function showSettings(key = "general", refresh = true) {
     control.setAttribute("aria-label", t(`settings.${name}`));
     return control;
   };
-  let content, backendList;
+  let content, backendList, defaults;
   // 每个后端卡片下可展开它自己的上下文限制（按后端设置，因为取决于它的模型）。
   const limitsFailure = h("p", { class: "error", role: "alert" });
   const limits = key === "backends" ? xsb.limitSettings() : null;
   const backendCards = () => state.backends.map((backend) => {
-    const card = backendControls(backend, undefined, { card: true });
+    // 装好或找到了后端：默认后端的选项和左栏的“新建会话”跟着变。
+    const card = backendControls(backend, () => { defaults.paint(); refreshRail(); }, { card: true });
     const body = h("div", { class: "settings-card-body" });
     limits.then((all) => {
       if (all.issues?.length) limitsFailure.textContent = all.issues.join("\n");
@@ -255,6 +275,7 @@ export function showSettings(key = "general", refresh = true) {
     consultationSection("global"),
   ];
   if (key === "backends") content = [
+    (defaults = defaultBackendSection(failure)).el,
     limitsFailure,
     backendList = h("div", { class: "backend-list" }, ...backendCards()),
     h("div", { class: "backend-list" }, arkCard())];
@@ -285,6 +306,8 @@ export function showSettings(key = "general", refresh = true) {
       const sameNames = state.backends.map((b) => b.name).join("\0") === backends.map((b) => b.name).join("\0");
       state.backends = backends;
       if (sameNames) refreshBackendControls(); else backendList.replaceChildren(...backendCards());
+      defaults.paint();
+      refreshRail();
       if (!backends.length) backendList.replaceChildren(h("p", { class: "hint" }, t("settings.backendsEmpty")));
     }, (error) => {
       if (current === revision && state.settings === "backends") failure.textContent = error.message;

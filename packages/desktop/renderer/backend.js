@@ -1,6 +1,6 @@
 // One persistent control per provider: status updates preserve focus, open details and agent drafts.
 import { state } from "./app.js";
-import { CLI_DETAILS, backendPresentation } from "./backend-state.js";
+import { CLI_DETAILS, backendPresentation, backendTitle } from "./backend-state.js";
 import { arkModelLabel } from "./ark.js";
 import { backendIcon } from "./backend-icons.js";
 import { h } from "./dom.js";
@@ -19,7 +19,7 @@ export function backendControls(backend, onChange = () => {}, { card = false } =
   const cli = backend.cli;
   const key = cli ?? backend.name;
   const provider = CLI_DETAILS[cli];
-  const name = provider?.name ?? backend.name;
+  const name = backendTitle(backend);
   const root = h(card ? "section" : "div", { class: card ? "backend-card" : "backend-controls", "aria-label": name });
   const badge = h("span", { class: "backend-badge" });
   const version = h("small", { class: "backend-version" });

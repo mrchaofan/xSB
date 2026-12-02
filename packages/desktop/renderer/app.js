@@ -14,6 +14,7 @@ import { draftKey, loadDraft, moveDraft, saveDraft } from "./drafts.js";
 import { $, ICON, fill, h } from "./dom.js";
 import { composerSettings } from "./composer-settings.js";
 import { backendPicker } from "./backend-picker.js";
+import { defaultBackend, newSessionControl } from "./new-session.js";
 import { clock, t } from "./i18n.js";
 import { closeTabOrWindow, sessionPages, onPage, onPageRemoved, renderSide, selectTab } from "./pages.js";
 import { closeSettings, refreshArchiveSettings, showSettings } from "./settings.js";
@@ -171,7 +172,7 @@ function renderRail() {
           e.stopPropagation();
           menu(e, a);
         } }))));
-  $("#agent-count").textContent = roots.length;
+  newSessionButton.update();
   $("#settings").setAttribute("aria-pressed", String(!!state.settings));
   fill($("#blank"),h("p",{},t("flow.empty")),h("button",{class:"btn primary",onclick:() => newSession()},t("flow.new")));
 
@@ -878,15 +879,11 @@ $("#hub").onclick = async () => {
   catch (e) { showHub(false, e.message); }
 };
 /**
- * 新建会话：不选后端，用默认的那个（最近一个会话的后端，否则第一个已安装的）；要换就在输入框里换。
- * 已经有一个还没说过话的会话时，直接打开它，不再新建。
+ * 新建会话，用 backend（默认的那个见 new-session.js）。
+ * 已经有一个还没说过话的会话时，直接打开它，不再新建；它的后端和选的不同就换过去（没有记录的会话可以原地换）。
  */
-const defaultBackend = () => {
-  const last = state.agents.filter(visibleRoot).sort((x, y) => (y.createdAt ?? "").localeCompare(x.createdAt ?? ""))[0];
-  return last?.backend ?? state.backends.find((b) => b.installed)?.name ?? state.backends[0]?.name;
-};
 let creatingFor;
-async function newSession() {
+async function newSession(backend = defaultBackend()) {
   const workspace = state.workspace;
   if (!workspace || creatingFor === workspace) return;
   creatingFor = workspace;
@@ -902,9 +899,14 @@ async function newSession() {
       }
       // A new agent can appear before its subscription confirms its first cursor.
       if (state.deferredHistory && agent.mainSessionId && state.history[agent.id] !== null) continue;
+      if (backend && agent.backend !== backend) {
+        onAgent(await xsb.setBackend(agent.id, backend));
+        // 换了后端，原来的设置随旧后端会话作废（同 backend-picker.js）。
+        laneOf(agent.id)?.controls.discover(true);
+      }
       return focusLane(agent.id);
     }
-    const agent = await xsb.newSession(defaultBackend());
+    const agent = await xsb.newSession(backend);
     if (state.workspace !== workspace) return;
     const updated = await xsb.setAvatar(agent.id, AVATARS[Math.floor(Math.random() * AVATARS.length)].id);
     if (state.workspace !== workspace) return;
@@ -912,7 +914,8 @@ async function newSession() {
     focusLane(agent.id);
   } finally { if (creatingFor === workspace) creatingFor = null; }
 }
-$("#new-agent").onclick = () => newSession().catch((e) => fill($("#blank"), h("p", { class: "error" }, e.message)));
+const newSessionButton = newSessionControl((backend) => newSession(backend).catch((e) => fill($("#blank"), h("p", { class: "error" }, e.message))),
+  () => showSettings("backends"));
 export const rootSession = () => agentOf(state.open[0])?.mainSessionId;
 function belongsHere(artifact) {
   const root = rootSession(), agent = agentOf(artifact.agentId);

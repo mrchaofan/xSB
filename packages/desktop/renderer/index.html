@@ -23,8 +23,10 @@
         <button id="hub" class="hub" data-up="true"></button>
       </div>
     </div>
+    <!-- 新建会话：点它用默认后端，悬停展开各后端（new-session.js） -->
+    <button type="button" class="row utility-row new-session" id="new-agent" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8.5v4a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12.5V4A1.5 1.5 0 0 1 4 2.5h4"/><path d="M11.5 2.2l2.3 2.3L8 10.3l-2.8.5.5-2.8z"/></svg><span data-t="flow.new"></span><span class="new-session-backend"></span><svg class="new-session-more" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button>
     <div class="rail-scroll">
-    <h2><span data-t="flow.sessions"></span> <span class="count" id="agent-count"></span> <button class="icon-btn" id="new-agent" data-t-title="flow.new" data-t-aria-label="flow.new"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></button></h2>
+    <h2 data-t="rail.recent"></h2>
     <div id="agents"></div>
 
     </div>

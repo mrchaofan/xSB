@@ -200,11 +200,22 @@ body.no-workspace .hub { display: none; }
 .utility-row { color: var(--ink-2); gap: var(--space-2); height: 34px; }
 /* 快捷键提示：固定大小的盒子靠右，修饰键与按键各占一格居中，各行上下对齐。 */
 .utility-row .shortcut { margin-left: auto; display: grid; grid-template-columns: repeat(2, 1fr); width: 28px; height: 18px; align-items: center; justify-items: center; font-size: var(--text-xs); line-height: 1; }
-.count { margin-right: auto; margin-left: var(--space-1h); font-size: var(--text-xs); color: var(--ink-3); }
-.rail h2 { display: flex; align-items: center; justify-content: space-between; height: 32px; padding: 0 0 0 var(--space-2); color: var(--ink-2); font-weight: 600; }
-.rail h2 .icon-btn { width: var(--control-sm); height: var(--control-sm); border-radius: var(--radius-sm); }
-.rail h2:not(:first-child) { margin-top: var(--space-5); }
-#agents { display: flex; flex-direction: column; gap: var(--space-0); margin-top: var(--space-1h); }
+/* 新建会话：独立一行，和底部的工具行同一族。行尾淡显默认后端，悬停时露出展开子菜单的箭头。 */
+.rail > .new-session { flex: none; height: 34px; padding: 0 var(--space-1h) 0 var(--space-3); color: var(--ink); }
+.new-session > svg { width: 16px; height: 16px; flex: none; }
+.new-session > span[data-t] { flex: 1; font-weight: 500; }
+.new-session-backend { display: inline-flex; opacity: .6; }
+.new-session-backend .backend-icon { width: 14px; height: 14px; padding: 0; }
+.new-session .new-session-more { width: 14px; height: 14px; color: var(--ink-3); opacity: 0; }
+.new-session:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--hover); }
+.new-session:is(:hover, :focus-visible, [aria-expanded="true"]) :is(.new-session-more, .new-session-backend) { opacity: 1; }
+.new-session-menu { min-width: 220px; }
+.new-session-menu .session-menu-item:disabled { opacity: .45; cursor: default; background: none; }
+.new-session-menu .session-menu-item > small { font-size: var(--text-xs); }
+.new-session-menu hr { margin: var(--space-0) var(--space-1); border: 0; border-top: 1px solid var(--line); }
+.new-session-menu .new-session-settings { height: 30px; padding: 0 var(--space-2); color: var(--ink-2); font-size: var(--text-sm); }
+.rail h2 { display: flex; align-items: center; height: 24px; margin: var(--space-4) 0 var(--space-0); padding: 0 var(--space-3); color: var(--ink); font-size: var(--text-md); font-weight: 600; }
+#agents { display: flex; flex-direction: column; gap: var(--space-0); }
 .row { width: 100%; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); text-align: left; }
 .row:hover { background: var(--hover); }
 .row[aria-pressed="true"] { background: var(--selected); }
@@ -213,15 +224,17 @@ body.no-workspace .hub { display: none; }
 .row-text strong { font-weight: 500; }
 .row.session-item { position: relative; padding: 0; }
 .session-item:has([aria-pressed="true"]) { background: var(--selected); }
-.session-row { width: 100%; display: flex; align-items: center; text-align: left; border-radius: inherit; gap: var(--space-3); padding: var(--space-1h) var(--space-2) var(--space-1h) var(--space-1h); }
-.session-row .avatar { width: 30px; height: 30px; border-radius: var(--radius-md); }
+.session-row { width: 100%; display: flex; align-items: center; text-align: left; border-radius: inherit; gap: var(--space-2); padding: 0 var(--space-2) 0 var(--space-1h); }
+.session-row .avatar { width: 20px; height: 20px; border-radius: var(--radius-sm); }
+.session-row .row-text strong { font-weight: 400; }
+.session-row[aria-pressed="true"] .row-text strong { font-weight: 500; }
 /* 名字旁的后端标志：只有图标；没有专属图标的后端写名字 */
 /* 名字与后端标志共用 20px 行高、各自在行内居中；图标与字形同高（12px），视觉上对齐 */
 .session-row .row-text strong, .lane-head strong { line-height: 20px; }
 .backend-mark { flex: none; display: inline-flex; align-items: center; height: 20px; }
 .backend-mark .backend-icon { width: 12px; height: 12px; padding: 0; }
 .backend-mark-text { max-width: 88px; height: 18px; padding: 0 var(--space-1h); border-radius: var(--radius-sm); background: var(--wash); color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.session-row { min-height: 44px; }
+.session-row { min-height: 30px; }
 /* 删除中：中枢正在停下它的工作，行先淡出 */
 .session-item:has(.session-row:disabled) { opacity: .5; pointer-events: none; }
 .session-item .session-more { position: absolute; right: 0; width: var(--control-sm); height: var(--control-sm); opacity: 0; }
