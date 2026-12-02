@@ -6,7 +6,7 @@
 
 ## 1. 概念
 
-- **task**：用户交给一个会话的工作。用户在会话里说的第一句话成为该会话的用户任务（`Kernel.dispatchUser`；停止后才进入对话的话由 `adoptUser` 补成任务）。任务只由用户发起，智能体之间不互相派发工作。
+- **task**：用户交给一个会话的工作。一个会话至多一个未结束的用户任务：没有时，用户说的话开一个；有时，话并入它。这一判定只在输入被接受时做一次（`Kernel.accept`），开 turn 时不再判定。任务只由用户发起，智能体之间不互相派发工作。
 - **turn**：一次串行的模型执行及其输入，是 xSB 自己的概念。一个会话至多一个有效执行 turn。
 - **run**：后端的一段执行，以 ACP v2 `state_update` 的 `running` 开始、`idle` 结束。ACP 里没有 turn；run 归哪个 turn 由 Hub 推断（见第 4 节）。
 
@@ -22,11 +22,11 @@
 
 插入回执之前，后续用户输入在当前 turn 里扣留，回执到达即接续发送，不等整个 turn 结束。上下文恢复期间收到的用户纠正并入首个模型请求，不能先执行旧指令再补交已知约束。
 
-turn 正常结束时，内核用这段执行的记录隐式完成会话的任务；`task.pre_complete` 可判定为失败。
+turn 正常结束时，内核用这段执行的记录隐式完成会话的任务；`task.pre_complete` 可判定为失败。turn 结束时仍有没发出的输入（被扣留，或后端以 -32800 明确未收），这些输入在下一 turn 发出，任务随之延续到那个 turn 结束（`TurnReport.continues`）。
 
 ## 3. 停止
 
-用户停止针对会话的已接受工作快照：当前执行与未读输入。决定先持久化（`Kernel.stopSessions`），任务当即结束，再取消后端。从任务列表停止运行中的任务（`Delivery.cancelTask`）等同于停止它的会话。用户停止不把旧未读输入恢复到下一 turn；停止之后新接受的用户输入属于新工作。
+用户停止针对会话的已接受工作快照：当前执行与未读输入。决定先持久化（`Delivery.userStop` → `Kernel.stopSession`），任务当即结束，未发给后端的输入记为未读丢弃，已发出的等它的回执；提交之后会话才丢弃本地副本、取消后端（`LiveSession.cancelUserWork`）。从任务列表停止未结束的任务（`Delivery.cancelTask`）等同于停止它的会话。用户停止不把旧未读输入恢复到下一 turn；停止之后新接受的用户输入属于新工作。
 
 停止不关闭后端进程。ACP v2 的 `session/cancel` 只取消前台工作和尚未插入的 prompt，后端 `background` 列表里的工作继续运行。后端以 `stopReason: "cancelled"` 报告 idle，即表示被停止的前台已结束，下一 turn 直接在原进程、原后端会话上开始。会话最多等这个 idle 10 秒；后端不响应时才强制关闭进程，下一 turn 以交接开新的后端会话。
 
@@ -48,11 +48,11 @@ ACP 没有 turn 标识，Hub 用 ACP v2 提供的标识加上时序把后端消�
 
 xSB 以可观察的**插入回执**为边界：ACP `session/prompt` 确认插入，或带明确 messageId 的后端回显。写入 stdio、排入后端队列和出现 running 都不等于模型已经读取。“已插入”表示后端会话接收，不证明模型已经处理。
 
-写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对结果。之后若出现真实插入证据，仍可升级为 inserted。
+写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；turn 失败、连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对结果。之后若出现真实插入证据，仍可升级为 inserted。
 
-重启时，后端已经收进对话的输入（inserted、seen、inserted_unprocessed）不再路由，原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不重新路由，按发送中断结算。中枢停止期间不开始任何 turn、不启动任何后端进程。
+重启时（`Delivery.restart` → `Kernel.restart`，一个事务），后端已经收进对话的输入（inserted、seen、inserted_unprocessed）原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不再交给会话：发出过的记 `insertion_uncertain`，其余记丢弃，对话记录写 `dev.xsb/discarded`（原因 `interrupted`）。退出时用户选择不续跑的，结算相同，只是原因记 `abandoned`、未结束的任务记为 `interrupted`（停止方用户）。中枢停止期间不开始任何 turn、不启动任何后端进程。
 
-turn 因非取消原因失败且有已发出、未回执的输入时，这份输入会重新投递，而后端可能仍持有它。此时 Hub 取消旧工作、撤销旧 bridge、关闭旧进程，再用保存的 backendSessionId 在新进程恢复会话，保证只有一份副本到达模型；恢复失败则写上下文未恢复边界，不从旧用户历史重建输入。停止和失败中，只有这种情况和停止超时会替换后端进程（上下文换新、清空上下文本来就开新的后端会话）。Hub 关闭后端进程时（`LiveSession.retireBackend`），该进程的后台工作随之从列表移除。
+turn 因非取消原因失败时，同样不重放：已发出、未回执的输入记为 `insertion_uncertain`，对话记录写 `dev.xsb/discarded`（原因 `uncertain`），所载任务按“插入未确认”失败；没发出的输入记为丢弃。后端可能仍持有那份未回执的输入并在之后执行，而失败的 turn 没有等来对应的 idle，下一 turn 无法把这段执行和自己的区分开。所以此时 Hub 取消旧工作、撤销旧 bridge、关闭旧进程，下一 turn 在新进程用保存的 backendSessionId 恢复后端会话；恢复失败则写上下文未恢复边界，不从旧用户历史重建输入。停止和失败中，只有这种情况和停止超时会替换后端进程（上下文换新、清空上下文本来就开新的后端会话）。Hub 关闭后端进程时（`LiveSession.retireBackend`，发 `session.unbound`），该进程的后台工作随之从列表移除。
 
 请求前缀（未声明 systemPrompt 时的常驻指令、交接）随请求发出，拿到插入回执才算用掉；请求未被收进时还给下一个请求。
 
@@ -84,12 +84,12 @@ Claude 和 Codex 的表单答复通过原 ACP 请求返回，Hub 校验问题、
 
 | 规则 | 强制执行位置 | 验证 |
 | --- | --- | --- |
-| 投递与插入 | `Kernel.deliveryPolicy`、`LiveSession.steer`、`enqueue` | `kernel.test.ts`、`turns.test.ts` |
-| 用户停止快照 | `Delivery.userStopMany`、`cancelTask`、`Kernel.stopSessions` | `stop.test.ts` |
+| 投递与插入、一个会话一个任务 | `Kernel.accept`、`Delivery.fromUser`、`LiveSession.steer`、`enqueue` | `kernel.test.ts`、`turns.test.ts` |
+| 用户停止快照 | `Delivery.userStop`、`cancelTask`、`Kernel.stopSession` | `stop.test.ts` |
 | 停止保留后端进程与后台工作 | `LiveSession.end` | `turns.test.ts`、`elicitations.test.ts`、ACP 端到端 44 |
 | 旧 turn 请求不落到新 turn | `LiveSession.requestScope` | `turns.test.ts` |
-| 失败不留副本 | `LiveSession.end`（unanswered） | `turns.test.ts` |
-| 终态输入不复活、重启不重放 | `Kernel.route`、`resume`、`LiveSession.interrupted` | `kernel.test.ts`、`turns.test.ts` |
+| 失败不重放、未回执记为插入未确认 | `LiveSession.end`（unanswered）、`Kernel.receipt` | `turns.test.ts` |
+| 终态输入不复活、重启不重放 | `Kernel.settled`、`Kernel.restart`、`Delivery.restart` | `kernel.test.ts`、`turns.test.ts` |
 | run 归属与回合外输出 | `LiveSession.startRun`、`onBackendUpdate` | `turns.test.ts`、ACP 端到端 |
 | 后台请求归属与单项停止 | `requestScope`、`cancelBackground` | `elicitations.test.ts` |
 

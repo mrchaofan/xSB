@@ -1,17 +1,17 @@
 import { UrlElicitations } from "./url-elicitation.ts";
 import { Lifecycle } from "./lifecycle.ts";
+import type { HubHooks } from "./lifecycle.ts";
 /**
  * The hub: the one long-running process of a project.
  *
- *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> LiveSession --ACP--> Backend
- *   Kernel --hooks--> Delivery (into sessions), Audit, the clients
+ *   outside (editor, CLI) --ACP--> Client (acp-server.ts) --> Delivery --> Kernel, LiveSession --ACP--> Backend
+ *                                                                       LiveSession --> Kernel (SessionLedger)
  *
  * This class is the composition root. It owns the registries (agents,
  * sessions, connected clients) and the two sockets, and wires the rest:
- * `kernel` decides everything about tasks and mail without knowing ACP, and
- * says so on its hooks; the effectors registered there act on it (`delivery`
- * into sessions, the audit and the clients' feed). `backends` runs the agent processes, `permissions`
- * finds a human for a backend's question.
+ * `kernel` keeps the user's tasks, the inboxes and the ledger without knowing ACP; `delivery` carries what the user
+ * does to it and to the sessions; `hooks` is where extensions, the audit and the clients' feed observe and decide.
+ * `backends` runs the agent processes, `permissions` finds a human for a backend's question.
  * All durable state is in `state`.
  */
 import fs from "node:fs";
@@ -29,7 +29,6 @@ import { Delivery } from "./delivery.ts";
 import { Archive } from "./archive.ts";
 import { Hooks } from "./hooks.ts";
 import { Kernel } from "./kernel.ts";
-import type { KernelHooks } from "./kernel.ts";
 import { activePlugins, toolsKey } from "./plugins.ts";
 import { contextServer, serveToolContext } from "./tool-context.ts";
 import type { ContextOwner } from "./tool-context.ts";
@@ -62,6 +61,7 @@ export class Hub {
   readonly live = new Map<string, LiveSession>();
   readonly clients = new Set<Client>();
   readonly backends: BackendPool;
+  readonly hooks: HubHooks;
   readonly kernel: Kernel;
   readonly delivery: Delivery;
   readonly archive: Archive;
@@ -69,7 +69,7 @@ export class Hub {
   readonly elicitations: Elicitations;
   readonly lifecycle: Lifecycle;
   readonly urlElicitations: UrlElicitations;
-  /** Set by `shutdown`: nothing starts, and turns cut short by it stay unacknowledged; the next start settles them without replaying them (Kernel.resume). */
+  /** Set by `shutdown`: nothing starts, and turns cut short by it stay unacknowledged; the next start settles them without replaying them (Kernel.restart). */
   stopping = false;
 
   private servers: net.Server[] = [];
@@ -94,8 +94,8 @@ export class Hub {
       url: (backend, request, signal) => this.urlElicitations.request(backend, request, signal),
       urlComplete: (backend, id) => this.urlElicitations.complete(backend, id),
     });
-    const hooks: KernelHooks = new Hooks(auditReports(this.state.store, (line) => this.log(line)));
-    this.kernel = new Kernel(this.state, hooks, (to) => this.delivery.recipient(to));
+    const hooks: HubHooks = this.hooks = new Hooks(auditReports(this.state.store, (line) => this.log(line)));
+    this.kernel = new Kernel(this.state, hooks);
     this.lifecycle = new Lifecycle(hooks);
     this.urlElicitations = new UrlElicitations(this);
     this.delivery = new Delivery(this);
@@ -105,8 +105,8 @@ export class Hub {
     hooks.on("task.changed", (task) => { this.broadcast(Tasks.update, { task }); this.archive.refreshSoon(); });
     hooks.on("message.ledger", (entry) => this.broadcast(Ledger.update, { entry }));
     // A conversation that was working when its tool servers changed takes them when that work is over.
-    hooks.on("acp.turn_ended", ({ agentId }) => {
-      if (this.toolsPending.has(agentId)) setImmediate(() => this.retool(agentId));
+    hooks.on("turn.ended", ({ source }) => {
+      if (this.toolsPending.has(source.agentId)) setImmediate(() => this.retool(source.agentId));
     });
     this.permissions = new Permissions(this);
     this.elicitations = new Elicitations(this);
@@ -157,17 +157,14 @@ export class Hub {
       serveToolContext(this, conn, (token) => this.contextTokens.get(token));
       servePublications(this, conn, (token) => this.publisher(token));
     });
-    // Whoever stopped the last hub may have said that its unfinished work is not to be taken up again.
-    if (fs.existsSync(this.paths.abandonMark)) {
-      const { mail, tasks } = this.kernel.abandon();
-      fs.rmSync(this.paths.abandonMark);
-      this.log(`gave up what the last stop left unfinished, as asked: ${mail} mail items, ${tasks} tasks`);
-    }
+    // What the last hub left unfinished is settled, not given again; whoever stopped it may have said that it is not
+    // to be taken up again at all.
     const pending = this.state.mail.size;
-    // What a conversation had taken in when xsb stopped is not given again: its turn was cut short, and it says so.
-    for (const [sessionId, items] of this.kernel.resume()) this.live.get(sessionId)?.interrupted(items.length);
+    const abandoned = fs.existsSync(this.paths.abandonMark);
+    this.delivery.restart(abandoned);
+    if (abandoned) fs.rmSync(this.paths.abandonMark);
     this.archive.start();
-    this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items pending`);
+    this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items settled${abandoned ? " (given up, as asked)" : ""}`);
   }
 
   private listen(path: string, onSocket: (socket: net.Socket) => void): Promise<void> {

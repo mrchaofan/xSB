@@ -27,9 +27,9 @@ export type HookReports = {
 const RETRIES = 2;
 
 export class Hooks<Decide extends Points, Observe extends Points> {
-  private deciders = new Map<keyof Decide, ((payload: any) => any)[]>();
-  private observers = new Map<keyof Observe, Observer[]>();
-  private pending: { point: keyof Observe; event: unknown }[] = [];
+  private deciders = new Map<PropertyKey, ((payload: any) => any)[]>();
+  private observers = new Map<PropertyKey, Observer[]>();
+  private pending: { point: PropertyKey; event: unknown }[] = [];
   private draining?: Promise<void>;
   private active = new Set<Promise<void>>();
   private reports: HookReports;

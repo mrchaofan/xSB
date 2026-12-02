@@ -16,5 +16,5 @@ export { updateJsonFile } from "./config-files.ts";
 
 export { Hooks, isVeto } from "./hooks.ts";
 export { Lifecycle } from "./lifecycle.ts";
-export type { LifecycleEvent, LifecyclePoint } from "./lifecycle.ts";
+export type { HubHooks, LifecycleEvent, LifecyclePoint } from "./lifecycle.ts";
 export type { KernelHooks } from "./kernel.ts";

@@ -45,10 +45,10 @@ export function readHubInfo(paths: Paths): HubInfo | null {
 
 /**
  * Tell the project's hub to stop; whether one was running. It stops in its own time: what it was in the middle
- * of is not acknowledged, and is settled, not replayed, on the next start (see kernel.ts, `resume`).
+ * of is not acknowledged, and is settled, not replayed, on the next start (see kernel.ts, `restart`).
  *
  * With `abandon`, the next start does not pick that up either: everything unfinished is given up
- * (`Kernel.abandon`). That is a mark left for the next hub, not something asked of this one, so it holds
+ * (`Kernel.restart`). That is a mark left for the next hub, not something asked of this one, so it holds
  * however this one ends.
  */
 export function stopHub(paths: Paths, abandon = false): boolean {

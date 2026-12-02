@@ -19,7 +19,7 @@ function scratch(t: test.TestContext) {
 }
 function hub(t: test.TestContext) {
   const h = new Hub(path.join(scratch(t), "project")); h.stopping = true;
-  t.after(async () => { await h.kernel.hooks.settled(); await h.backends.close(); });
+  t.after(async () => { await h.hooks.settled(); await h.backends.close(); });
   return h;
 }
 
@@ -38,10 +38,13 @@ test("failed clear restores the session and replays its durable boundary on rest
 
 test("turn settlement recovers both consumed mail and its task outcome", async t => {
   const h = hub(t), s = h.createConversation();
-  const task = h.kernel.dispatchUser({ agentId: s.agentId, sessionId: s.id }, [{ type: "text", text: "request" }], "m");
-  assert.ok(!("veto" in task)); h.kernel.started(task.id); await h.kernel.hooks.settled();
+  const to = { agentId: s.agentId, sessionId: s.id };
+  const accepted = h.kernel.accept(to, [{ type: "text", text: "request" }], "m");
+  assert.ok(!("veto" in accepted));
+  const task = h.state.tasks.get(accepted.item.taskId!)!;
+  h.kernel.given([{ messageId: "m", about: { ...to, from: { kind: "user" }, taskId: task.id } }], "backend", "m"); await h.hooks.settled();
   h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted settlement"); };
-  assert.throws(() => h.kernel.turnEnded(s.id, "end_turn", () => "done", undefined, ["m"]), /interrupted settlement/);
+  assert.throws(() => h.kernel.turnEnded({ taskId: task.id, stopReason: "end_turn", inserted: ["m"] }, () => "done"), /interrupted settlement/);
   assert.ok(h.state.mail.has("m")); assert.equal(h.state.tasks.get(task.id)?.status, "running");
   const restored = new Hub(h.paths.project); restored.stopping = true;
   assert.equal(restored.state.mail.has("m"), false); assert.equal(restored.state.tasks.get(task.id)?.status, "completed");
@@ -108,7 +111,7 @@ test("project relocation keeps identity and resolves managed paths while preserv
   const external = path.join(dir, "external.txt");
   const file = h.paths.reference(path.join(first, "report.txt"));
   const outside = h.paths.reference(external);
-  await h.kernel.hooks.settled(); fs.renameSync(first, second);
+  await h.hooks.settled(); fs.renameSync(first, second);
   const after = new Hub(second); after.stopping = true;
   assert.equal(after.paths.projectId, h.paths.projectId);
   assert.equal(after.agent(s.agentId).workspace, second);

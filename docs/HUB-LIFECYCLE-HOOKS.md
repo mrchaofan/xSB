@@ -10,6 +10,53 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 
 `Lifecycle` 统一构造不可变事件，提供 session opened/bound/unbound/closed/background_changed、turn started/ended、step started/ended。事件包含独立 eventId、时间、source（agentId、sessionId、backendSessionId、contextEpoch、turnId、可选 stepId）和 data。null turnId 明确表示无 turn 来源。生命周期观察事件不作为持久消息自动重放。`acp.*` 钩子保留为传输及既有消费者入口，不另建调度器。
 
+钩子点分两处定义：内核的点在 [kernel.ts](../packages/hub/src/kernel.ts)（`KernelDecide` / `KernelObserve`，只涉及任务与消息），会话的点在 [lifecycle.ts](../packages/hub/src/lifecycle.ts)（`SessionDecide` / `SessionObserve`，涉及 ACP 与生命周期）。二者合成 `HubHooks`（`Hub.hooks`），同一个引擎、同一份审计。
+
+## 钩子清单与触发时机
+
+所有钩子都是给扩展的接口，没有处理者也保留。裁决点同步执行，在所述状态变化提交之前；处理者可改写载荷，否决或抛错即否决（fail-closed）。观察点在变化提交之后异步分发，不能否决。
+
+### 裁决点
+
+| 点 | 何时触发 | 载荷 | 否决的后果 |
+| - | - | - | - |
+| `task.pre_stop` | 任务将被停止之前：用户停止会话（`Kernel.stopSession`，只问该会话未结束的那个任务）；`Kernel.stop`：会话不在时取消任务、取消开任务的排队输入，以及中枢让任务失败（拒收、turn 失败、插入未确认） | `{ task, stopper }` | 任务保持原状；用户停止整体不生效，会话照常工作。重启结算不问 |
+| `task.pre_complete` | turn 以 `end_turn` 结束、任务在运行且没有输入延续到下一轮时 | `{ task, result, verdict: "complete" }`；可改 `result`，或改 `verdict: "fail"` 并给 `why` | 任务不完结，保持运行，下一句话仍并入它 |
+| `message.pre_deliver` | 用户的话被接受时（`Kernel.accept`）：消息已进收件箱、它开的任务已建，台账尚未记录 | `{ to, from, item }`（`item.kind`、`item.taskId` 表明是开任务还是并入） | 拒收：台账 `discarded_unseen`，离开收件箱，它开的任务以 `error` 结束，客户端的 prompt 以错误应答 |
+| `message.pre_submit` | 紧接 `message.pre_deliver` 之后，生成交给会话的内容；上下文恢复后重新交出输入之前再问一次 | `{ to, from, item, prompt }`；可改写 `prompt`（收件箱与对话记录保留原文） | 同上拒收；恢复时该输入从 turn 中丢弃 |
+| `acp.pre_unowned_run` | 后端报 `running`，而这段执行不属于任何 turn（无主 run） | `{ agentId, sessionId, run, action: "show" }`；可改 `action: "stop"` | 与 `stop` 相同：请求后端取消这段执行。不创建 turn 或任务 |
+
+### 观察点
+
+| 点 | 何时触发 | 载荷 |
+| - | - | - |
+| `task.created` | 用户的话开了新任务，接受事务提交后 | `Task`（`queued`） |
+| `task.started` | 任务的输入写入后端之前（`Kernel.given`），任务转为 `running` | `Task` |
+| `task.ended` | 任务结束（完结、失败、停止、中断），统一收口 `Kernel.end` 提交后 | `{ task, was }`：结束后的任务与之前的状态 |
+| `task.changed` | 以上三者每一次，供显示用（`tasks/update`） | `Task` |
+| `message.ledger` | 台账的每次变化：接受（`submitted`）、写入后端前（`offered`）、-32800（清除 `offered`）、插入回执、turn 结束（`inserted_unprocessed`）、撤回与拒收、重启结算 | `LedgerEntry`：`state`、`discardReason`、`taskId`、`offered` 等 |
+| `session.opened` / `session.closed` | 会话登记时 / 中枢关闭或清理删除的会话时 | `LifecycleEvent`，data：`{ restored }` / `{ reason }` |
+| `session.bound` | 后端会话绑定成功（恢复或新建） | data：`{ resumed }` |
+| `session.unbound` | 后端绑定结束：进程退出或断开（`onBackendGone`），或中枢主动关闭进程（`retireBackend`：上下文换新、清空、turn 失败、恢复上下文、停止超时） | data：`{ reason }` |
+| `session.background_changed` | 后端的后台列表变化 | data：`{ items }`，每项带来源 |
+| `turn.started` | turn 建立时（绑定后端之前） | source 带新 turnId；data：`{ taskId }`，开这一轮的输入所属任务 |
+| `turn.ended` | turn 结束、其结局（台账与任务）提交之后；中枢关闭中则不提交，直接发出 | data：`{ stopReason, failed, shutdown? }` |
+| `step.started` / `step.ended` | 工具调用出现 / 完成、失败、取消，或随 idle、换绑、断开关闭 | data：标题 / 结局 |
+| `acp.session_update` | 后端的每条更新，归属判定之后 | `{ agentId, sessionId, source, update }` |
+| `acp.run_started` | 后端开始一段执行；插入回执认领无主 run 时以新的 turnId 再发一次 | `{ agentId, sessionId, run }` |
+| `acp.run_ended` | 一段执行结束（idle，或换绑、清空、恢复、断开时强制结束） | `{ agentId, sessionId, run, stopReason, origin? }` |
+| `acp.turn_changed` | 会话的工具上下文（当前 turn、是否接受工具）可能变化：turn 开始、结束、开始恢复，run 开始、认领、结束，用户停止提交 | `{ agentId, sessionId }`，读 `LiveSession.toolContext()` 取当前值 |
+| `acp.session_renewed` | 后端会话被替换（上下文换新、换后端、恢复失败）或被清空：模型持有的内容没了。原生压缩不算 | `{ agentId, sessionId }` |
+
+### 审查结论
+
+- **合并**：`acp.turn_ended` 与 `turn.ended` 是同一时刻的同一件事，删去前者；载荷并入 `turn.ended` 的 data（`stopReason`、`failed`）。中枢关闭中的 turn 结束原来只发 `turn.ended`，现在两种情形都只发这一个。
+- **合并**：`message.insertion_receipt`、`message.discarded`、`message.withdrawn` 都是 `message.ledger` 上同一次状态变化的另一种说法（回执即 `inserted` / `discarded_unseen` / `insertion_uncertain`，丢弃与撤回即 `discarded_unseen`），删去，统一由 `message.ledger` 报告。原来 `-32800` 清除 `offered` 不发事件，现在也发。
+- **删除**：`message.routed` 是内核通知 Delivery 去投递的内部事件，现在 Delivery 直接调用；投递与否由 `message.pre_deliver` 裁决。该裁决不再选择 `turn` / `interject` 去向：并入运行中的 turn 还是自成一轮由会话状态决定，内核不知道 turn。
+- **调整时机**：`session.unbound` 原来只在后端进程退出时发，中枢主动关闭进程（`retireBackend`）时漏发；现在都发并带原因。`acp.turn_changed` 原来在用户停止提交之前发，现在在提交之后、turn 真正标记为停止时发。`turn.started` 的载荷由 `taskIds` 数组改为单个 `taskId`。
+- **保留**：`task.changed` 与 `task.created` / `task.started` / `task.ended` 有重叠，前者是给显示用的全量流，后三者是扩展挂接的生命周期节点（`task.ended` 还带结束前的状态）；`acp.session_renewed` 与 `session.bound` 不同时：前者在上下文边界写入时（清空时下一次绑定前就发），后者在后端会话绑定成功时。
+- **默认处理者**：内核不再为 `acp.pre_unowned_run`、`message.pre_deliver` 注册默认处理者；没有处理者时载荷原样通过，即默认行为。
+
 `source()` 在调用当下捕获来源；观察者收到的是当时的快照。step 结束、后台结果、URL 交互完成均不能重新激活来源 turn。
 
 后端原生的后台工作可以在 turn 结束后继续或完成；它不属于任何 turn，不能取得新 turn。事件关联是因果信息，不是权限或取消边。用户停止经 `session/cancel` 只结束前台工作，后端进程和后台工作保留。

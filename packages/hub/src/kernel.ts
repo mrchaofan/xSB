@@ -1,42 +1,29 @@
 /**
- * The kernel: the user's tasks, the inboxes, the ledger. It knows principals, tasks, messages and events, and nothing
- * of ACP, sessions, backends or clients: it can run, and be tested, without any of them.
+ * The kernel: the user's tasks, the inboxes, the ledger, and the hooks on them. It knows principals, tasks, messages
+ * and events, and nothing of ACP, sessions, backends or clients: it can run, and be tested, without any of them.
  *
- * What the user says in a session is a message to it; the first one of a piece of work is the user's task there.
- * It decides what happens; what is to be done because of it is for the hooks (hooks.ts) and the effector registered
- * on them (delivery.ts). Extensions decide on its decision points: whether a task may be stopped (`task.pre_stop`),
- * whether a turn's end completes it (`task.pre_complete`), how a message reaches its session (`message.pre_deliver`,
- * by default `deliveryPolicy`), what the session is given (`message.pre_submit`), and what becomes of a run no turn
- * owns (`acp.pre_unowned_run`).
+ * It is called, and never calls back. Delivery (delivery.ts) brings what the user does: what they say (`accept`), their
+ * stops (`stopSession`, `stop`), and what a restart finds (`restart`). A session (session.ts) reports, through the
+ * narrow `SessionLedger`, what its backend did with the inputs: given (`given`), not taken (`declined`), receipted
+ * (`receipt`), and how its turn ended (`turnEnded`).
  *
- * A task ends when its executor's turn does (`turnEnded`: the turn's last message is the result), or when it is
- * stopped. All ends go through `finish`, one transaction.
+ * A session has at most one open task of the user's: what the user says while none is open opens one, what they say
+ * until it ends is more of it. It ends with the turn that runs it (`turnEnded`), or when it is stopped; every end goes
+ * through `end`. Extensions decide whether a task may be stopped (`task.pre_stop`), whether a turn's end completes it
+ * (`task.pre_complete`), whether a message is delivered (`message.pre_deliver`) and what the session is given for it
+ * (`message.pre_submit`).
  */
 import { isTerminal, textOf } from "@xsb/protocol";
-import type { Addr, ExecutionSource, BackendRun, ContentBlock, EndReason, LedgerEntry, LedgerState, Origin, Principal, SessionUpdate, StopReason, Task, TaskStatus } from "@xsb/protocol";
-import type { Op } from "@xsb/store";
+import type { Addr, ContentBlock, DiscardReason, EndReason, LedgerEntry, LedgerState, Origin, Principal, StopReason, Task, TaskStatus } from "@xsb/protocol";
 import type { Hooks, Veto } from "./hooks.ts";
 import { isVeto } from "./hooks.ts";
-import { ledgerHook } from "./ledger.ts";
 import type { MailItem, State } from "./state.ts";
 import { ops } from "./state.ts";
-import { Paths } from "./paths.ts";
 import { newId, now } from "./util.ts";
 
-/** How a message reaches its session. `turn`: as a turn of its own, now or after the running one. `interject`: into the running turn. `drop`: it cannot be delivered. */
-export type Route = "turn" | "interject" | "drop";
-
-/** What the kernel is to know of a session to route to it. The effector that runs sessions answers (delivery.ts). */
-export type Recipient = {
-  /** Its agent exists. */
-  exists: boolean;
-  /** It works on something, or has something waiting to run. */
-  busy: boolean;
-  turn?: { id: string; taskIds: string[] };
-};
-
-export type Delivery = { to: Addr; from: Origin; item: MailItem; route?: Route };
-/** What a session is to be given for a message: may be rewritten, or vetoed (then it is not delivered). */
+/** A message about to be delivered: a veto refuses it. */
+export type Delivering = { to: Addr; from: Origin; item: MailItem };
+/** What a session is to be given for a message: may be rewritten, or vetoed (then it is refused). */
 export type Submission = { to: Addr; from: Origin; item: MailItem; prompt: ContentBlock[] };
 /** A task its executor's turn ended with: `verdict` says whether that ends it, and how. */
 export type Completion = { task: Task; result: string; verdict: "complete" | "fail"; why?: string };
@@ -44,51 +31,49 @@ export type Completion = { task: Task; result: string; verdict: "complete" | "fa
 export type KernelDecide = {
   "task.pre_stop": { task: Task; stopper: Principal };
   "task.pre_complete": Completion;
-  "message.pre_deliver": Delivery;
+  "message.pre_deliver": Delivering;
   "message.pre_submit": Submission;
-  /** Policy for backend execution with no turn owner; observing it never creates a turn or task. */
-  "acp.pre_unowned_run": { agentId: string; sessionId: string; run: BackendRun; action: "show" | "stop" };
 };
 
-export type Receipt = { messageId: string; about: Omit<LedgerEntry, "messageId" | "state" | "ts">; inserted: boolean; outcome?: "inserted" | "not_inserted" | "unknown" };
-
-export type KernelObserve = Record<import("./lifecycle.ts").LifecyclePoint, import("./lifecycle.ts").LifecycleEvent> & {
+export type KernelObserve = {
   "task.created": Task;
-  /** It reached its executor: the model was given it. */
+  /** It reached its executor: the backend was given it. */
   "task.started": Task;
   /** Any change of a task, for whoever shows them. */
   "task.changed": Task;
-  "task.ended": { ended: { task: Task; was: TaskStatus }[] };
-  "message.routed": { item: MailItem; route: Route };
-  /** Taken back out before they reached anyone. */
-  "message.withdrawn": MailItem[];
-  /** An input reached the model's conversation (`inserted`), or will not (-32800, or stopped before). */
-  "message.insertion_receipt": Receipt;
-  "message.discarded": LedgerEntry;
-  /** Every change of the ledger. */
+  "task.ended": { task: Task; was: TaskStatus };
+  /** Every change of the ledger: what became of a message, and why. */
   "message.ledger": LedgerEntry;
-  "acp.session_update": { agentId: string; sessionId: string; source: ExecutionSource; update: SessionUpdate };
-  /** Also emitted when an insertion receipt claims an already-running, unowned execution. */
-  "acp.run_started": { agentId: string; sessionId: string; run: BackendRun };
-  "acp.run_ended": { agentId: string; sessionId: string; run: BackendRun; stopReason: StopReason; origin?: unknown };
-  "acp.turn_changed": { agentId: string; sessionId: string };
-  "acp.turn_ended": { agentId: string; sessionId: string; turnId?: string; stopReason: StopReason; failed: boolean };
-  /** The backend session was replaced: what it held is gone. */
-  "acp.session_renewed": { agentId: string; sessionId: string };
 };
 
 export type KernelHooks = Hooks<KernelDecide, KernelObserve>;
 
+/** What the ledger says a message is about. */
+export type About = Omit<LedgerEntry, "messageId" | "state" | "ts">;
+
+/** How a session's turn ended, as the session reports it (`turnEnded`). */
+export type TurnReport = {
+  /** The user's task the turn's input belongs to, if any. */
+  taskId?: string;
+  stopReason: StopReason;
+  failure?: string;
+  /** The turn's inputs that got into the conversation. */
+  inserted: string[];
+  /** Input of the turn goes on in the next one: so does its task. */
+  continues?: boolean;
+};
+
+/** What a session may tell the kernel: no more. */
+export type SessionLedger = Pick<Kernel, "submission" | "withdraw" | "settled" | "given" | "declined" | "receipt" | "turnEnded">;
+
 export const USER: Principal = { kind: "user" };
 export const SYSTEM: Principal = { kind: "system" };
 
-/** How a task ends, as `finish` records it. */
-type End = { task: Task; status: TaskStatus; result: string; reason: EndReason; stopper: Principal };
 /** How a stop ends what it stops. */
 type Stop = { status: "cancelled" | "failed"; reason: EndReason; result: string };
 
 /** A task the user initiates with what they said. */
-function userTask(to: Addr, prompt: ContentBlock[]): Task {
+function newTask(to: Addr, prompt: ContentBlock[]): Task {
   const said = textOf(prompt).trim();
   const title = said.split("\n")[0].slice(0, 80) || "(attachment)";
   return { id: newId("t"), title, instructions: said, initiator: USER, to, status: "queued", createdAt: now(), updatedAt: now() };
@@ -97,356 +82,253 @@ function userTask(to: Addr, prompt: ContentBlock[]): Task {
 export class Kernel {
   readonly state: State;
   readonly hooks: KernelHooks;
-  private recipient: (to: Addr) => Recipient;
 
-  constructor(state: State, hooks: KernelHooks, recipient: (to: Addr) => Recipient) {
+  constructor(state: State, hooks: KernelHooks) {
     this.state = state;
     this.hooks = hooks;
-    this.recipient = recipient;
-    hooks.decider("message.pre_deliver", (p) => ({ ...p, route: p.route ?? this.deliveryPolicy(p) }));
-    hooks.decider("acp.pre_unowned_run", (p) => ({ ...p, action: p.action ?? "show" }));
-    ledgerHook(this);
   }
+
+  /** The user's task of a session that has not ended: there is at most one. */
+  openTask(sessionId: string): Task | undefined {
+    for (const task of this.state.tasks.values()) if (task.to.sessionId === sessionId && !isTerminal(task.status)) return task;
+  }
+
+  // ---- the user -----------------------------------------------------------------
 
   /**
-   * The one delivery pipeline: the user's word goes into the running work of a busy session; otherwise it is a turn
-   * of its own, now if the session is idle, after its running turn if not.
+   * What the user says in a session, as message `messageId`: more of its open task, or the first of a new one. It goes
+   * into the inbox unless `message.pre_deliver` refuses it; `message.pre_submit` makes what the session is given. One
+   * transaction: a refused message is discarded unseen, and a task it opened fails.
    */
-  private deliveryPolicy({ to }: Delivery): Route {
-    const r = this.recipient(to);
-    return !r.exists ? "drop" : r.busy ? "interject" : "turn";
-  }
-
-  // ---- queries ------------------------------------------------------------------
-
-  /** The tasks a session was handed and has not finished: the context it works in. */
-  openTasks(sessionId: string): Task[] {
-    return [...this.state.tasks.values()].filter((t) => t.to.sessionId === sessionId && t.status === "running");
-  }
-
-  /** Whether the work a session's turn runs for was stopped: committed, before the backend has confirmed it. */
-  workStopped(to: Addr): boolean {
-    const turn = this.recipient(to).turn;
-    const tasks = turn ? turn.taskIds.map((id) => this.state.tasks.get(id)).filter((t): t is Task => !!t) : this.openTasks(to.sessionId);
-    return tasks.length > 0 && tasks.every((t) => t.status === "cancelled" || t.status === "interrupted");
-  }
-
-  /** The user's task of a session that has not ended: what the user says there belongs to it. */
-  userTask(sessionId: string): Task | undefined {
-    return [...this.state.tasks.values()].find((t) => t.to.sessionId === sessionId && !isTerminal(t.status));
-  }
-
-  // ---- tasks --------------------------------------------------------------------
-
-  /**
-   * What the user asks of an agent in one of its sessions: a task the user initiates, given as the user's own message
-   * (`messageId`).
-   */
-  dispatchUser(to: Addr, prompt: ContentBlock[], messageId: string): Task {
-    const task = userTask(to, prompt);
-    const mail: MailItem = { id: messageId, to, from: { kind: "user" }, kind: "task", taskId: task.id, prompt, ts: now() };
-    this.write([ops.putTask(task)], { changed: [task], created: [task], mail: [mail] });
-    return task;
-  }
-
-  /**
-   * What the user said that is a turn of its own without having been a task: it went into work that ended before
-   * the model took it, or a stop kept it from the model. It is the user's task now, given already.
-   */
-  adoptUser(to: Addr, prompt: ContentBlock[]): Task {
-    const task = userTask(to, prompt);
-    this.write([ops.putTask(task)], { changed: [task], created: [task] });
-    this.started(task.id);
-    return task;
-  }
-
-  /** The task reached its executor. */
-  started(taskId: string): void {
-    const task = this.state.tasks.get(taskId);
-    if (task?.status !== "queued") return;
-    const running = { ...task, status: "running" as const, updatedAt: now() };
-    this.write([ops.putTask(running)], { changed: [running] });
-    this.state.afterCommit(() => this.hooks.emit("task.started", running));
-  }
-
-  /**
-   * A turn of a session ended: what it means for the tasks the session has open (implicit completion). Ended
-   * normally, each ends with the record of the work on it (`record`) as its result, as `task.pre_complete` judges it.
-   * Ended by the model's limits or refusal, they fail with it. Failed, they are errors. Stopped, they were stopped
-   * already, by whoever stopped the turn.
-   */
-  turnEnded(sessionId: string, stopReason: StopReason, record: (task: Task) => string, failure?: string, consumed: string[] = []): void {
-    this.state.atomic(() => {
-      this.ack(consumed);
-      for (const task of this.openTasks(sessionId)) {
-        if (failure) {
-          this.fail(task, failure);
-          continue;
-        }
-        if (stopReason === "cancelled") continue;
-        const said = record(task);
-        if (stopReason !== "end_turn") {
-          this.finish([{ task, status: "failed", result: `${said}\n(The turn ended: ${stopReason}.)`.trim(), reason: "failed", stopper: SYSTEM }]);
-          continue;
-        }
-        const decided = this.hooks.decide("task.pre_complete", { task, result: said, verdict: "complete" });
-        if (isVeto(decided)) continue;
-        if (decided.verdict === "fail") this.finish([{ task, status: "failed", result: `${said}\n${decided.why ?? ""}`.trim(), reason: "error", stopper: SYSTEM }]);
-        else this.finish([{ task, status: "completed", result: decided.result, reason: "completed", stopper: SYSTEM }]);
-      }
+  accept(to: Addr, prompt: ContentBlock[], messageId: string): { item: MailItem; prompt: ContentBlock[] } | Veto {
+    return this.state.atomic(() => {
+      const open = this.openTask(to.sessionId);
+      const task = open ?? newTask(to, prompt);
+      const item: MailItem = { id: messageId, to, from: { kind: "user" }, kind: open ? "message" : "task", taskId: task.id, prompt, ts: now() };
+      this.state.commit([...(open ? [] : [ops.putTask(task)]), ops.enqueue(item)]);
+      if (!open) this.state.afterCommit(() => { this.hooks.emit("task.created", task); this.hooks.emit("task.changed", task); });
+      const delivered = this.hooks.decide("message.pre_deliver", { to, from: item.from, item });
+      if (isVeto(delivered)) return this.reject(item, delivered);
+      this.mark(messageId, "submitted", aboutOf(item));
+      const given = this.submission(item);
+      return isVeto(given) ? given : { item, prompt: given };
     });
   }
 
-  /** Stop one task for `stopper`: it ends now, and what has not reached its executor is taken back. */
+  /**
+   * The user stops a session. Its open task ends (cancelled, the user the stopper), and what the user said there that
+   * is not in the conversation leaves the inbox: discarded unseen if the backend was never given it, left to its
+   * receipt if it was. One transaction, committed before the backend is told (docs/TURN-LIFECYCLE.md 3).
+   */
+  stopSession(to: Addr): Veto | void {
+    return this.state.atomic(() => {
+      const task = this.openTask(to.sessionId);
+      const asked = task && this.hooks.decide("task.pre_stop", { task, stopper: USER });
+      if (isVeto(asked)) return asked;
+      this.takeBack([...this.state.mail.values()].filter((m) => m.to.sessionId === to.sessionId && !this.takenIn(m.id)));
+      if (task) this.halt(task, USER, { status: "cancelled", reason: "cancelled",
+        result: `The user stopped ${to.agentId}'s current and queued work. ${task.status === "running" ? `${to.agentId} had it, and was stopped.` : "It had not been handed over."}` });
+    });
+  }
+
+  /** Stop one task for `stopper`, as `task.pre_stop` allows: it ends now, and its first message leaves the inbox. */
   stop(task: Task, stopper: Principal, end: Stop): Veto | void {
     const current = this.state.tasks.get(task.id) ?? task;
     if (isTerminal(current.status)) return;
     const asked = this.hooks.decide("task.pre_stop", { task: current, stopper });
     if (isVeto(asked)) return asked;
-    this.stopMany([current], stopper, end);
+    this.halt(current, stopper, end);
   }
 
-  /** User stop is a snapshot of all these sessions' accepted work, committed before the backend is cancelled. */
-  stopSessions(scopes: { to: Addr; pending: string[]; sent: string[]; inserted: string[] }[], extra: Op[] = []): Veto | void {
-    return this.state.atomic(() => {
-      const scope = new Set(scopes.map(s => s.to.sessionId));
-      const roots = [...this.state.tasks.values()].filter((t) => scope.has(t.to.sessionId) && !isTerminal(t.status));
-      for (const task of roots) {
-        const asked = this.hooks.decide("task.pre_stop", { task, stopper: USER });
-        if (isVeto(asked)) return asked;
-      }
-      const ids = new Set(scopes.flatMap(s => s.pending));
-      const sent = new Set(scopes.flatMap(s => s.sent)), inserted = new Set(scopes.flatMap(s => s.inserted));
-      const mail = [...this.state.mail.values()].filter((m) => scope.has(m.to.sessionId) && !inserted.has(m.id) && (this.withdrawable(m) || this.state.ledger.get(m.id)?.state === "submitted" || ids.has(m.id)));
-      const end: Stop = { status: "cancelled", reason: "cancelled", result: `The user stopped ${scopes.map(s => s.to.agentId).join(", ")}'s current and queued work.` };
-      this.stopMany(roots, USER, end, [...extra, ...mail.map((m) => ops.ack(m.id))], mail.filter((m) => !sent.has(m.id)));
+  /** The task ends as `end` says, in one transaction with its first message leaving the inbox. */
+  private halt(task: Task, stopper: Principal, end: Stop): void {
+    this.state.atomic(() => {
+      this.takeBack([...this.state.mail.values()].filter((m) => m.kind === "task" && m.taskId === task.id));
+      this.end(task, end.status, end.reason, stopper, end.result);
     });
   }
 
-  /** The tasks end as `end` says, in one transaction with taking back their mail: what is not in a conversation yet never will be. */
-  private stopMany(roots: Task[], stopper: Principal, end: Stop, first: Op[] = [], taken: MailItem[] = []): void {
-    const ids = new Set(roots.map((t) => t.id));
-    const mail = [...this.state.mail.values()].filter((m) => m.kind === "task" && ids.has(m.taskId!));
-    const withdrawn = [...taken, ...mail.filter((m) => this.withdrawable(m) && !taken.some((t) => t.id === m.id))];
-    const result = (task: Task): string => end.status === "failed" ? end.result : `${end.result} ${task.status === "running" ? `${task.to.agentId} had it, and was stopped.` : "It had not been handed over."}`;
-    this.finish(roots.map((task) => ({ task, status: end.status, reason: end.reason, stopper, result: result(task) })), [...first, ...mail.map((m) => ops.ack(m.id))], withdrawn);
+  /**
+   * Settle what the last hub left unfinished; nothing is given again. Mail the backend had taken in stays as the ledger
+   * has it (`taken`); mail it was offered is in doubt (`insertion_uncertain`), the rest is discarded unseen (`dropped`).
+   * The inboxes empty. Every open task ends: failed, or interrupted by the user if they chose not to have the work
+   * continued (`abandoned`). One transaction.
+   */
+  restart(abandoned: boolean): { dropped: MailItem[]; taken: MailItem[] } {
+    const dropped: MailItem[] = [], taken: MailItem[] = [];
+    this.state.atomic(() => {
+      const reason: DiscardReason = abandoned ? "abandoned" : "interrupted";
+      for (const item of this.state.mail.values()) {
+        const entry = this.state.ledger.get(item.id);
+        if (this.takenIn(item.id)) taken.push(item);
+        else if (!entry || !DISCARDED.has(entry.state)) {
+          this.mark(item.id, entry?.offered ? "insertion_uncertain" : "discarded_unseen", aboutOf(item), reason);
+          dropped.push(item);
+        }
+      }
+      this.ack([...this.state.mail.keys()]);
+      const inside = new Set(taken.map((m) => m.taskId));
+      for (const task of [...this.state.tasks.values()].filter((t) => !isTerminal(t.status))) {
+        if (abandoned) this.end(task, "interrupted", "interrupted", USER, "xsb was quit while this was unfinished, and the user chose not to have it continued. It is interrupted.");
+        else this.end(task, "failed", "error", SYSTEM, inside.has(task.id)
+          ? "xsb stopped while this was in the conversation, so how far it got is unknown. It was not given again; verify its results before going on."
+          : "Sending was interrupted by restart. This work was not resumed automatically.");
+      }
+    });
+    return { dropped, taken };
   }
 
-  /** Tasks reached their end: in one transaction, record each end. The user sees it in the session and the task list. */
-  private finish(ends: End[], first: Op[] = [], withdrawn: MailItem[] = []): void {
-    const list: Op[] = [...first];
-    const changed: Task[] = [];
-    for (const { task, status, result, reason, stopper } of ends) {
-      const finished: Task = { ...task, status, result, ended: { reason, stopper }, updatedAt: now() };
-      list.push(ops.putTask(finished));
-      changed.push(finished);
-    }
-    const was = new Map(ends.map((e) => [e.task.id, this.state.tasks.get(e.task.id)?.status ?? e.task.status]));
-    this.write(list, { changed, withdrawn, ended: changed.map((task) => ({ task, was: was.get(task.id)! })) });
+  // ---- what a session reports (SessionLedger) ------------------------------------
+
+  /** What the session is given for mail (`message.pre_submit`); a veto refuses the mail (`reject`). */
+  submission(item: MailItem): ContentBlock[] | Veto {
+    const decided = this.hooks.decide("message.pre_submit", { to: item.to, from: item.from, item, prompt: item.prompt ?? [] });
+    return isVeto(decided) ? this.reject(item, decided) : decided.prompt;
   }
 
-  /** Whether mail has not reached its session's model yet, and can still be taken back. */
-  private withdrawable(item: MailItem): boolean {
+  /** The user takes back input the hub still holds: the first message of a task stops the task, any other is discarded. */
+  withdraw(item: MailItem): Veto | void {
+    const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
+    if (task) return this.stop(task, USER, { status: "cancelled", reason: "cancelled", result: "The user cancelled this queued input." });
+    this.state.atomic(() => this.takeBack([item]));
+  }
+
+  /** Whether input can no longer be given: it was discarded, or the task it opened ended. It leaves the inbox. */
+  settled(item: MailItem): boolean {
+    const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
     const state = this.state.ledger.get(item.id)?.state;
-    return state === "queued" || state === "inboxed";
+    const discarded = !!state && DISCARDED.has(state);
+    if (!discarded && !(task && isTerminal(task.status))) return false;
+    this.state.atomic(() => {
+      this.ack([item.id]);
+      if (discarded && task && !isTerminal(task.status)) this.end(task, "failed", "error", SYSTEM, "Its input was discarded; it was not given again.");
+    });
+    return true;
   }
 
-  // ---- mail ---------------------------------------------------------------------
-
-  /** Post a message to an inbox. Returns it and how it goes. */
-  post(item: Omit<MailItem, "id" | "ts"> & { id?: string }): { item: MailItem; route: Route } {
-    const full: MailItem = { ...item, id: item.id ?? newId("m"), ts: now() };
-    return { item: full, route: this.write([], { mail: [full] })[0] };
+  /**
+   * Inputs are about to be written to backend session `backendSessionId`, as one prompt (`key`). Recorded first
+   * (`offered`), so that a restart cannot mistake an unanswered one for one never sent; the tasks they bring are
+   * their executor's now (`task.started`).
+   */
+  given(inputs: { messageId: string; about: About }[], backendSessionId: string, key: string): void {
+    this.state.atomic(() => {
+      for (const { messageId, about } of inputs) {
+        const prior = this.state.ledger.get(messageId);
+        if (!prior || !TAKEN_IN.has(prior.state) && !DISCARDED.has(prior.state)) this.put({ ...(prior ?? about), messageId, state: "submitted", ts: now(), offered: { backendSessionId, key } });
+        const task = about.taskId ? this.state.tasks.get(about.taskId) : undefined;
+        if (task?.status !== "queued") continue;
+        const running = { ...task, status: "running" as const, updatedAt: now() };
+        this.state.commit([ops.putTask(running)]);
+        this.state.afterCommit(() => { this.hooks.emit("task.changed", running); this.hooks.emit("task.started", running); });
+      }
+    });
   }
 
-  /** Mail that a turn has read, or a tool call returned: it leaves the inbox. */
-  ack(ids: string[]): void {
+  /** The backend answered that it did not take them (-32800): a restart no longer has their insertion in doubt. */
+  declined(messageIds: string[]): void {
+    this.state.atomic(() => {
+      for (const id of messageIds) {
+        const prior = this.state.ledger.get(id);
+        if (prior?.offered) this.put({ ...prior, offered: undefined, ts: now() });
+      }
+    });
+  }
+
+  /**
+   * An input's insertion receipt: it got into the backend's conversation, did not (`not_inserted`), or whether it did
+   * cannot be known (`unknown`). Input that did not get in leaves the inbox: it is never given again. Its task, if its
+   * insertion is in doubt, fails as unconfirmed: the user is to check what became of it.
+   */
+  receipt(messageId: string, about: About, outcome: "inserted" | "not_inserted" | "unknown"): void {
+    this.state.atomic(() => {
+      this.mark(messageId, outcome === "inserted" ? "inserted" : outcome === "unknown" ? "insertion_uncertain" : "discarded_unseen", about);
+      if (outcome !== "inserted") this.ack([messageId]);
+      const task = outcome === "unknown" && about.taskId ? this.state.tasks.get(about.taskId) : undefined;
+      if (task) this.stop(task, SYSTEM, { status: "failed", reason: "error", result: "Insertion could not be confirmed: the agent may or may not have received this input. It was not given again; verify the outcome." });
+    });
+  }
+
+  /**
+   * A turn of a session ended. In one transaction: what it inserted leaves the inbox, unprocessed unless the turn
+   * ended normally; and its task ends with it (implicit completion), unless the next turn goes on with it. Ended by
+   * the model (`end_turn`), the task ends with the record of the work on it (`record`) as its result, as
+   * `task.pre_complete` judges it. Ended by the model's limits or refusal, it fails. Failed, it is an error, also if it
+   * never reached the model. Stopped, it was stopped already.
+   */
+  turnEnded(report: TurnReport, record: () => string): void {
+    const { stopReason, failure } = report;
+    this.state.atomic(() => {
+      for (const id of report.inserted) this.mark(id, failure || stopReason === "cancelled" ? "inserted_unprocessed" : "inserted");
+      this.ack(report.inserted);
+      const task = report.taskId ? this.state.tasks.get(report.taskId) : undefined;
+      if (!task || isTerminal(task.status)) return;
+      if (failure) return void this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `The agent could not run the task: ${failure}` });
+      if (stopReason === "cancelled" || report.continues || task.status !== "running") return;
+      const said = record();
+      if (stopReason !== "end_turn") return this.end(task, "failed", "failed", SYSTEM, `${said}\n(The turn ended: ${stopReason}.)`.trim());
+      const decided = this.hooks.decide("task.pre_complete", { task, result: said, verdict: "complete" });
+      if (isVeto(decided)) return;
+      if (decided.verdict === "fail") this.end(task, "failed", "error", SYSTEM, `${said}\n${decided.why ?? ""}`.trim());
+      else this.end(task, "completed", "completed", SYSTEM, decided.result);
+    });
+  }
+
+  // ---- the ledger and the inbox ---------------------------------------------------
+
+  /**
+   * The ledger moves one way: a message that reached a state does not go back to an earlier one, and what got into the
+   * conversation is not said afterwards never to have.
+   */
+  mark(messageId: string, state: LedgerState, about?: About, discardReason?: DiscardReason): void {
+    const prior = this.state.ledger.get(messageId);
+    if (prior && RANK[state] <= RANK[prior.state]) return;
+    if (state === "discarded_unseen" && prior?.state === "inserted") return;
+    if (!prior && !about) return;
+    this.put({ ...(prior ?? about!), messageId, state, ts: now(), ...(state !== "insertion_uncertain" ? { offered: undefined } : {}), ...(discardReason ? { discardReason } : {}) });
+  }
+
+  private put(entry: LedgerEntry): void {
+    this.state.commit([ops.mark(entry)]);
+    this.state.afterCommit(() => this.hooks.emit("message.ledger", entry));
+  }
+
+  /** Mail that a turn is done with, or that will never be given: it leaves the inbox. */
+  private ack(ids: string[]): void {
     const open = ids.filter((id) => this.state.mail.has(id));
     if (open.length) this.state.commit(open.map(ops.ack));
   }
 
-  /**
-   * The ledger moves one way: a message that reached a state does not go back to an earlier one, and one that was
-   * seen or discarded stays so.
-   */
-  mark(messageId: string, state: LedgerState, about?: Receipt["about"], discardReason?: import("@xsb/protocol").DiscardReason): void {
-    const base = this.ledgerEntry(messageId, state, about);
-    const entry = base && { ...base, ...(discardReason ? { discardReason } : {}) };
-    if (!entry) return;
-    this.state.commit([ops.mark(entry)]);
-    this.state.afterCommit(() => this.ledgerChanged(entry));
+  private takenIn(messageId: string): boolean {
+    const state = this.state.ledger.get(messageId)?.state;
+    return !!state && TAKEN_IN.has(state);
   }
 
-  /** Durable intent before a backend write; restart cannot mistake an unanswered submission for unsent mail. */
-  offered(inputs: { messageId: string; about: Receipt["about"] }[], backendSessionId: string, key: string): void {
-    const entries: LedgerEntry[] = inputs.flatMap(({ messageId, about }) => {
-      const prior = this.state.ledger.get(messageId);
-      if (prior && (TAKEN_IN.has(prior.state) || DISCARDED.has(prior.state))) return [];
-      return [{ ...(prior ?? about), messageId, state: "submitted", ts: now(), offered: { backendSessionId, key } }];
-    });
-    if (!entries.length) return;
-    this.state.commit(entries.map(ops.mark));
-    this.state.afterCommit(() => { for (const entry of entries) this.ledgerChanged(entry); });
+  /** Mail leaves the inbox; what the backend was never given, or was given and declined, is discarded unseen. */
+  private takeBack(mail: MailItem[]): void {
+    for (const item of mail) if (!this.takenIn(item.id) && !this.state.ledger.get(item.id)?.offered) this.mark(item.id, "discarded_unseen", aboutOf(item));
+    this.ack(mail.map((m) => m.id));
   }
 
-  /** The backend answered that it did not take them: a restart no longer has their insertion in doubt. */
-  declined(messageIds: string[]): void {
-    const entries = messageIds.flatMap((id) => {
-      const prior = this.state.ledger.get(id);
-      return prior?.offered ? [{ ...prior, offered: undefined }] : [];
-    });
-    if (entries.length) this.state.commit(entries.map(ops.mark));
-  }
-
-  private ledgerEntry(messageId: string, state: LedgerState, about?: Receipt["about"]): LedgerEntry | undefined {
-    const prior = this.state.ledger.get(messageId);
-    if (prior && RANK[state] <= RANK[prior.state]) return;
-    // What got into the conversation is not said afterwards never to have: only a renewed session drops it unprocessed.
-    if (state === "discarded_unseen" && prior?.state === "inserted") return;
-    if (!prior && !about) return;
-    return { ...(prior ?? about!), messageId, state, ts: now(), ...(state !== "insertion_uncertain" ? { offered: undefined } : {}) };
-  }
-
-  private ledgerChanged(entry: LedgerEntry): void {
-    this.hooks.emit("message.ledger", entry);
-    if (DISCARDED.has(entry.state)) this.hooks.emit("message.discarded", entry);
-  }
-
-  /**
-   * Commit `list` with the mail it posts, then route the mail and tell the observers. Mail goes out only once all of
-   * it is committed. Returns the route of each item of `out.mail`.
-   */
-  private write(
-    list: Op[],
-    out: { changed?: Task[]; created?: Task[]; mail?: MailItem[]; withdrawn?: MailItem[]; ended?: { task: Task; was: TaskStatus }[] },
-  ): Route[] {
-    const mail = out.mail ?? [];
-    const routes: Route[] = [];
-    const receipts = new Map<string, LedgerEntry>();
-    for (const item of out.withdrawn ?? []) {
-      const entry = this.ledgerEntry(item.id, "discarded_unseen");
-      if (entry) receipts.set(item.id, entry);
-    }
-    this.state.commit([...list, ...mail.map(ops.enqueue), ...[...receipts.values()].map(ops.mark)]);
-    this.state.afterCommit(() => {
-      for (const entry of receipts.values()) this.ledgerChanged(entry);
-      for (const task of out.created ?? []) this.hooks.emit("task.created", task);
-      for (const task of out.changed ?? []) this.hooks.emit("task.changed", task);
-      if (out.withdrawn?.length) {
-        this.hooks.emit("message.withdrawn", out.withdrawn);
-      }
-      if (out.ended?.length) this.hooks.emit("task.ended", { ended: out.ended });
-      routes.push(...mail.map((item) => this.route(item)));
-    });
-    return routes;
-  }
-
-  /** Terminal input/task state is authoritative at routing, deferred delivery and dequeue, not just on restart. */
-  settleTerminalInput(item: MailItem): boolean {
-    const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
-    const state = this.state.ledger.get(item.id)?.state;
-    const discarded = !!state && DISCARDED.has(state);
-    if (discarded || (task && isTerminal(task.status))) {
-      // A durable terminal receipt/task cannot become executable again after restart or a deferred route.
-      const remove = [ops.ack(item.id)];
-      if (discarded && task && !isTerminal(task.status)) {
-        this.finish([{ task, status: "failed", result: state === "insertion_uncertain" ? "Insertion could not be confirmed after interruption. Verify the outcome; this input was not replayed." : "The input was discarded; it was not replayed.", reason: "error", stopper: SYSTEM }], remove);
-      } else this.state.commit(remove);
-      return true;
-    }
-    return false;
-  }
-
-  /** The pipeline: decide how mail reaches its session (`message.pre_deliver`), and say so; the effectors act on it. */
-  route(item: MailItem): Route {
-    if (this.settleTerminalInput(item)) return "drop";
-    const decided = this.hooks.decide("message.pre_deliver", { to: item.to, from: item.from, item });
-    const route: Route = isVeto(decided) ? "drop" : (decided.route ?? "turn");
-    if (route === "drop") {
-      this.reject(item, isVeto(decided) ? decided.veto : `agent "${item.to.agentId}" no longer exists`);
-      return route;
-    }
-    this.mark(item.id, route === "turn" && this.recipient(item.to).busy ? "queued" : "submitted", aboutOf(item));
-    this.hooks.emit("message.routed", { item, route });
-    return route;
-  }
-
-  /** Mail that cannot be delivered leaves the inbox unseen; a task that cannot be is an error. */
-  reject(item: MailItem, why: string): void {
+  /** Mail that cannot be delivered is discarded unseen; a task it opened is an error. Returns the veto that refused it. */
+  private reject(item: MailItem, veto: Veto): Veto {
     this.state.atomic(() => {
       this.mark(item.id, "discarded_unseen", aboutOf(item));
       this.ack([item.id]);
       const task = item.kind === "task" ? this.state.tasks.get(item.taskId!) : undefined;
-      if (task) this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `It could not be delivered: ${why}.` });
+      if (task) this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `It could not be delivered: ${veto.veto}.` });
     });
+    return veto;
   }
 
-  /** The executor's turn that had a task could not run: the task is an error. */
-  private fail(task: Task, why: string): void {
-    this.stop(task, SYSTEM, { status: "failed", reason: "error", result: `The agent could not run the task: ${why}` });
-  }
-
-  // ---- start -------------------------------------------------------------------
-
-  /**
-   * Give up what the last stop left unfinished, instead of picking it up: the user quit in the middle of it and does
-   * not want it to go on by itself. One transaction: all mail leaves the inboxes, every open task ends as
-   * `interrupted` (stopped by the user).
-   */
-  abandon(): { mail: number; tasks: number } {
-    const { state } = this;
-    const mail = [...state.mail.values()];
-    const open = [...state.tasks.values()].filter((task) => !isTerminal(task.status));
-    const result = "xsb was quit while this was unfinished, and the user chose not to have it continued. It is interrupted.";
-    const ended = open.map((task) => ({ ...task, status: "interrupted" as const, result, ended: { reason: "interrupted" as const, stopper: USER }, updatedAt: now() }));
-    for (const item of mail) this.mark(item.id, "discarded_unseen");
-    this.write([...mail.map((item) => ops.ack(item.id)), ...ended.map(ops.putTask)], {
-      changed: ended,
-      ended: ended.map((task) => ({ task, was: open.find((t) => t.id === task.id)!.status })),
+  /** A task reaches its end. The user sees it in the session and the task list. */
+  private end(task: Task, status: TaskStatus, reason: EndReason, stopper: Principal, result: string): void {
+    const ended: Task = { ...task, status, result, ended: { reason, stopper }, updatedAt: now() };
+    this.state.commit([ops.putTask(ended)]);
+    this.state.afterCommit(() => {
+      this.hooks.emit("task.changed", ended);
+      this.hooks.emit("task.ended", { task: ended, was: task.status });
     });
-    return { mail: mail.length, tasks: open.length };
-  }
-
-  /**
-   * Pick up what the last stop left unfinished: nothing is given again.
-   *
-   * Mail the backend had taken in (inserted, seen, or inserted and left unprocessed) is in the backend session the
-   * conversation resumes: sending it again would have the model read, and maybe act on, it twice. It is settled where
-   * it stands, and a task it carried ends as one whose outcome is unknown, as a replay is never made. Returns it, by
-   * session, for the conversations to say that their work was cut short.
-   */
-  resume(): Map<string, MailItem[]> {
-    const taken = new Map<string, MailItem[]>();
-    const uncertain = "xsb stopped while this was in the conversation, so how far it got is unknown. It was not given again; verify its results before going on.";
-    for (const item of [...this.state.mail.values()]) {
-      const entry = this.state.ledger.get(item.id);
-      if (!entry || !TAKEN_IN.has(entry.state) && !DISCARDED.has(entry.state)) {
-        // Never replay pre-restart instructions.
-        this.state.atomic(() => {
-          this.mark(item.id, entry?.offered ? "insertion_uncertain" : "discarded_unseen", undefined, "interrupted");
-          const task = item.taskId ? this.state.tasks.get(item.taskId) : undefined;
-          const origin = { ...item.from, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) };
-          const content = item.prompt ?? [{ type: "text", text: task?.instructions ?? "" }];
-          this.state.commit([{ file: Paths.transcript(item.to.agentId, item.to.sessionId), rec: { ts: now(), update: {
-            sessionUpdate: "session_info_update", _meta: { "dev.xsb/discarded": { messageId: item.id, origin, content, reason: "interrupted" } },
-          } } }]);
-          this.ack([item.id]);
-          if (task && item.kind === "task" && !isTerminal(task.status)) this.fail(task, "Sending was interrupted by restart. This input was not sent again.");
-        });
-        continue;
-      }
-      if (this.settleTerminalInput(item)) continue;
-      (taken.get(item.to.sessionId) ?? taken.set(item.to.sessionId, []).get(item.to.sessionId)!).push(item);
-      const task = item.taskId ? this.state.tasks.get(item.taskId) : undefined;
-      this.state.atomic(() => {
-        this.ack([item.id]);
-        if (task && item.kind === "task") this.fail(task, uncertain);
-      });
-    }
-    const unfinished = [...this.state.tasks.values()].filter(task => !isTerminal(task.status));
-    if (unfinished.length) this.finish(unfinished.map(task => ({ task, status: "failed" as const,
-      result: "Sending was interrupted by restart. This work was not resumed automatically.", reason: "error" as const, stopper: SYSTEM })));
-    return taken;
   }
 }
 
@@ -455,8 +337,7 @@ export const TAKEN_IN = new Set<LedgerState>(["inserted", "seen", "inserted_unpr
 /** Ledger states of mail that ended without getting into the conversation, or without knowing whether it did. */
 const DISCARDED = new Set<LedgerState>(["discarded_unseen", "insertion_uncertain"]);
 
-/** What the ledger says a message is about. */
-export const aboutOf = (item: MailItem): Receipt["about"] =>
+const aboutOf = (item: MailItem): About =>
   ({ agentId: item.to.agentId, sessionId: item.to.sessionId, from: item.from, ...(item.taskId ? { taskId: item.taskId } : {}) });
 
 const RANK: Record<LedgerState, number> = { inboxed: 0, queued: 0, submitted: 1, inserted: 2, inserted_unprocessed: 3, seen: 4, discarded_unseen: 4, insertion_uncertain: 1.5 };

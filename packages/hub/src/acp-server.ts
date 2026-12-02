@@ -150,7 +150,7 @@ export class Client {
       if (!p.prompt.length) throw RpcError.invalidParams("prompt must not be empty");
       // Older clients submitted targeted question replies in prompt metadata. Never deliver one as new input.
       if (p._meta && Object.hasOwn(p._meta, "dev.xsb/answer")) throw RpcError.invalidParams("This question has expired");
-      // Answered once it is in the conversation; the user's word never waits behind work (kernel.ts, `deliveryPolicy`).
+      // Answered once it is in the conversation; the user's word never waits behind work (delivery.ts, `fromUser`).
       const origin = userOrigin(p);
       origin.messageId ??= newId("m");
       // The same message sent again (its answer was lost): no second copy.

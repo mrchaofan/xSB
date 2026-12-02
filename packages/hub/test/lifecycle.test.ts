@@ -4,9 +4,9 @@ import { Hooks } from "../src/hooks.ts";
 import { Lifecycle } from "../src/lifecycle.ts";
 import { skillPrompt } from "../src/prompt-capabilities.ts";
 import { airSuggestions } from "../src/air-compat.ts";
-import type { KernelHooks } from "../src/kernel.ts";
+import type { HubHooks } from "../src/lifecycle.ts";
 
-function hooks(): KernelHooks { return new Hooks({ log() {}, vetoed() {}, deadLetter() {} }); }
+function hooks(): HubHooks { return new Hooks({ log() {}, vetoed() {}, deadLetter() {} }); }
 test("lifecycle captures immutable causality and dispatch does not await background observers", async () => {
   const h = hooks(), lifecycle = new Lifecycle(h);
   let release!: () => void;

@@ -19,7 +19,7 @@ test("tool context is scoped, read-only, and streams turn changes without postin
   let valid = true, closed = false, end!: () => void;
   const handlers = new Map<string, (p: any) => any>(), notifications: any[] = [];
   const conn = { isClosed: false, closed: new Promise<void>((r) => { end = r; }), onRequest(name: string, fn: any) { handlers.set(name, fn); }, notify(name: string, state: any) { notifications.push({ name, state }); }, close() { closed = true; this.isClosed = true; end(); } };
-  const hub = { state: { agents: new Map([["a", {}]]), mail: new Map() }, kernel: { hooks }, stopping: false };
+  const hub = { state: { agents: new Map([["a", {}]]), mail: new Map() }, hooks, stopping: false };
   serveToolContext(hub as any, conn as any, (token) => valid && token === "readonly" ? owner as any : undefined);
   assert.equal(handlers.get(ToolContext.attach)!({ token: "readonly" }).turnId, null);
   frame = { ...frame, turnId: "turn-1", active: true, turns: [{ id: "turn-1", startedAt: 100 }] };

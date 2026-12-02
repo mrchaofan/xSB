@@ -510,11 +510,11 @@ await assert.rejects(conn.request("_dev.xsb/roles/put",{role:{name:"legacy"}}),/
   console.log("ok 21 images and files in input");
 }
 
-const addr = (s: LiveSession) => ({ agentId: s.agentId, sessionId: s.id });
 /** Queues a user task behind whatever the conversation is doing, as a prompt from another client would. */
 const queueUser = (to: LiveSession, text: string): { task: Task; messageId: string } => {
   const messageId = randomUUID();
-  return { task: hub.kernel.dispatchUser(addr(to), [{ type: "text", text }], messageId), messageId };
+  void hub.delivery.fromUser(to, [{ type: "text", text }], { kind: "user", messageId }).catch(() => {});
+  return { task: hub.kernel.openTask(to.id)!, messageId };
 };
 // 37. User stop withdraws the accepted backlog on every backend; new work is a separate turn.
 {
@@ -847,7 +847,8 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(queueView(one.messageId)?.canCancel, false);
   await assert.rejects(conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: one.messageId }), /no longer queued/);
   await conn.request(MessageDelivery.cancel, { sessionId: session.id, messageId: two.messageId });
-  await until("queued cancellation committed", () => hub.state.tasks.get(two.task.id)?.status === "cancelled");
+  await until("queued cancellation committed", () => hub.state.ledger.get(two.messageId)?.state === "discarded_unseen");
+  assert.equal(hub.state.tasks.get(two.task.id)?.status, "running", "taking back more of the running task leaves the task alone");
   await running;
   await until("first queued input inserted", () => hub.state.ledger.get(one.messageId)?.state === "inserted");
   await idle(session.agentId);

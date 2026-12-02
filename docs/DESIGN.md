@@ -59,8 +59,9 @@ Hub 内部按"谁拥有什么"分模块（[packages/hub/src](../packages/hub/src
 | `acp-server.ts` | 对外的 ACP agent：一个已连接客户端的全部请求处理 |
 | `session.ts` | 一个会话的回合引擎：排队、运行、插话、取消，与后端会话的绑定；向台账报告输入的去向。不区分后端 |
 | `backend.ts` / `backends.ts` | 一个后端进程：链路末端，握手、能力、补齐缺的能力，对上提供统一的 `prompt` / `steer` / `cancel` / 每个 Agent 至多一个进程的进程池 |
-| `kernel.ts` / `hooks.ts` / `ledger.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账，以及挂载一切横切行为的 Hooks（[KERNEL.md](KERNEL.md)） |
-| `delivery.ts` / `audit.ts` | 挂在 Hooks 上的 Effector：投进会话、审计 |
+| `kernel.ts` / `hooks.ts` | 与后端无关的内核：用户任务、收件箱、停止、台账，以及挂载一切横切行为的 Hooks（[KERNEL.md](KERNEL.md)） |
+| `delivery.ts` | 用户的动作（说话、停止、重启结算）依次交给内核和会话 |
+| `lifecycle.ts` / `audit.ts` | 会话的钩子点与生命周期事件（[HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)）；审计 |
 | `permissions.ts` / `elicitations.ts` | 把后端的权限请求、表单转给人 |
 | `prompts.ts` | Hub 对模型说的所有文字 |
 | `state.ts` | 内存状态 = 对事件日志的折叠 |
@@ -181,14 +182,14 @@ Hub 不知道读报错的人用什么语言，所以它不负责措辞。凡是�
 
 | # | 情形 | 结果 |
 |---|---|---|
-| 1 | 会话空闲，用户说话 | 开一轮。会话没有未结束的用户任务时，这句话成为该会话的用户任务（`Kernel.dispatchUser`） |
+| 1 | 会话空闲，用户说话 | 开一轮。会话没有未结束的用户任务时，这句话成为该会话的用户任务（`Kernel.accept`） |
 | 2 | 会话在工作，用户说话 | 立即单独发给后端，并入当前 turn（统一使用 `session/prompt`，由官方适配器优先尝试插入），不与任何输入合并，带自己的 messageId 和来源。会话有未结束的用户任务时，这句话属于它；没有时也不开新任务 |
 | 3 | 同上，但上一批 prompt 后端还没回执（后端在启动或恢复，或已交出、还没应答） | 在中枢里等这批回执，然后发出；每个会话同时只有一批 prompt 等待插入 |
 | 4 | 插话在这段工作结束前进了对话 | 属于这一轮；这一轮结束时完结的任务，结果里有它 |
-| 5 | 后端报 `idle` 时，插话还没进对话 | 这一轮就此结束，任务按这一轮完结，结果里没有它。它是下一轮的第一条：后端仍持有的由后端自己开始下一段工作，中枢不重发；后端已丢弃的，中枢用 `session/prompt` 作为新的一轮发出，并补成用户任务（`Kernel.adoptUser`） |
+| 5 | 后端报 `idle` 时，插话还没发出（被扣留，或后端以 -32800 明确未收；已发出、未回执的，这一轮等它的回执再结束） | 这一轮就此结束，它是下一轮的第一条，中枢用 `session/prompt` 发出；任务不在这一轮完结，延续到下一轮结束 |
 | 6 | 用户停止（`session/cancel`） | 先在一个事务里冻结并结束本会话的任务（停止方是用户），撤回未读输入：排队中和已交出未回执的输入不转入下一轮，未交出的记为丢弃。提交后才向后端发 `session/cancel`。已进对话的留在对话里。`session/cancel` 只停前台：后端进程保留，后端的后台工作继续。被停 turn 迟到的授权或表单请求，按其 toolCallId 所在 run 的 turn 判定并取消。停止后的新请求等后端报告旧轮 idle 再执行；撤回写入持久化状态，重启也不恢复 |
 | 7 | 后端 10 秒内不确认停止 | 关闭旧进程，下一轮以交接开新的后端会话 |
-| 8 | 一轮失败（后端出错） | 没进对话的输入记为丢弃，会话记录里追加 `_meta["dev.xsb/discarded"] = { messageId, origin, content }`（[ext.ts](../packages/protocol/src/ext.ts) 的 `Discarded`）。有已发出、未回执的输入时，关闭旧进程，在新进程恢复后端会话，保证同一输入只有一份到达模型 |
+| 8 | 一轮失败（后端出错） | 没进对话的输入都不重发。没发出的记为丢弃，会话记录里追加 `_meta["dev.xsb/discarded"] = { messageId, origin, content }`（[ext.ts](../packages/protocol/src/ext.ts) 的 `Discarded`）；已发出、未回执的记为插入未确认（`insertion_uncertain`，原因 `uncertain`），任务按“插入未确认”失败。这时后端可能仍持有那份输入，因此关闭旧进程，下一轮在新进程恢复后端会话，旧输入的迟到执行不会被算进新的一轮 |
 | 9 | 任务隐式完结（[KERNEL.md](KERNEL.md) 4） | 结果是任务交给模型起、到完结为止的完整经过，按时间顺序：智能体的每条消息全文，用户的插话全文，其他输入各一行，每次工具调用一行（名称、状态）；不含思考和工具输出，不含任务自己的说明。超过上限时，最后一条消息和用户插话保持全文，其余消息截短。`task.pre_complete` 可判为失败 |
 
 每条输入的去向记在台账里（`Ledger`，[KERNEL.md](KERNEL.md) 8）：只有 prompt 应答或可关联的插入回显算插入回执；-32800 是未插入；输出和 idle 不证明插入。
