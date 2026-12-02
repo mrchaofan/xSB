@@ -26,8 +26,6 @@ export type Entry = { id: string } & (
       delivery?: "waiting" | "sending"; canCancel?: boolean;
       /** Why delivery ended; `detail` is the error. `unsent`: xsb never had it (sent again under its id). */
       reason?: DiscardReason; detail?: string; unsent?: boolean;
-      /** Owed: given to the model with the user's next message. `redelivered`: it was. `resentAs`: the user sent it again. */
-      owed?: boolean; redelivered?: boolean; resentAs?: string;
       /** How the model was given it, where that differs (images it cannot see, text saved to a file, a note in front). */
       deliveredAs?: DeliveredAs;
       /** It answers or skips a question: the question's card shows it. */

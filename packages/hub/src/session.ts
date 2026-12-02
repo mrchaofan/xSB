@@ -1226,31 +1226,8 @@ export class LiveSession {
     return [...this.queue, ...this.carried, ...(this.current?.inputs ?? [])].find((i) => i.messageId === messageId)?.inserted.promise;
   }
 
-  // ---- owed: the user's messages that failed to get to the model ----------------
-
-  private owedFile(messageId: string): string {
-    return path.join(this.hub.paths.dir, "agents", this.agentId, "context", `owed-${messageId.replace(/[^\w.-]/g, "_")}.json`);
-  }
-
   /**
-   * The user sends an owed message again, as a message of its own: it is no longer owed. One that already went to the
-   * model with a later message, or is on its way there, is not sent twice.
-   */
-  resend(messageId: string, as: string): void {
-    if ((this.rec.redelivered ?? []).includes(messageId)) {
-      throw new RpcError(-32602, "This message already reached the model with a later message; it is not sent again.", { errorKind: "already_redelivered" });
-    }
-    if ((this.rec.owed ?? []).includes(messageId)) {
-      this.save({ owed: this.rec.owed!.filter((id) => id !== messageId) });
-      fs.rmSync(this.owedFile(messageId), { force: true });
-    }
-    // Recorded, so that the transcript (also after a restart) no longer says it will be given with the next message.
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin: { kind: "user", messageId }, content: [], owed: false, resentAs: as } } } as SessionUpdate);
-  }
-
-  /**
-   * Record, and show, that the model never saw this input (see `Discarded` in @xsb/protocol); `why` it did not. The
-   * user's input that failed to get there (not stopped, not too large) is owed: it goes with the user's next message.
+   * Record, and show, that the model never saw this input (see `Discarded` in @xsb/protocol); `why` it did not.
    */
   private discard(input: Input, why?: unknown, reason?: DiscardReason): void {
     if (input.receipted) return; // A failed replacement context cannot invalidate the original insertion receipt.
@@ -1258,12 +1235,11 @@ export class LiveSession {
     const kind = (why as RpcError | undefined)?.data && typeof (why as RpcError).data === "object" ? ((why as RpcError).data as { errorKind?: string }).errorKind : undefined;
     reason ??= this.userStopping || !why || (why instanceof RpcError && why.code === RpcError.CANCELLED) ? "stopped"
       : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : /Target turn has ended or changed/.test(errorMessage(why)) ? "expired" : "failed";
-    const owed = false;
     if (this.settled.has(messageId) && !input.shown) return void this.receipt(input, false, why);
     this.settled.add(messageId);
     const detail = why && reason !== "stopped" ? errorMessage(why) : undefined;
     this.hub.state.atomic(() => {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin, content, reason, ...(detail ? { detail } : {}), ...(owed ? { owed } : {}) } } } as SessionUpdate);
+    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin, content, reason, ...(detail ? { detail } : {}) } } } as SessionUpdate);
     this.receipt(input, false, why);
     });
   }

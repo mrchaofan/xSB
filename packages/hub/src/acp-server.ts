@@ -307,8 +307,8 @@ export class Client {
 
 /** Input from a client is the user's; the client may name the message to recognise it when it is echoed. */
 function userOrigin(params: any): OriginMeta {
-  const { messageId, resendOf } = params._meta?.[OriginExt.key] ?? {};
-  return { kind: "user", ...(typeof messageId === "string" ? { messageId } : {}), ...(typeof resendOf === "string" ? { resendOf } : {}) };
+  const { messageId } = params._meta?.[OriginExt.key] ?? {};
+  return { kind: "user", ...(typeof messageId === "string" ? { messageId } : {}) };
 }
 
 function setup(session: LiveSession): Record<string, unknown> {

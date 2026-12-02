@@ -184,9 +184,6 @@ function renderRail() {
 function inputState(entry) {
   const why = entry.reason ? t(`entry.reason.${entry.reason}`) + (entry.detail ? `：${entry.detail}` : "") : "";
   if (entry.unsent) return { tag: t("entry.tag.unsent"), title: [t("entry.tag.unsent.title"), entry.detail].filter(Boolean).join("\n") };
-  if (entry.redelivered) return { tag: t("entry.tag.redelivered"), title: t("entry.tag.redelivered.title") };
-  if (entry.discarded && entry.resentAs) return { tag: t("entry.tag.resent"), title: why };
-  if (entry.discarded && entry.owed) return { tag: t("entry.tag.owed"), title: [t("entry.tag.owed.title"), why].filter(Boolean).join("\n") };
   if (entry.discarded && ["uncertain", "interrupted"].includes(entry.reason)) return { tag: t("entry.tag.uncertain"), title: [t("entry.tag.uncertain.title"), entry.detail].filter(Boolean).join("\n") };
   if (entry.discarded) return { tag: t(entry.reason === "stopped" ? "entry.tag.cancelled" : "entry.tag.discarded"), title: [t("entry.tag.discarded.title"), why].filter(Boolean).join("\n") };
   if (entry.pending) return { tag: t(entry.delivery === "waiting" ? "entry.tag.waiting" : "entry.tag.pending"), title: t("entry.tag.pending.title") };
@@ -588,16 +585,14 @@ function entryNode(agentId, entry, view) {
       h("span", {}, t(`entry.boundary.${entry.boundary.kind}`, { backend: entry.boundary.backend ?? "", from: entry.boundary.from ?? "" })));
   }
 
-  // 提问的卡片；回答它的那条消息由卡片显示，不另画（没送达的照常显示，好重发）。
+  // 提问的卡片；回答它的那条消息由卡片显示，不另画（没送达的照常显示）。
   if (entry.kind === "question") return questionRecord(base, entry, readonly);
   if (entry.kind === "input" && entry.reply && !entry.discarded && !entry.unsent) return h("div", { ...base, hidden: true });
   if (entry.kind === "input") {
     const o = entry.origin;
     // 每条输入显示送达状态；未确认终结仍保留原文和删除线，不推断模型是否读取。
     const { tag, title } = inputState(entry);
-    const terminated = entry.discarded && !entry.redelivered;
-    const resendable = entry.discarded && o.kind === "user" && !entry.redelivered && !entry.resentAs;
-    return h("div", { ...base, "data-origin": o.kind, "data-discarded": terminated, "data-pending": entry.pending || entry.unsent, title },
+    return h("div", { ...base, "data-origin": o.kind, "data-discarded": !!entry.discarded, "data-pending": entry.pending || entry.unsent, title },
       o.kind === "agent" && h("div", { class: "from" }, avatarImage(agentOf(o.agentId)),
         t({ task: "entry.from.task", task_result: "entry.from.result" }[o.role] ?? "entry.from.message", { name: nameOf(o.agentId), task: o.taskId })),
       o.kind === "system" && h("div", { class: "from" }, t(o.role === "task_result" ? "entry.from.systemResult" : "entry.from.system")),
@@ -607,11 +602,7 @@ function entryNode(agentId, entry, view) {
       !readonly && entry.pending && entry.canCancel && h("button", { class: "btn sm", onclick: e => {
         e.currentTarget.disabled = true;
         xsb.cancelMessage(agentId, entry.id).catch(error => { e.target.disabled = false; e.target.title = error.message; });
-      } }, t("entry.cancel")),
-      !readonly && resendable && h("button", { class: "btn sm resend", onclick: (e) => {
-        e.currentTarget.disabled = true;
-        xsb.resend(agentId, entry.id).catch((error) => { e.target.disabled = false; e.target.title = error.message; });
-      } }, t("entry.resend")));
+      } }, t("entry.cancel")));
   }
 
   if (entry.kind === "tool") {

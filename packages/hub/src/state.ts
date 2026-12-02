@@ -73,13 +73,6 @@ export type SessionRec = {
   /** Resend the quoted handoff on resume until the new backend confirms its first input. */
   contextHandoffPending?: string;
   /**
-   * The user's messages that failed to get to the model (not stopped): given in front of the user's next message until
-   * one is in the conversation (session.ts, `owe`). Their content is in the agent's context folder, `owed-<id>.json`.
-   */
-  owed?: string[];
-  /** The latest owed messages that did get to the model with a later one: a resend of them is refused. */
-  redelivered?: string[];
-  /**
    * This conversation continues another, moved here when the user switched backends (`Agents.migrate`): its record,
    * frozen at the move, is the workspace snapshot identified by this agent and `ref`.
    * `pending` is false once a prompt carrying the file path is inserted. Older sessions may have received

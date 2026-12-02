@@ -99,8 +99,6 @@ export class Delivery {
     const { kernel } = this.hub;
     const messageId = origin.messageId ?? newId("m");
     if (this.known(messageId)) return this.again(session, messageId);
-    // Sent again by the user: it is a message of its own, and the one it repeats is no longer owed (never both).
-    if (origin.resendOf) session.resend(origin.resendOf, messageId);
     const to = { agentId: session.agentId, sessionId: session.id };
     const waiting = deferred<void>();
     this.inserted.set(messageId, { done: waiting, client });

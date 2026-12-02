@@ -340,13 +340,10 @@ export const TurnFailure = { key: `${NS}/turn_failed` } as const;
  */
 export const Discarded = { key: `${NS}/discarded` } as const;
 /**
- * `reason`: why the model did not see it. `owed`: it failed to get there, and xsb gives it to the model in front of the
- * user's next message (`Redelivered` says when it did); a client may also offer to send it again (`OriginExt.resendOf`).
- * `content` may be empty when the message was already recorded (`Accepted`): it is that message.
+ * `reason`: why the model did not see it. `content` may be empty when the message was already recorded (`Accepted`):
+ * it is that message.
  */
-export type Discarded = { messageId: string; origin: OriginMeta; content: ContentBlock[]; reason?: DiscardReason; detail?: string; owed?: boolean;
-  /** The user sent it again, as this message: it is no longer owed. */
-  resentAs?: string };
+export type Discarded = { messageId: string; origin: OriginMeta; content: ContentBlock[]; reason?: DiscardReason; detail?: string };
 export type DiscardReason = "stopped" | "failed" | "too_large" | "refused" | "expired" | "abandoned" | "uncertain" | "interrupted";
 
 /**
@@ -365,13 +362,6 @@ export const MessageDelivery = {
 } as const;
 export type MessageDelivery = { messageId: string; state: "waiting" | "sending"; canCancel: boolean };
 
-
-/**
- * Messages the model had not seen (`Discarded` with `owed`) went into its conversation along with `with`, in front of it:
- *   session/update { sessionUpdate: "session_info_update", _meta: { "dev.xsb/redelivered": Redelivered } }
- */
-export const Redelivered = { key: `${NS}/redelivered` } as const;
-export type Redelivered = { messageIds: string[]; with: string };
 
 /**
  * How the model was given an input that differs from what it is (`user_message_chunk` `_meta`), for a reader to see:
@@ -522,8 +512,6 @@ export type Origin =
 
 export type OriginMeta = Origin & {
   messageId?: string;
-  /** On `session/prompt`: this sends again a message the model did not see (`Discarded`), as a message of its own. */
-  resendOf?: string;
   taskId?: string;
   turnId?: string;
   /** What the message is: free text, a task, or a task's result. */

@@ -1033,14 +1033,10 @@ test("failed user input stays in history but is not automatically added to the n
   const client: any = { echo: true };
   await assert.rejects(hub.delivery.fromUser(session, [text("FIRST")], { kind: "user", messageId: "u1" }, client), /rate limited/);
   await settle();
-  assert.equal(session.rec.owed, undefined);
   assert.ok(metas(state, B).some(u => u._meta?.["dev.xsb/discarded"]?.messageId === "u1"));
   await hub.delivery.fromUser(session, [text("SECOND")], { kind: "user", messageId: "u2" }, client);
   await settle();
   assert.doesNotMatch(prompts.at(-1)!, /(?:^|\n)FIRST(?:\n|$)|did not reach you/);
-  idle(); await settle();
-  await hub.delivery.fromUser(session, [text("FIRST")], { kind: "user", messageId: "u3", resendOf: "u1" }, client);
-  assert.match(prompts.at(-1)!, /FIRST/);
 });
 
 test("sending the same message again (its answer was lost) reaches the model once, and xsb says what became of it", async (t) => {
@@ -1078,7 +1074,6 @@ test("a user stop records what it took from the model: queued user mail is shown
   const records = metas(state, B).map((u) => u._meta?.["dev.xsb/discarded"]).filter((d: any) => d?.messageId === "s1");
   assert.equal(records.length, 1, "one record of it");
   assert.equal(records[0].reason, "stopped");
-  assert.ok(!records[0].owed, "a stop is the user's choice: not given later");
 });
 
 test("while the hub stops, a turn that could not start keeps its input in the inbox for the next start", async (t) => {

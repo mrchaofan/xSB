@@ -48,7 +48,7 @@ ACP 没有 turn 标识，Hub 用 ACP v2 提供的标识加上时序把后端消�
 
 xSB 以可观察的**插入回执**为边界：ACP `session/prompt` 确认插入，或带明确 messageId 的后端回显。写入 stdio、排入后端队列和出现 running 都不等于模型已经读取。“已插入”表示后端会话接收，不证明模型已经处理。
 
-写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对后显式重新发送。之后若出现真实插入证据，仍可升级为 inserted。
+写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对结果。之后若出现真实插入证据，仍可升级为 inserted。
 
 重启时，后端已经收进对话的输入（inserted、seen、inserted_unprocessed）不再路由，原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不重新路由，按发送中断结算。中枢停止期间不开始任何 turn、不启动任何后端进程。
 
@@ -66,7 +66,7 @@ turn 因非取消原因失败且有已发出、未回执的输入时，这份输
 - **已送达**：插入回执后写 `user_message_chunk`，同一 id 取代待送达。模型收到的与原文不同时附 `dev.xsb/delivered`。
 - **已终结**：写 `dev.xsb/discarded`，带原因（`stopped`、`failed`、`too_large`、`refused`、`expired`、`abandoned`、`uncertain`、`interrupted`）。
 
-**不自动补交。** 失败、取消和重启后未确认输入都不重放。用户可以显式重新发送，使用新 messageId 并带 `resendOf`。
+**不自动补交。** 失败、取消和重启后未确认输入都不重放，界面也不提供重新发送；用户需要时另发新消息。
 
 **幂等。** messageId 由客户端生成。中枢按 id 去重：已插入就直接应答，在途就等待原来那一份的回执，已丢弃就返回该状态，从不投第二份。`_dev.xsb/messages/status` 按 id 返回账本状态。
 

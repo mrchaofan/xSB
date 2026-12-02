@@ -809,7 +809,7 @@ test("live ask and approval requests carry their exact entry and close on withdr
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Accepted, Discarded, Ledger, MessageDelivery, OriginExt, Redelivered } from "@xsb/protocol";
+import { Accepted, Discarded, Ledger, MessageDelivery, OriginExt } from "@xsb/protocol";
 
 function sending(t: any) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xsb-outbox-"));
@@ -869,7 +869,7 @@ test("assistant-only input stays out of the task chat while queued, inserted, or
   ws.close();
 });
 
-test("a message xsb did not take stays in the transcript, marked, and after a restart is still there to send again under its id", async (t) => {
+test("a message xsb did not take stays in the transcript, marked, and after a restart is still there", async (t) => {
   const { peer, open } = sending(t);
   const ws = open();
   await ws.load();
@@ -885,14 +885,11 @@ test("a message xsb did not take stays in the transcript, marked, and after a re
   const again = open();
   [entry] = inputs(await again.load());
   assert.equal(entry.unsent, true);
-  peer.requests.set("session/prompt", (p: any) => { sent.push(p._meta[OriginExt.key]); return { messageId: p._meta[OriginExt.key].messageId }; });
-  await again.resend("a", entry.id);
-  assert.equal(sent.length, 2);
-  assert.notEqual(sent[1].messageId, sent[0].messageId, "explicit resend is a new input");
+  assert.equal(sent.length, 1, "never sent again by itself");
   again.close();
 });
 
-test("a message xsb recorded follows its records: waiting, owed, given later, and never appended to itself", async (t) => {
+test("a message xsb recorded follows its records: waiting, discarded, and never appended to itself", async (t) => {
   const { peer, open } = sending(t);
   const ws = open();
   await ws.load();
@@ -902,12 +899,9 @@ test("a message xsb recorded follows its records: waiting, owed, given later, an
   info(Accepted.key, { messageId: "m1", origin: { kind: "user", messageId: "m1" }, content: said });
   let [entry] = inputs(await ws.load());
   assert.equal(entry.pending, true, "waiting");
-  info(Discarded.key, { messageId: "m1", origin: { kind: "user" }, content: [], reason: "failed", detail: "rate limited", owed: true });
+  info(Discarded.key, { messageId: "m1", origin: { kind: "user" }, content: [], reason: "failed", detail: "rate limited" });
   [entry] = inputs(await ws.load());
-  assert.deepEqual([entry.discarded, entry.owed, entry.reason, entry.content], [true, true, "failed", said], "kept, with its content, and why");
-  info(Redelivered.key, { messageIds: ["m1"], with: "m2" });
-  [entry] = inputs(await ws.load());
-  assert.equal(entry.redelivered, true);
+  assert.deepEqual([entry.discarded, entry.reason, entry.content], [true, "failed", said], "kept, with its content, and why");
   info(Accepted.key, { messageId: "m3", origin: { kind: "user", messageId: "m3" }, content: [{ type: "text", text: "third" }] });
   update({ sessionUpdate: "user_message_chunk", messageId: "m3", content: { type: "text", text: "third" }, _meta: { [OriginExt.key]: { kind: "user" } } });
   const third = inputs(await ws.load()).find((e: any) => e.id === "s:m3");
