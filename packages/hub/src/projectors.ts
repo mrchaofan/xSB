@@ -4,6 +4,7 @@
  * reads what it knows of an event and leaves the rest, so later fields and types pass by.
  */
 import type { AgentSpec, LedgerEntry, Task } from "@xsb/protocol";
+import { isMarkdownPlan } from "@xsb/protocol";
 import type { At, Projector } from "@xsb/store";
 import type { PathRef } from "./paths.ts";
 import type { MailItem, SessionRec } from "./state.ts";
@@ -70,7 +71,8 @@ export type SessionState = { rec?: Omit<SessionRec, "titleEdited"> };
 /** Every field of `SessionRec` is set here, by the event that says it, or computed from what the events say. */
 export const SESSION: Projector<SessionState> = {
   name: "session",
-  version: 1,
+  // 2: Markdown plans are conversation, not to-dos.
+  version: 2,
   types: [""],
   init: () => ({}),
   apply(state, event, at) {
@@ -87,7 +89,7 @@ export const SESSION: Projector<SessionState> = {
     if (update && isMessage(update)) rec.lastMessageAt = at.ts;
     switch (type) {
       case "acp.update":
-        if (update?.sessionUpdate === "plan_update" && text(update.plan?.planId)) rec.plans = { ...rec.plans, [update.plan.planId]: update.plan };
+        if (update?.sessionUpdate === "plan_update" && text(update.plan?.planId) && !isMarkdownPlan(update)) rec.plans = { ...rec.plans, [update.plan.planId]: update.plan };
         if (update?.sessionUpdate === "plan_removed" && text(update.planId)) dropPlan(rec, update.planId);
         return;
       case "xsb.plan.dropped": dropPlan(rec, data.planId); return;

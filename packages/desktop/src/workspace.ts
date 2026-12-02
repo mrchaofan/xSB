@@ -16,7 +16,7 @@ import path from "node:path";
 import { findProject, hubSocket, initProject } from "@xsb/hub";
 import type { Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
-import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, userVisibleUpdate } from "@xsb/protocol";
+import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, isMarkdownPlan, markdownPlanKey, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
 import type { Activity, Artifact, BackendView, Entry, Event, Snapshot, TranscriptPage } from "./bridge.ts";
 import type { Answer, ElicitationRequest, ElicitationResponse } from "@xsb/protocol";
@@ -602,8 +602,8 @@ export class Workspace {
     if (!agentId) return;
     let update = userVisibleUpdate(event);
     if (!update) return;
-    if (update.sessionUpdate === "plan_update" || update.sessionUpdate === "plan_removed") {
-      // Not history: a history page says which plans are current (`setPlans`), live updates change them.
+    if ((update.sessionUpdate === "plan_update" && !isMarkdownPlan(update)) || update.sessionUpdate === "plan_removed") {
+      // To-dos are not history: a history page says which are current (`setPlans`), live updates change them.
       if (this.replaying) return;
       this.planUpdates.set(agentId, (this.planUpdates.get(agentId) ?? 0) + 1);
       const plans = new Map(this.plans.get(agentId));
@@ -721,6 +721,15 @@ export class Workspace {
       if (!this.replaying && ![...this.tasks.values()].some(task => task.to.sessionId === sessionId && task.status === "running"))
         this.notify({ agentId, kind: "failed", detail: text });
       return;
+    }
+    const plan = markdownPlanKey(update);
+    if (plan) {
+      const id = `${sessionId}:plan:${plan}`;
+      const prior = this.transcripts.get(agentId)?.find(entry => entry.id === id);
+      // A new plan splits the reply; a revision changes it in place.
+      if (!prior) this.settle(agentId, run?.id);
+      return this.put(agentId, { id, kind: "plan", turnId: run ? run.turnId : prior?.kind === "plan" ? prior.turnId : undefined,
+        markdown: typeof update.plan.content === "string" ? update.plan.content : "" });
     }
     if (update.sessionUpdate === "agent_message_chunk") {
       if (update.content?.type === "text" && update.content.text === "") return;

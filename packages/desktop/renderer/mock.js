@@ -93,7 +93,10 @@
       { id: "session-main:bg-old", kind: "tool", turnId: null, title: label("压缩素材", "Compress footage"), status: "unknown", backgroundEnded: true },
       { id: "session-main:permission:bg", kind: "permission", turnId: null, background: true, detail: label("上传预告片到素材库", "Upload the trailer to the library") });
   }
-  // ?plan：主对话的后端显示一张待办清单（ACP v2 plan_update）。
+  // ?plan：主对话的后端显示一张待办清单（ACP v2 plan_update），对话里有一份 Markdown 计划。
+  if (params.has("plan")) data.transcripts.main.push({ id: "session-main:plan:approved", kind: "plan", markdown: label(
+    "## 预告片计划\n\n1. 读取剧本与分镜\n2. 生成定妆图\n3. 整理审片意见后导出预告片",
+    "## Trailer plan\n\n1. Read the script and storyboard\n2. Generate the costume design\n3. Export the trailer after the review notes") });
   data.plans = params.has("plan") ? { main: [{ type: "items", planId: "plan", entries: [
     { content: label("读取剧本与分镜", "Read the script and storyboard"), status: "completed", priority: "medium" },
     { content: label("生成定妆图", "Generate the costume design"), status: "completed", priority: "medium" },

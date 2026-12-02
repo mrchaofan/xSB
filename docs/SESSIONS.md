@@ -12,9 +12,11 @@
 
 Claude Code（`TodoWrite`、`TaskCreate` 等）和 Codex（`update_plan`）的待办清单经各自的 ACP 适配器以 ACP v2 的 `plan_update` 和 `plan_removed` 上报，客户端无需声明能力。`plan_update` 整张替换一个 `planId` 的计划：`items` 类型带条目（`content`、`status`、`priority`），`markdown` 类型带正文。条目状态由模型调用工具改变，取值为 `pending`、`in_progress`、`completed`、`cancelled`。`plan_removed` 移除一个 `planId`。
 
-Hub 在会话记录 `SessionRec.plans` 中按 `planId` 保存每个计划的最新内容，重启后仍在，并把更新实时转发给客户端。新的后端会话不持有旧计划，因此换后端、上下文续接到新后端会话、恢复失败重建以及用户清空上下文时，Hub 为每个计划发出 `plan_removed` 并清空记录。同一后端会话内的原生上下文压缩不清除计划。
+Hub 在会话记录 `SessionRec.plans` 中按 `planId` 保存每张待办清单（非 `markdown` 类型）的最新内容，重启后仍在，并把更新实时转发给客户端。新的后端会话不持有旧清单，因此换后端、上下文续接到新后端会话、恢复失败重建以及用户清空上下文时，Hub 为每张清单发出 `plan_removed` 并清空记录。同一后端会话内的原生上下文压缩不清除清单。
 
-历史分页（`_dev.xsb/history/page`）返回 `plans` 快照表示当前计划，分页本身不包含历史上的计划更新，之后的变化实时推送。桌面在对话中显示当前的待办清单，随模型更新。
+历史分页（`_dev.xsb/history/page`）返回 `plans` 快照表示当前的待办清单，分页本身不包含历史上的清单更新，之后的变化实时推送。桌面在输入框上方显示当前的待办清单，随模型更新。
+
+`markdown` 类型的计划（Claude 经 ExitPlanMode 批准的计划，`planId` 为 `plan-mode`；Codex Plan 模式提出的方案，`planId` 为方案的条目标识）是智能体说过的话，不是待办：它留在对话中出现的位置，不进 `SessionRec.plans`，`plan_removed` 和换后端会话都不移除它。同一 run 内同一 `planId` 的更新是同一份计划的修订（Codex 流式输出方案），历史分页只保留最后一版；不同 run 的是另一份计划（Claude 每份批准的计划都用 `plan-mode`）。判定见 `isMarkdownPlan` 和 `markdownPlanKey`（`@xsb/protocol`）。桌面把它显示为对话中的一张“计划”卡片。
 
 ## 文件
 

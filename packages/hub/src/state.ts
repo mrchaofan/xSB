@@ -50,7 +50,7 @@ export type SessionRec = {
   contextEpoch?: number;
   /** Native completions already applied in this backend context, including across a resume. */
   completedCompactions?: { epoch: number; ids: string[] };
-  /** The plans the backend session shows now (`plan_update`), by planId, in the order they first came. */
+  /** The to-dos the backend session shows now (`plan_update`, not Markdown: `isMarkdownPlan`), by planId, in the order they first came. */
   plans?: Record<string, Plan>;
   /** Native ACP forms whose RPCs must be closed in history after a crash. */
   openForms: Question[];

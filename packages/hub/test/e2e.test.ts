@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { State, sessionStream } from "../src/state.ts";
 import { records } from "./fixtures.ts";
-import { Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, languageOf } from "@xsb/protocol";
+import { Agents, SessionControls, Backends, Boundaries, Connection, Discarded, History, Ledger, RunExt, TurnFailure, LANGUAGES, LanguageExt, OriginExt, PROTOCOL_VERSION, Tasks, conversationEntry, explain, isMarkdownPlan, languageOf } from "@xsb/protocol";
 import type { AgentInfo, ConversationEntry, Language, SessionUpdate, Task } from "@xsb/protocol";
 import { Hub } from "../src/hub.ts";
 import { isVeto } from "../src/hooks.ts";
@@ -882,8 +882,8 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   console.log("ok queued input cancellation over ACP v2");
 }
 
-// ACP v2 plans: the hub keeps the backend session's current plans, shows them live and on attach, and drops them with
-// that backend session.
+// ACP v2 plans: the hub keeps the backend session's current to-dos, shows them live and on attach, and drops them with
+// that backend session. A Markdown plan is conversation: its last revision in a run stays in history.
 {
   const session = await create(), live: any[] = [];
   conn.updates.push((id, update) => { if (id === session.id && update.sessionUpdate.startsWith("plan_")) live.push(update); });
@@ -894,14 +894,18 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
     update({ sessionUpdate: "plan_update", plan: items("pending") }),
     update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Plan" } }),
     update({ sessionUpdate: "plan_update", plan: items("in_progress") }),
+    update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Plan\n\nRead, then write." } }),
     update({ sessionUpdate: "plan_removed", planId: "approved" }),
     update({ sessionUpdate: "plan_removed", planId: "unknown" }),
   ].join("\n"));
-  assert.deepEqual(Object.values(session.rec.plans ?? {}), [items("in_progress")], "each plan is replaced whole and removed by its id");
-  assert.equal(live.length, 5, "every plan update is shown live");
+  assert.deepEqual(Object.values(session.rec.plans ?? {}), [items("in_progress")], "each to-do list is replaced whole and removed by its id; Markdown plans are none");
+  assert.equal(live.length, 6, "every plan update is shown live");
+  // Claude gives each approved plan the same planId: one in a later run is another plan.
+  await prompt(session.id, update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "approved", content: "# Next plan" } }));
   const page = await conn.request(History.page, { sessionId: session.id });
-  assert.deepEqual(page.plans, [items("in_progress")], "an attaching client is given the current plans");
-  assert.ok(!page.updates.some((u: any) => u.sessionUpdate.startsWith("plan_")), "replaced plans are not history");
+  assert.deepEqual(page.plans, [items("in_progress")], "an attaching client is given the current to-dos");
+  assert.deepEqual(page.updates.filter((u: any) => u.sessionUpdate.startsWith("plan_")).map((u: any) => [u.sessionUpdate, u.plan?.content]),
+    [["plan_update", "# Plan\n\nRead, then write."], ["plan_update", "# Next plan"]], "replaced to-dos are not history; each Markdown plan is, in its last revision");
   // They are saved: after a restart the resumed backend session still shows them.
   const replay = new State(hub.paths);
   assert.deepEqual(replay.sessions.get(session.id)?.plans, session.rec.plans);
@@ -910,7 +914,8 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
   assert.equal(session.rec.plans, undefined, "a cleared context holds none of the old backend session's plans");
   assert.deepEqual(live, [{ sessionUpdate: "plan_removed", planId: "plan" }]);
   assert.equal((await conn.request(History.page, { sessionId: session.id })).plans, undefined);
-  console.log("ok ACP v2 plans: kept whole, shown live and on attach, dropped with their backend session");
+  assert.equal((await conn.request(History.page, { sessionId: session.id })).updates.filter(isMarkdownPlan).length, 2, "Markdown plans outlive their backend session");
+  console.log("ok ACP v2 plans: to-dos kept whole, shown live and on attach, dropped with their backend session; Markdown plans stay in history");
 }
 
 await hub.shutdown();

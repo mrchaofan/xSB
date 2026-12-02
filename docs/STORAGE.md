@@ -279,7 +279,7 @@ turn 与 run：
 | `xsb.form.opened` / `xsb.form.closed` | `question` | 原生表单的卡片，`openForms` 由它们算出（`dev.xsb/question`） |
 | `xsb.plan.dropped` | `planId` | 换了后端会话，旧计划不再显示（`plan_removed`） |
 | `xsb.entry.published` | `entry`：ConversationEntry | 插件发布到对话的 Markdown（`dev.xsb/conversation-event`） |
-| `acp.update` | `update`：SessionUpdate | 后端的 `session/update`，附上中枢归属的 `dev.xsb/run`；`plan_update`/`plan_removed` 也是会话计划的来源 |
+| `acp.update` | `update`：SessionUpdate | 后端的 `session/update`，附上中枢归属的 `dev.xsb/run`；`plan_update`/`plan_removed` 也是会话待办清单的来源（Markdown 计划只是对话记录） |
 
 不落盘的 `live.*`（工具上下文变化、后台列表、后端进程断开）只分发给观察者，见 [HUB-LIFECYCLE-HOOKS.md](HUB-LIFECYCLE-HOOKS.md)。
 
