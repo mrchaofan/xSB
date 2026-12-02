@@ -148,11 +148,11 @@ test("a plain ACP subscriber sees only the user-facing part of a system input li
   const messageId = "assignment-1", origin = { kind: "system" as const, messageId };
   const title = "开始 " + node;
   const blocks = [{ ...text(title), annotations: { audience: ["user", "assistant"] } }, assistantOnly(text("PRIVATE assignment body"))];
-  worker.accept(messageId, origin, blocks);
-  for (const content of blocks) worker.emit({ sessionUpdate: "user_message_chunk", messageId, content, _meta: { [OriginExt.key]: origin } });
+  worker.feed.accept(messageId, origin, blocks);
+  for (const content of blocks) worker.feed.emit({ sessionUpdate: "user_message_chunk", messageId, content, _meta: { [OriginExt.key]: origin } });
   // Older transcripts audited model context in transcript metadata.
-  worker.emit({ sessionUpdate: "session_info_update", _meta: { "dev.xsb/workflow-log": { context: "PRIVATE older scope" }, "example/status": "ready" } });
-  worker.emit({ sessionUpdate: "agent_message_chunk", messageId: "reply", content: text("人物表已整理") });
+  worker.feed.emit({ sessionUpdate: "session_info_update", _meta: { "dev.xsb/workflow-log": { context: "PRIVATE older scope" }, "example/status": "ready" } });
+  worker.feed.emit({ sessionUpdate: "agent_message_chunk", messageId: "reply", content: text("人物表已整理") });
   const assertView = (view: SessionUpdate[]) => {
     assert.doesNotMatch(JSON.stringify(view), /PRIVATE|dev\.xsb\/workflow-log/);
     const accepted = view.map(u => u._meta?.[Accepted.key] as Accepted | undefined).filter(a => a?.messageId === messageId);
@@ -184,44 +184,44 @@ test("successful native file changes across a conversation survive paging, renam
     const files = () => historyFiles(hub, main).files;
     const start = event("write", { name: "Write", kind: "edit", status: "in_progress", content: diff([{ operation: "add", path: report }]) });
     assert.deepEqual(historyUpdate(start, main.id, 0)?.content, [{ type: "diff", changes: [{ operation: "add", path: report }] }]);
-    main.emit(start);
-    other.emit(event("outside", { status: "completed", content: diff([{ operation: "add", path: cover }]) }));
-    main.emit(event("read", { status: "completed", locations: [{ path: cover }] }));
-    main.emit(event("failed", { status: "failed", content: diff([{ operation: "modify", path: cover }]) }));
+    main.feed.emit(start);
+    other.feed.emit(event("outside", { status: "completed", content: diff([{ operation: "add", path: cover }]) }));
+    main.feed.emit(event("read", { status: "completed", locations: [{ path: cover }] }));
+    main.feed.emit(event("failed", { status: "failed", content: diff([{ operation: "modify", path: cover }]) }));
     assert.deepEqual(files(), []);
-    main.emit(event("write", { status: "completed" }));
+    main.feed.emit(event("write", { status: "completed" }));
     assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
     for (const id of ["edit", "edit-again"]) {
-      main.emit(event(id, { name: "Edit", status: "completed", content: diff([{ operation: "modify", path: "report.md" }]) }));
+      main.feed.emit(event(id, { name: "Edit", status: "completed", content: diff([{ operation: "modify", path: "report.md" }]) }));
       assert.deepEqual(files(), [{ path: report, agentId: main.agentId }]);
     }
 
-    main.emit(event("rename", { status: "completed", content: diff([{ operation: "move", oldPath: "report.md", path: "final.md" }]) }));
-    main.emit(event("write", { status: "completed" })); // A repeated terminal update must not resurrect the old path.
+    main.feed.emit(event("rename", { status: "completed", content: diff([{ operation: "move", oldPath: "report.md", path: "final.md" }]) }));
+    main.feed.emit(event("write", { status: "completed" })); // A repeated terminal update must not resurrect the old path.
     for (let i = 0; i < 14; i++)
-      main.emit({ sessionUpdate: "user_message_chunk", messageId: "m" + i, content: { type: "text", text: "later message" } });
+      main.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m" + i, content: { type: "text", text: "later message" } });
     assert.deepEqual(files(), [{ path: final, agentId: main.agentId }]);
-    main.emit(event("delete", { status: "completed", content: diff([{ operation: "delete", path: final }]) }));
+    main.feed.emit(event("delete", { status: "completed", content: diff([{ operation: "delete", path: final }]) }));
     assert.deepEqual(files(), []);
 
     const image = event("image", { status: "completed", rawOutput: { status: "completed", savedPath: cover, result: "base64" } });
-    main.emit(image);
+    main.feed.emit(image);
     assert.deepEqual(historyUpdate(image, main.id, 0)?.rawOutput, { savedPath: cover });
-    main.emit(event("inline-image", { status: "completed", rawOutput: { status: "completed", result: "base64" } }));
-    main.emit(event("preview", { content: diff([{ operation: "add", path: final }]) }));
-    main.emit(event("preview", { status: "completed", content: null }));
+    main.feed.emit(event("inline-image", { status: "completed", rawOutput: { status: "completed", result: "base64" } }));
+    main.feed.emit(event("preview", { content: diff([{ operation: "add", path: final }]) }));
+    main.feed.emit(event("preview", { status: "completed", content: null }));
     assert.deepEqual(files(), [{ path: cover, agentId: main.agentId }]);
 
     const notebook = path.join(dir, "work.ipynb");
-    main.emit(event("notebook", { name: "NotebookEdit", status: "in_progress" }));
-    main.emit(event("notebook", { rawInput: { notebook_path: notebook, new_source: "private cell" } }));
-    main.emit(event("notebook", { status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] }));
+    main.feed.emit(event("notebook", { name: "NotebookEdit", status: "in_progress" }));
+    main.feed.emit(event("notebook", { rawInput: { notebook_path: notebook, new_source: "private cell" } }));
+    main.feed.emit(event("notebook", { status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] }));
     const fill = event("fill", { rawInput: { file_path: final, old_string: "", new_string: "private text" } });
     assert.deepEqual(historyUpdate(fill, main.id, 0)?.rawInput, { file_path: final, old_string: "" });
-    main.emit(fill);
-    main.emit(event("fill", { name: "Edit", status: "completed" }));
-    main.emit(event("unchanged", { name: "Write", status: "completed", rawInput: { file_path: report } }));
-    main.emit(event("read-notebook", { name: "Read", status: "completed", rawInput: { notebook_path: report } }));
+    main.feed.emit(fill);
+    main.feed.emit(event("fill", { name: "Edit", status: "completed" }));
+    main.feed.emit(event("unchanged", { name: "Write", status: "completed", rawInput: { file_path: report } }));
+    main.feed.emit(event("read-notebook", { name: "Read", status: "completed", rawInput: { notebook_path: report } }));
     assert.deepEqual(files(), [cover, notebook, final].map(path => ({ path, agentId: main.agentId })));
     const restarted = new Hub(dir);
     assert.deepEqual(historyFiles(restarted, restarted.session(main.id)).files, files());
@@ -251,9 +251,9 @@ test("desktop history subscribers receive legacy tool starts live and in pages, 
   await client.request("session/resume", { sessionId: session.id });
   const start = { sessionUpdate: "tool_call", toolCallId: "edit", name: "NotebookEdit", title: "Edit notebook", status: "pending" };
   const target = { notebook_path: "notes.ipynb" };
-  session.emit({ ...start, rawInput: { ...target, new_source: "private cell text" } });
+  session.feed.emit({ ...start, rawInput: { ...target, new_source: "private cell text" } });
   const end = { sessionUpdate: "tool_call_update", toolCallId: "edit", status: "completed" };
-  session.emit(end);
+  session.feed.emit(end);
   const page = await client.request<HistoryPage>(History.page, { sessionId: session.id });
   assert.deepEqual(live, [{ ...start, rawInput: target }, end]);
   assert.deepEqual(page.updates.filter(u => u.toolCallId === "edit"), live);
@@ -279,14 +279,14 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     session.save({ backend: "codex", backendSessionId: "existing-backend-session" });
     const run = (i: number, state: string) => ({ [RunExt.key]: { id: `r${i}`, turnId: `t${i}`, state } });
     for (let i = 0; i < 25; i++) {
-      session.emit({ sessionUpdate: "user_message_chunk", messageId: `m${i}`, content: text(`input ${i}`),
+      session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: `m${i}`, content: text(`input ${i}`),
         _meta: { [OriginExt.key]: { kind: "user", turnId: `t${i}` } } });
-      session.emit({ sessionUpdate: "agent_message_chunk", content: text(`output ${i}`), _meta: run(i, "running") });
+      session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text(`output ${i}`), _meta: run(i, "running") });
     }
-    session.emit({ sessionUpdate: "tool_call_update", toolCallId: "background", title: "Late background result", status: "completed", _meta: run(1, "idle") });
-    session.emit({ sessionUpdate: "agent_message_chunk", content: text("Late output"), _meta: run(2, "idle") });
-    session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id: "async", state: "answered", turnId: "t14", questions: [] } } });
-    session.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: "failed-to-start", message: "Failed to start" } } });
+    session.feed.emit({ sessionUpdate: "tool_call_update", toolCallId: "background", title: "Late background result", status: "completed", _meta: run(1, "idle") });
+    session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Late output"), _meta: run(2, "idle") });
+    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id: "async", state: "answered", turnId: "t14", questions: [] } } });
+    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: "failed-to-start", message: "Failed to start" } } });
     await hub.start();
     const reads = t.mock.method(hub.state.store, "readBackwardEntries");
     const transcriptFile = path.join(paths.dir, Paths.transcript(session.agentId, session.id));
@@ -299,7 +299,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.equal(reads.mock.callCount(), 0);
     assert.deepEqual(Object.keys(loaded.deferredHistory).sort(), [session.agentId, other.agentId].sort());
     assert.deepEqual(loaded.transcripts[session.agentId], []);
-    other.emit({ sessionUpdate: "user_message_chunk", messageId: "live", content: text("during attachment") });
+    other.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "live", content: text("during attachment") });
     const first = await ws.history(session.agentId, true);
     assert.equal(first.entries.filter(e => e.kind === "input").length, 9, "the failure-only turn fills the tenth slot");
     assert.notEqual(first.cursor, null);
@@ -308,7 +308,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [Paths.transcript(session.agentId, session.id)]);
     const background = await ws.history(other.agentId, true);
     assert.deepEqual(background.entries.map(e => e.id), [other.id + ":offscreen", other.id + ":live"]);
-    session.emit({ sessionUpdate: "agent_message_chunk", content: text("Another late update"), _meta: run(3, "idle") });
+    session.feed.emit({ sessionUpdate: "agent_message_chunk", content: text("Another late update"), _meta: run(3, "idle") });
     await ws.backends();
     assert.deepEqual(changes.at(-1), ["t1", "t2", "t14", "t3"]);
     const originalTranscript = fs.readFileSync(transcriptFile);
@@ -324,7 +324,7 @@ test("desktop subscribes without reading histories, pages the visible chat and r
     assert.equal(session.rec.backendSessionId, "existing-backend-session");
     assert.equal("spend" in loaded, false);
     const image = { type: "image", mimeType: "image/png", data: Buffer.from("image bytes").toString("base64") };
-    session.emit({ sessionUpdate: "user_message_chunk", messageId: "image", content: image });
+    session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "image", content: image });
     // A request/response on the same connection follows the live notification.
     await ws.backends();
     const page = await ws.history(session.agentId);
@@ -352,8 +352,8 @@ test("a conversation an earlier version named after xsb's own words is named aft
     initProject(new Paths(dir));
     const before = new Hub(dir);
     const session = before.createConversation("codex"), kept = before.createConversation("codex", "分镜"), silent = before.createConversation("codex"), renamed = before.createConversation("codex");
-    session.emit({ sessionUpdate: "user_message_chunk", messageId: "m1", content: { type: "text", text: "做一支短片" } });
-    session.emit({ sessionUpdate: "user_message_chunk", messageId: "m2", content: { type: "text", text: "继续" } });
+    session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m1", content: { type: "text", text: "做一支短片" } });
+    session.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m2", content: { type: "text", text: "继续" } });
     for (const s of [session, silent]) s.save({ title: "[xsb] This conversation had grown long, and goes on in a new session" });
     renamed.save({ title: "[xsb] 用户设置的标题", titleEdited: true });
     const names = (hub: Hub) => [session, kept, silent].map((s) => hub.session(s.id).rec.title);

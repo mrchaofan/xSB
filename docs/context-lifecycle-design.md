@@ -79,7 +79,7 @@ usage 若已包含系统说明和工具定义，不能再次加算；不包含�
 
 ## 6. ContextPlanner：所有受控入口共享一个预算
 
-新增独立的 `context.ts`，接收结构化片段，输出投递计划，不直接改任务状态或确认邮件。`prompts.ts` 负责表达，`delivery.ts` 负责选消息和回执，`session.ts` 负责执行与续接。
+新增独立的 `context.ts`，接收结构化片段，输出投递计划，不直接改任务状态或确认邮件。`prompts.ts` 负责表达，`delivery.ts` 负责选消息和回执，`session.ts` 负责执行，`budget.ts`（`ContextBudget`）与 `binding.ts`（`BackendBinding`）负责容量与续接。
 
 每个片段包含来源、稳定 id/版本、优先级、估算、是否必须逐字保留、是否可摘要，以及原文检索引用。计划必须在最终组合后校验；`message.pre_submit` 的改写也在准入范围内。不能在规划后再无预算追加 preface、通知或 hook 内容。
 

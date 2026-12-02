@@ -43,7 +43,7 @@ export function servePublications(hub: Hub, conn: Connection, lookup: (token: st
       return { id };
     }
     try {
-      session.appendConversationEntry(id, { kind: "plugin", id: pluginId, label: pluginId }, params.markdown);
+      session.feed.appendConversationEntry(id, { kind: "plugin", id: pluginId, label: pluginId }, params.markdown);
     } catch (error) {
       // Notification can fail after the durable write. Consult the transcript before the next retry.
       publications.delete(session);

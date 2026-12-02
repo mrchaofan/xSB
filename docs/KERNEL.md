@@ -12,6 +12,8 @@ Delivery（delivery.ts）──先──▶ Kernel（kernel.ts）：用户任务
         │                        ▲
         └──后──▶ LiveSession ────┘ SessionLedger：输入交出、未收、回执、turn 结束
                  （session.ts）──ACP v2──▶ Backend（backend.ts）
+                 部件：BackendBinding（binding.ts）、ContextBudget（budget.ts）、RunTracker（runs.ts）、
+                       BackgroundWork（background.ts）、SessionFeed（feed.ts）、Composer（composer.ts）
 ```
 
 - **Kernel 只操作抽象对象**：主体（`Principal`：用户或中枢）、任务、消息、事件。它不引用 ACP、会话、后端或客户端，也从不回调它们：所有调用都是别人调它。[test/kernel.test.ts](../packages/hub/test/kernel.test.ts) 不起任何进程就能测它。
@@ -91,7 +93,7 @@ queued ──输入交给后端──► running ──► 结束
 
 ## 7. 停止
 
-- **用户停止**（`session/cancel`，`Delivery.userStop`）：一个事务里（`Kernel.stopSession`）问 `task.pre_stop`（否决则整个停止不生效），结束会话的任务（`cancelled`，停止方用户），让本会话没进对话的消息离开收件箱：没交给后端的记 `discarded_unseen`，已交出的（台账有 `offered`）等它的回执。提交之后会话才丢弃本地副本、向后端发 `session/cancel`（`LiveSession.cancelUserWork`）。停止状态只记在 turn 上（`Turn.cancelledBy`），会话据此拒绝插话、拒绝工具和表单答复、不开新轮。
+- **用户停止**（`session/cancel`，`Delivery.userStop`）：一个事务里（`Kernel.stopSession`）问 `task.pre_stop`（否决则整个停止不生效），结束会话的任务（`cancelled`，停止方用户），让本会话没进对话的消息离开收件箱：没交给后端的记 `discarded_unseen`，已交出的（台账有 `offered`）等它的回执。提交之后会话才丢弃本地副本、向后端发 `session/cancel`（`LiveSession.cancelUserWork`）。停止状态只记在 turn 上（`Turn.stopped`），会话据此拒绝插话、拒绝工具和表单答复、不开新轮。
 - **只停前台**：`session/cancel` 只结束前台工作。后端进程保留，后端自己的后台工作继续。已停止 turn 迟到的授权或表单请求，按其 toolCallId 所在 run 的 turn 判定，不属于当前 turn 的直接取消；后台工作和无主 run 的请求归后端绑定，不受停止影响。
 - **停止即结束**：任务在停止提交时就结束，不等后端确认；会话那一侧等后端的 `idle(cancelled)` 再开下一轮，10 秒内等不到就关闭不应答的旧进程，下一轮以交接开新的后端会话。
 - **单个任务**：`tasks/cancel` 经 `Delivery.cancelTask`：未结束的任务就是会话的工作，按用户停止该会话处理；会话不在时由 `Kernel.stop` 结束。用户取消排队中的输入（`LiveSession.cancelQueued` → `Kernel.withdraw`）：开任务的那条停止任务，其他的记 `discarded_unseen`。投递不了、执行失败、插入未确认时，中枢以 `Kernel.stop`（停止方 SYSTEM，`failed`/`error`）结束任务。

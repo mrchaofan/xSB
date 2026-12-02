@@ -97,18 +97,19 @@ test("cancelled idle waits for an in-flight prompt's real insertion receipt", as
   const input = (id: string, inserted: boolean): Input => ({
     messageId: id, origin: { kind: "user" as const, messageId: id },
     content: [{ type: "text" as const, text: id }],
-    inserted: deferred<void>(), sent: true, in: inserted,
+    inserted: deferred<void>(), in: inserted,
   });
   const first = input("first", true), pending = input("pending", false);
-  pending.batch = [pending];
+  first.batch = { inputs: [first], prefaces: [], backendSessionId: "backend" };
+  pending.batch = { inputs: [pending], prefaces: [], backendSessionId: "backend" };
   const turn = { id: "old", first, inputs: [first, pending], held: [], inserted: true, started: true, done: deferred<any>() };
   session.current = turn;
-  Object.assign(session, { backend: { cancel() {}, caps: {} } });
+  Object.assign(session.binding, { backend: { cancel() {}, caps: {} } });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   session.cancelUserWork();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" });
   assert.equal(session.current, turn, "idle alone does not mislabel pending input as unseen");
-  (session as any).landed([pending]);
+  (session as any).batchInserted(pending.batch);
   assert.equal(session.current, undefined);
   await hooks.settled();
   assert.equal(state.ledger.get("pending")?.state, "inserted_unprocessed");
@@ -131,7 +132,7 @@ test("stop timeout revokes the old tools and closes the backend before unfreezin
     prompt: [], content: [], in: true, inserted: deferred<void>(),
   };
   session.current = { id: "old", first, inputs: [first], held: [], inserted: true, started: true, done: deferred<any>() };
-  Object.assign(session, { backend: { cancel() { effects.push("cancel"); }, stop() { effects.push("close transport"); } } });
+  Object.assign(session.binding, { backend: { cancel() { effects.push("cancel"); }, stop() { effects.push("close transport"); } } });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   session.cancelUserWork();

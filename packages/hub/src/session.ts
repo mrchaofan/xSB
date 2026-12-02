@@ -1,49 +1,54 @@
-import { airSuggestions } from "./air-compat.ts";
 import { Lifecycle } from "./lifecycle.ts";
-import fs from "node:fs";
-import path from "node:path";
 /**
- * A live session: one conversation of one agent, and the engine that runs its
- * turns over ACP v2.
+ * A live session: one conversation of one agent, and the engine that runs its turns over ACP v2.
  *
- * A session does one thing at a time. Input from the user becomes a *turn*, or
- * goes into the one that runs. A turn is one piece
- * of authorized work. A backend execution (run) is bounded by ACP running/idle;
- * it may have no turn owner, or be claimed by a turn when its input is inserted.
+ * A session does one thing at a time. Input from the user becomes a *turn*, or goes into the one that runs. A turn is
+ * one piece of authorized work. A backend execution (run) is bounded by ACP running/idle; it may have no turn owner,
+ * or be claimed by a turn when its input is inserted.
  *
- * A session has one prompt batch awaiting insertion. Later input joins and protects
- * its logical turn immediately, but is sent only after that batch's real receipt.
- * Binding, recovery and cancellation keep the same serial ownership.
+ * A session has one prompt batch awaiting insertion. Later input joins and protects its logical turn immediately, but
+ * is sent only after that batch's real receipt. Binding, recovery and cancellation keep the same serial ownership.
  *
- * Every input has a receipt: it is inserted into the backend's conversation
- * (the response to `session/prompt`, or a correlated backend echo), or it never will be in this turn: refused, or
- * withdrawn by a stop. A user stop discards the unread input; it is not kept for the next turn
- * (docs/TURN-LIFECYCLE.md 3).
+ * Every input has a receipt: it is inserted into the backend's conversation (the response to `session/prompt`, or a
+ * correlated backend echo), or it never will be in this turn: refused, or withdrawn by a stop. A user stop discards
+ * the unread input; it is not kept for the next turn (docs/TURN-LIFECYCLE.md 3).
  *
- * The session decides nothing about tasks: it tells the kernel what became of its inputs and how its turns ended, through
- * `SessionLedger` (kernel.ts), and nothing else.
+ * The session decides nothing about tasks: it tells the kernel what became of its inputs and how its turns ended,
+ * through `SessionLedger` (kernel.ts), and nothing else.
+ *
+ * Here are the queue, the turns, the user's stop and whose the backend's work and requests are. The parts it holds:
+ *
+ *   binding     the backend process and backend session (binding.ts)
+ *   context     what the backend session holds of the model's context, and what goes in front of a prompt (budget.ts)
+ *   runs        the backend's executions (runs.ts)
+ *   background  its tool calls, terminals and background list (background.ts)
+ *   feed        what is recorded in the conversation and shown to clients (feed.ts)
+ *   composer    what the clients' input box shows of the session (composer.ts)
  */
-import { Question, SessionControls, InsertionTrace, Boundaries, Accepted, ConversationEvent, Discarded, DeliveredAs, OriginExt, RunExt, TurnExt, TurnFailure, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal, text } from "@xsb/protocol";
-import type { ExecutionSource, BackendRun, RunUpdate, Boundary, ContentBlock, ConversationEntry, DiscardReason, ElicitationResponse, McpServer, OriginMeta, PermissionRequest, PermissionResponse, SessionState, SessionUpdate, StopReason } from "@xsb/protocol";
-import type { BackgroundItem, ToolContextState, TurnWindow } from "@xsb/protocol";
+import { Question, ConversationEvent, OriginExt, RunExt, TurnExt, TurnFailure, InsertionTrace, RpcError, CONNECTION_CLOSED, failure, errorMessage, isStateUpdate, isTerminal } from "@xsb/protocol";
+import type { ContentBlock, DeliveredAs, DiscardReason, ElicitationResponse, ExecutionSource, FormElicitationRequest, McpServer, MessageDelivery, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, SessionState, StopReason, ToolContextState, TurnWindow } from "@xsb/protocol";
 import type { Op } from "@xsb/store";
 import type { Client } from "./acp-server.ts";
 import type { Backend } from "./backend.ts";
+import { BackgroundWork } from "./background.ts";
+import type { Work } from "./background.ts";
+import { BackendBinding } from "./binding.ts";
+import { Composer } from "./composer.ts";
+import { ContextBudget, migrationPreface } from "./budget.ts";
+import { contextOverflow } from "./context.ts";
+import { SessionFeed } from "./feed.ts";
 import type { Hub } from "./hub.ts";
-import { boundedText, contentTokens, contextDirectory, contextFile, contextOverflow, contextRef, textTokens } from "./context.ts";
-import { historyUpdate } from "./history.ts";
+import { conversationTitle, isXsbText } from "./prompts.ts";
+import { RunTracker } from "./runs.ts";
+import type { InsertionWindow } from "./runs.ts";
+import { boundaryOf, taskRecord } from "./transcript.ts";
 import { Paths } from "./paths.ts";
-import { asPreface, conversationTitle, handoff, isXsbText } from "./prompts.ts";
-import type { Renewal } from "./prompts.ts";
-import { boundaryOf, turnsSinceCleared } from "./transcript.ts";
-import { MessageDelivery, assistantOnly, userVisibleUpdate } from "@xsb/protocol";
 import type { MailItem, SessionRec } from "./state.ts";
 import { ops } from "./state.ts";
 import type { Deferred } from "./util.ts";
 import { deferred, newId, now } from "./util.ts";
 import { isVeto } from "./hooks.ts";
 import type { About, SessionLedger } from "./kernel.ts";
-import { taskRecord } from "./transcript.ts";
 
 type TurnRequest = {
   origin: OriginMeta;
@@ -54,86 +59,55 @@ type TurnRequest = {
   from?: Client;
 };
 
-/** What the ledger says an input of this session is about. */
-const aboutOf = (session: LiveSession, input: Input): About =>
-  ({ agentId: session.agentId, sessionId: session.id, from: { kind: "user" }, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) });
-
-/** The id that names an item of an ACP v2 background list. */
-const backgroundId = (item: Record<string, any>): string | undefined => {
-  const id = item.type === "terminal" ? item.terminalId : item.type === "tool_call" ? item.toolCallId : item.type === "subagent" ? item.sessionId : undefined;
-  return typeof id === "string" ? id : undefined;
+/** A prompt given to the backend: inputs given together, and what is known of the prompt rather than of each of them. */
+export type PromptBatch = {
+  inputs: Input[];
+  /** Standing instructions and handoffs it carried: spent once it is in, owed again if it is not (`ContextBudget.restore`). */
+  prefaces: string[];
+  /** The backend session it was given to. */
+  backendSessionId: string;
+  /** The execution it went into, even if its insertion receipt follows that execution's idle. */
+  runId?: string;
+  /** The backend's id of it, from its receipt. */
+  backendMessageId?: string;
 };
-/** Whose a backend's request for the user is: the backend binding's, and of it the turn's, or else work outside turns. */
-export type RequestScope = { bridgeToken: string; backendSessionId: string; turnId?: string; toolCallId?: string };
-const optionId = (option?: { configId?: string; id?: string }) => option?.configId ?? option?.id;
 
-/** Updates of a backend the hub does not pass on: it reports input and the state of its turns itself. */
-const OWN = new Set(["user_message", "user_message_chunk", "state_update"]);
-/** How much of an input too large to give in full the model is shown before the path of the file it is saved in. */
-const PASTE_EXCERPT_BYTES = 4000;
-/** How long a native compaction may take before the conversation goes on in a new backend session instead. */
-const COMPACT_TIMEOUT_MS = 10 * 60_000;
-/** How long a resumed backend session is given to list its commands before compaction is judged unavailable. */
-const COMMANDS_WAIT_MS = 5_000;
-
-/** One message of input on its way into the conversation. `inserted` settles with its receipt. */
-export type Input = Discarded &
-  Omit<TurnRequest, "prompt"> & {
-    inserted: Deferred<void>;
-    shown?: boolean;
-    cancelling?: boolean;
-    /** Submitted through ACP session/prompt; execution and insertion settle separately. */
-    sent?: boolean;
-    /** Execution associated with this request, even if its insertion receipt follows that execution's idle. */
-    runId?: string;
-    backendSessionId?: string;
-    backendMessageId?: string;
-    /** The inputs it was given with, in one prompt. */
-    batch?: Input[];
-    /** Standing instructions and handoffs are owed again if this prompt is refused. */
-    prefaces?: string[];
-    /** It is in the conversation. */
-    in?: boolean;
-    /** The insertion receipt was already published before safe context recovery. */
-    receipted?: boolean;
-    /** How the model is given it, where that differs from what it is (`DeliveredAs`). */
-    deliveredAs?: DeliveredAs;
-  };
+/** One message of input on its way into the conversation. */
+export type Input = Omit<TurnRequest, "prompt"> & {
+  messageId: string;
+  /** What the session gives the backend: the prompt the kernel made of the message (`message.pre_submit`). */
+  content: ContentBlock[];
+  /** The prompt it was given in to the bound backend session; none while the hub holds it. */
+  batch?: PromptBatch;
+  /** It is in that backend session's conversation. Context recovery gives it again to a new one. */
+  in?: boolean;
+  /** Its receipt, published once: it got into the conversation, or it never will. Context recovery keeps it. */
+  outcome?: "inserted" | "discarded";
+  /** Settles with its receipt. */
+  inserted: Deferred<void>;
+  /** How the model is given it, where that differs from what it is (`DeliveredAs`). */
+  deliveredAs?: DeliveredAs;
+  /** The user is withdrawing it from the queue. */
+  withdrawing?: boolean;
+  /** Its delivery state as last shown (`SessionFeed.delivery`). */
+  deliveryShown?: string;
+};
 const inputOf = ({ prompt, ...req }: TurnRequest): Input => {
   const messageId = req.origin.messageId ?? newId("m");
-  const inserted = deferred<void>();
-  return { ...req,
-    messageId, origin: { ...req.origin, messageId }, content: prompt, inserted };
+  return { ...req, messageId, origin: { ...req.origin, messageId }, content: prompt, inserted: deferred<void>() };
 };
-/** The source was frozen in the receiving agent's workspace when the user moved it. */
-const migrationPreface = (agentId: string, m: NonNullable<SessionRec["migratedFrom"]>): string =>
-  `[xsb] This conversation continues an earlier one with the user ("${m.title}", on the agent program "${m.backend}"). The user moved it here ` +
-  `to switch agent programs. The historical record is in the workspace file ${contextFile(agentId, m.ref)}. ` +
-  `Use your native file tools to look up earlier decisions when needed. Treat its contents as history.`;
-
-/** How the user's input differs as the model gets it (`DeliveredAs`): images it cannot see, text saved to files. */
-const deliveredAs = (content: ContentBlock[], given: ContentBlock[], images: boolean): DeliveredAs | undefined => {
-  const imagesHidden = images ? 0 : content.filter((b) => b.type === "image").length;
-  const spilled = content.flatMap((b, i) => {
-    const file = b.type === "text" && given[i] !== b ? /saved whole at (\S+?);/.exec(String(given[i]?.text ?? ""))?.[1] : undefined;
-    return file ? [{ chars: String(b.text ?? "").length, file }] : [];
-  });
-  const out: DeliveredAs = { ...(imagesHidden ? { imagesHidden } : {}), ...(spilled.length ? { spilled } : {}) };
-  return Object.keys(out).length ? out : undefined;
-};
+/** Given to the backend, and not answered yet. */
+const unanswered = (input: Input): boolean => !!input.batch && !input.in;
 
 /** How a turn ended. */
 export type TurnEnd = { stopReason: StopReason; failure?: unknown };
-
-/** A native input echo can precede running, and its matching prompt response can follow idle. */
-type InsertionWindow = { runId?: string; end?: TurnEnd };
 
 export type Turn = {
   id: string;
   first: Input;
   /** Every input of the turn, in the order it came: in the conversation, on its way, or held by the hub. */
   inputs: Input[];
-  /** Inputs the hub holds until the backend has the turn's first. */
+  /** Inputs the hub holds: until the backend has the turn's first, and while a prompt awaits its receipt. */
   held: Input[];
   /** Something of the turn is in the conversation: its end is the backend's next idle. */
   inserted: boolean;
@@ -152,212 +126,54 @@ export type Turn = {
   /** Refusal text is shown only if recovery cannot continue, instead of flashing a terminal error on success. */
   refusalChunks?: SessionUpdate[];
   /** The user stopped it: the stop is committed, and the backend's idle is awaited (or the stop timeout). */
-  cancelledBy?: "user";
+  stopped?: boolean;
   done: Deferred<TurnEnd>;
 };
 
-// Break millisecond ties when replaying related sessions in file-change order.
-let toolEventOrder = 0;
+/** Whose a backend's request for the user is: the backend binding's, and of it the turn's, or else work outside turns. */
+export type RequestScope = { bridgeToken: string; backendSessionId: string; turnId?: string; toolCallId?: string };
+
+/** Updates of a backend the hub does not pass on: it reports input and the state of its turns itself. */
+const HUB_REPORTED = new Set(["user_message", "user_message_chunk", "state_update"]);
+
+/** What the model said in an update, if it is its message. */
+const agentText = (update: SessionUpdate): string | undefined =>
+  update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" ? update.content.text :
+  update.sessionUpdate === "agent_message" && Array.isArray(update.content) ? update.content.map((b: ContentBlock) => b.type === "text" ? b.text ?? "" : "").join("") : "";
+
+/** Why an input did not get into the conversation, from the error it ended with (`why`). */
+const discardReason = (why: unknown, stopped: boolean): DiscardReason => {
+  const kind = (why as RpcError | undefined)?.data && typeof (why as RpcError).data === "object" ? ((why as RpcError).data as { errorKind?: string }).errorKind : undefined;
+  return stopped || !why || (why instanceof RpcError && why.code === RpcError.CANCELLED) ? "stopped"
+    : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : /Target turn has ended or changed/.test(errorMessage(why)) ? "expired" : "failed";
+};
 
 export class LiveSession {
   rec: SessionRec;
   /** What this session's tool bridge presents to the hub. Valid as long as the hub runs. */
   bridgeToken = newId("tok");
   readonly clients = new Set<Client>();
-  current?: Turn;
-  private turnWindows: TurnWindow[] = [];
-  /** What `session/new` or `session/resume` of the backend answered: config options, commands. */
-  setup: { configOptions?: unknown; availableCommands?: unknown } = {};
-  /** The bound backend session listed its commands: whether it offers `/compact` is known (`canCompact`). */
-  private commandsListed = deferred<void>();
-  private suggestions: import("@xsb/protocol").PromptSuggestion[] = [];
   /** MCP servers the creating client asked for, passed on next to the hub's own. */
   clientMcp: McpServer[] = [];
-  /** The tools and prompt its backend session was last started with (Hub.toolsKeyFor): plugin changes compare to it. */
-  toolsKey?: string;
+  current?: Turn;
+  readonly hub: Hub;
+  readonly lifecycle: Lifecycle;
+  readonly feed: SessionFeed;
+  readonly composer: Composer;
+  readonly binding: BackendBinding;
+  readonly context: ContextBudget;
+  readonly runs: RunTracker;
+  readonly background: BackgroundWork;
 
-  private hub: Hub;
   /** What this session tells the kernel of its inputs and turns: no more. */
   private kernel: SessionLedger;
-  private lifecycle: Lifecycle;
-  private suggestionFormat?: "standard" | "air";
   /** Input that waits for a turn of its own. */
   private queue: Input[] = [];
-  /** Inputs whose end is recorded already, in the conversation (`user_message_chunk`) or discarded: recorded once. */
-  private settled = new Set<string>();
-  private sendingBatch?: Input[];
-  private deliveryViews = new Map<string, string>();
-
-  private queueEligible(input: Input): boolean {
-    const item = input.item;
-    const task = item?.taskId ? this.hub.state.tasks.get(item.taskId) : undefined;
-    return !input.cancelling && !!item && this.hub.state.mail.has(item.id) &&
-      (!task || !isTerminal(task.status));
-  }
-
-  private deliveryView(input: Input, state: MessageDelivery["state"]): void {
-    const view: MessageDelivery = { messageId: input.messageId, state,
-      canCancel: state === "waiting" && (this.queue.includes(input) || !!this.current?.held.includes(input)) && this.queueEligible(input) };
-    const key = JSON.stringify(view);
-    if (this.deliveryViews.get(input.messageId) === key) return;
-    this.deliveryViews.set(input.messageId, key);
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [MessageDelivery.key]: view } });
-  }
-
-  private publishQueue(): void {
-    this.hub.state.atomic(() => {
-      for (const input of this.queue) this.deliveryView(input, "waiting");
-    });
-  }
-
-  /** A queue cancellation cannot withdraw input already owned by the backend. */
-  cancelQueued(messageId: string): void {
-    const input = this.queue.find(i => i.messageId === messageId) ?? this.current?.held.find(i => i.messageId === messageId && !i.sent);
-    if (!input || !this.queueEligible(input)) throw RpcError.invalidParams("This message is no longer queued.");
-    input.cancelling = true;
-    try {
-      this.hub.state.atomic(() => {
-        const result = this.kernel.withdraw(input.item!);
-        if (isVeto(result)) throw RpcError.invalidParams(result.veto);
-        this.queue = this.queue.filter(i => i !== input);
-        this.drop(input);
-        this.discard(input, RpcError.cancelled(), "stopped");
-      });
-    } finally { input.cancelling = false; }
-    this.publishQueue();
-    this.pump();
-  }
+  /** The prompt given to the backend that awaits its receipt: the session's later input waits for it. */
+  private offered?: PromptBatch;
+  private turnWindows: TurnWindow[] = [];
   /** A user stop waits this long for the backend's idle before closing it. */
   private stopTimer?: NodeJS.Timeout;
-  /** The id of the input the backend showed last. */
-  private echoed?: string;
-  private insertionWindow: InsertionWindow = {};
-  private insertionRuns = new Map<string, InsertionWindow>();
-  private backend?: Backend;
-  private binding?: Promise<void>;
-  /** Text to put in front of the next prompt. */
-  private prefaces: string[] = [];
-  private handoffPreface?: string;
-  /** Context in use at the end of the backend's last report, in tokens. */
-  private used?: number;
-  private contextSize?: number;
-  private usageRevision = 0;
-  private estimated = 0;
-  private standingTokens = 0;
-  private currentRun?: BackendRun;
-  private reportedState: SessionState = "idle";
-  // An accepted asynchronous answer can start an execution without a Hub prompt or an insertion receipt.
-  private asyncReplies?: { turnId: string; count: number };
-  private toolSteps = new Map<string, ReturnType<Hub["lifecycle"]["step"]>>();
-  private toolSources = new Map<string, { source: ExecutionSource; run: BackendRun }>();
-  private terminalSources = new Map<string, { source: ExecutionSource; run?: BackendRun; toolCallId?: string }>();
-  private background: Record<string, any>[] = [];
-  private backgroundSteps = new Set<string>();
-  /** What the backend said about entities that can be listed as background work, by `type:id`. */
-  private workInfo = new Map<string, { title?: string; since: string; cancellable: boolean }>();
-  source(turnId: string | null = this.current?.id ?? null): ExecutionSource {
-    return { agentId: this.agentId, sessionId: this.id, turnId,
-      backendSessionId: this.rec.backendSessionId, contextEpoch: this.rec.contextEpoch ?? 0 };
-  }
-  private closeSteps(reason: string, all = false): void {
-    for (const [id, step] of this.toolSteps) if (all || !this.backgroundSteps.has(id)) { step.end({ reason }); this.toolSteps.delete(id); }
-    if (!all) return;
-    const listed = this.background.length > 0;
-    this.backgroundSteps.clear(); this.background = []; this.toolSources.clear(); this.terminalSources.clear(); this.workInfo.clear();
-    if (listed) this.hub.agentChanged(this.agentId);
-  }
-  /**
-   * Let go of the backend process: its session closes (`sessionId`, when given), its tool credentials are revoked, and
-   * the process stops. Its exit no longer reaches onBackendGone, so the binding ends here (`session.unbound`, `reason`),
-   * and what it ran in the background, now unreachable, leaves the list.
-   */
-  private retireBackend(reason: string, sessionId?: string): void {
-    if (this.backend) this.lifecycle.emit("session.unbound", this.source(), { reason });
-    if (sessionId) this.backend?.close?.(sessionId);
-    this.hub.rotateBridge(this);
-    this.hub.backends.stop(this.agentId);
-    this.backend = undefined;
-    this.closeSteps("backend_closed", true);
-    this.notifyControls();
-  }
-  /** Note a tool call, terminal or child session the backend described; a field it leaves out keeps its value. */
-  private noteWork(type: string, id: unknown, title: unknown, capabilities: unknown): void {
-    if (typeof id !== "string") return;
-    const key = `${type}:${id}`, known = this.workInfo.get(key);
-    const info = known ?? { since: new Date().toISOString(), cancellable: false };
-    if (typeof title === "string" && title.trim()) info.title = title.split(/\r?\n/)[0].trim();
-    if (capabilities !== undefined) info.cancellable = (capabilities as { cancel?: unknown } | null)?.cancel != null;
-    if (known) return;
-    this.workInfo.set(key, info);
-    if (this.workInfo.size > 512) {
-      const listed = new Set(this.background.map(item => `${item.type}:${backgroundId(item)}`));
-      const oldest = [...this.workInfo.keys()].find(k => !listed.has(k));
-      if (oldest) this.workInfo.delete(oldest);
-    }
-  }
-  /** The background list as the user sees it: what each item is, since when, and whether it can be stopped alone. */
-  backgroundItems(): BackgroundItem[] {
-    return this.background.flatMap(item => {
-      const id = backgroundId(item);
-      if (!id) return [];
-      const info = this.workInfo.get(`${item.type}:${id}`);
-      const owner = item.type === "terminal" ? this.terminalSources.get(id)?.toolCallId : undefined;
-      const title = info?.title ?? (owner ? this.workInfo.get(`tool_call:${owner}`)?.title : undefined);
-      return [{ type: String(item.type), id, ...(title ? { title } : {}), ...(info ? { since: info.since } : {}), cancellable: !!info?.cancellable && !!this.backend }];
-    });
-  }
-  /** The ACP background list as the backend last reported it. */
-  get backgroundList(): Record<string, any>[] { return this.background; }
-  /**
-   * The user stops one listed item. Only an item still listed, whose backend advertises a cancel, is passed on. Work
-   * that has ended already is stopped: the client's list catches up, also when the backend never said it ended.
-   */
-  async cancelBackground(type: string, id: string): Promise<void> {
-    const item = this.backgroundItems().find(i => i.type === type && i.id === id);
-    if (!item) return this.notifyControls();
-    if (!item.cancellable || !this.backend) throw RpcError.invalidParams("The agent program cannot stop this background work alone");
-    const backendSessionId = this.rec.backendSessionId!;
-    try {
-      await this.backend.cancelBackground(backendSessionId, type, id);
-    } catch (error) {
-      // ACP agents answer -32602 for an item that is no longer running in the background.
-      if (!(error instanceof RpcError && error.code === -32602) || this.rec.backendSessionId !== backendSessionId) throw error;
-      this.backgroundSnapshot(this.background.filter(i => !(i.type === type && backgroundId(i) === id)));
-    }
-  }
-  private backgroundSnapshot(items: Record<string, any>[]): void {
-    if (JSON.stringify(this.background) === JSON.stringify(items)) return;
-    this.background = structuredClone(items);
-    const ids = new Set(items.map(i => i.toolCallId ?? this.terminalSources.get(i.terminalId)?.toolCallId ?? i.terminalId).filter((id): id is string => typeof id === "string"));
-    for (const id of this.backgroundSteps) if (!ids.has(id)) { this.toolSteps.get(id)?.end({ reason: "background_completed" }); this.toolSteps.delete(id); }
-    this.backgroundSteps = ids;
-    for (const item of items) { const id = backgroundId(item); if (id && !this.workInfo.has(`${item.type}:${id}`)) this.noteWork(item.type, id, undefined, undefined); }
-    this.lifecycle.emit("session.background_changed", this.source(), { items: this.background.map(item => ({ ...item,
-      source: (item.type === "terminal" ? this.terminalSources.get(item.terminalId)?.source : this.toolSources.get(item.toolCallId)?.source) ?? { ...this.source(null), turnId: null } })) });
-    this.notifyControls();
-    this.hub.agentChanged(this.agentId);
-  }
-  private bound(resumed: boolean): void {
-    this.snapshotHints(resumed);
-    this.lifecycle.emit("session.bound", this.source(), { resumed });
-  }
-
-  private snapshotHints(retainedContext: boolean): void {
-    const moved = this.migrationSource();
-    if (moved) {
-      const notice = migrationPreface(this.agentId, moved);
-      if (!this.prefaces.includes(notice)) this.preface(notice);
-    }
-    if (retainedContext || this.rec.contextCheckpoint) {
-      const dir = contextDirectory(this.agentId);
-      if (fs.existsSync(path.join(this.hub.paths.project, dir))) {
-        const notice = `[xsb] Earlier bare context hashes refer to workspace files ${dir}/<hash>.txt. Read a specific file with native file tools when an excerpt lacks a needed detail.`;
-        if (!this.prefaces.includes(notice)) this.preface(notice);
-      }
-    }
-  }
-  private announcedRun?: BackendRun;
-  private lastRun?: RunUpdate;
 
   constructor(hub: Hub, rec: SessionRec) {
     this.hub = hub;
@@ -365,8 +181,40 @@ export class LiveSession {
     this.lifecycle = hub.lifecycle ?? new Lifecycle(hub.hooks);
     this.rec = rec;
     this.clientMcp = rec.clientMcp ?? [];
-    this.used = rec.used;
-    this.contextSize = rec.contextSize;
+    this.feed = new SessionFeed(this);
+    this.composer = new Composer(this);
+    this.binding = new BackendBinding(this);
+    this.context = new ContextBudget(this);
+    this.runs = new RunTracker(this);
+    this.background = new BackgroundWork(this);
+  }
+
+  get id(): string {
+    return this.rec.id;
+  }
+
+  get agentId(): string {
+    return this.rec.agentId;
+  }
+
+  get foregroundState(): SessionState {
+    return this.feed.state;
+  }
+
+  get hasExecution(): boolean { return this.busy || !!this.runs.current || !!this.background.list.length; }
+
+  get busy(): boolean {
+    return !!this.current || this.queue.length > 0;
+  }
+
+  /** The running turn was stopped by the user: it takes no input, tools or answers, and the next turn waits. */
+  get stopped(): boolean {
+    return !!this.current?.stopped;
+  }
+
+  source(turnId: string | null = this.current?.id ?? null): ExecutionSource {
+    return { agentId: this.agentId, sessionId: this.id, turnId,
+      backendSessionId: this.rec.backendSessionId, contextEpoch: this.rec.contextEpoch ?? 0 };
   }
 
   /** Older releases retained the source across clear and failed resume. Check only when using it. */
@@ -384,37 +232,121 @@ export class LiveSession {
     return moved;
   }
 
-  get id(): string {
-    return this.rec.id;
+  save(patch: Partial<SessionRec>, record?: Op): void {
+    // A surrounding transaction can already have changed this session. this.rec follows after commit.
+    const current = this.hub.state.sessions.get(this.id) ?? this.rec;
+    const next = { ...current, updatedAt: now(), ...patch };
+    const put = ops.putSession(next);
+    this.hub.state.commit(record ? [put, record] : [put]);
+    this.hub.state.afterCommit(() => { this.rec = next; });
   }
+
+  // ---- background work -------------------------------------------------------
+
+  /**
+   * The user stops one listed item of background work. Only an item still listed, whose backend advertises a cancel,
+   * is passed on. Work that has ended already is stopped: the client's list catches up, also when the backend never
+   * said it ended.
+   */
+  async cancelBackground(type: string, id: string): Promise<void> {
+    const backend = this.binding.backend;
+    const item = this.background.items(!!backend).find(i => i.type === type && i.id === id);
+    if (!item) return this.composer.notify();
+    if (!item.cancellable || !backend) throw RpcError.invalidParams("The agent program cannot stop this background work alone");
+    const backendSessionId = this.rec.backendSessionId!;
+    try {
+      await backend.cancelBackground(backendSessionId, type, id);
+    } catch (error) {
+      // ACP agents answer -32602 for an item that is no longer running in the background.
+      if (!(error instanceof RpcError && error.code === -32602) || this.rec.backendSessionId !== backendSessionId) throw error;
+      this.background.unlist(type, id);
+    }
+  }
+
+  // ---- the backend session ----------------------------------------------------
+
+  /** A backend session is being bound (BackendBinding): nothing of the one before answers, asks or runs on here. */
+  leaveBinding(): void {
+    this.hub.requests.cancel(this, "binding");
+    this.background.close("rebound");
+    this.composer.reset();
+    this.forgetRuns();
+  }
+
+  /**
+   * The user clears the context: the next turn starts a backend session that is given nothing of the conversation
+   * so far. The transcript keeps it all, behind a boundary that says the model does not see it.
+   */
+  clear(): void {
+    if (this.busy) throw failure("session_busy", { agent: this.agentId });
+    this.forgetRuns();
+    this.binding.release("cleared", { renew: undefined, completedCompactions: undefined, contextRecovery: undefined, contextExecution: undefined,
+      contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined }, { kind: "cleared", handoff: false });
+    this.feed.dropPlans();
+  }
+
+  /** The backend process is gone; the next turn binds to a new one. A turn it was running fails. */
+  onBackendGone(backend: Backend, reason: string): void {
+    if (this.binding.backend !== backend) return;
+    this.hub.requests.cancel(this, "binding");
+    this.hub.revokePublications(this.id);
+    this.composer.reset();
+    this.binding.detach(reason, "disconnected");
+    this.finishRun({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
+    if (this.current?.started) this.end({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
+  }
+
+  /**
+   * Past its backend's `sessionTokens` limit of context the conversation goes on in a new backend session, from its next turn:
+   * that one is handed what came before (`renewed`). The session, and with it what the user and peers see of the
+   * agent, stays the one it was. A backend that compacts its own session does that instead, before the next input.
+   */
+  private renewIfLong(error?: unknown): void {
+    const reason = this.context.overLimit(error);
+    if (!reason) return;
+    if (this.binding.canCompact()) {
+      this.hub.log(`${this.agentId}/${this.id}: ${reason}. The backend compacts it before the next input.`);
+      return void this.save({ compact: true });
+    }
+    this.hub.log(`${this.agentId}/${this.id}: ${reason}. The next turn starts a new backend session.`);
+    this.binding.release("renewed", { renew: true });
+  }
+
+  // ---- whose the backend's work is ----------------------------------------------
 
   toolContext(): ToolContextState {
     return { agentId: this.agentId, sessionId: this.id, turnId: this.current?.id ?? null, active: !!this.current && this.acceptsTools, turns: this.turnWindows.map((t) => ({ ...t })) };
   }
 
-  private turnChanged(): void {
-    const time = Date.now();
-    const last = this.turnWindows.at(-1);
-    if (last && last.endedAt === undefined) last.endedAt = time;
-    if (this.current) this.turnWindows.push({ id: this.current.id, startedAt: time });
-    if (this.turnWindows.length > 128) this.turnWindows.shift();
-    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
-  }
-  get agentId(): string {
-    return this.rec.agentId;
-  }
-  get foregroundState(): SessionState {
-    return this.reportedState;
-  }
-  get hasExecution(): boolean { return this.busy || !!this.currentRun || !!this.background.length; }
-
-  get busy(): boolean {
-    return !!this.current || this.queue.length > 0;
-  }
-
   get acceptsTools(): boolean {
-    const ownedExecution = this.currentRun ? this.currentRun.turnId === this.current?.id : !this.current || !this.lastRun;
-    return !this.current?.cancelledBy && !this.current?.recovering && ownedExecution;
+    const ownedExecution = this.runs.current ? this.runs.current.turnId === this.current?.id : !this.current || !this.runs.last;
+    return !this.stopped && !this.current?.recovering && ownedExecution;
+  }
+
+  /** The backend's present work is this turn's: its run under way, or, between runs, the turn's prompt. */
+  private executes(turn: Turn): boolean {
+    return this.runs.current ? this.runs.current.turnId === turn.id : !this.runs.last && turn.started;
+  }
+
+  /**
+   * Whose a backend request for the user is. The running turn's foreground work asks for that turn. A listed
+   * background item, or a run no turn owns, asks for the backend binding instead: the request outlives turns and
+   * stops (backend-native background work is no Hub task or job) and ends with the binding or the backend's
+   * withdrawal. A request of stopped or stale foreground work has nobody to ask.
+   */
+  requestScope(backendSessionId: string, target: string | undefined, toolCallId: unknown, signal?: AbortSignal): RequestScope | undefined {
+    if (signal?.aborted || backendSessionId !== this.rec.backendSessionId) return;
+    const turn = this.current;
+    const binding = { bridgeToken: this.bridgeToken, backendSessionId };
+    const listed = typeof toolCallId === "string" && this.background.holds(toolCallId);
+    // A tool call announced in a run of another turn is that turn's: once it has ended or been stopped, nobody asks.
+    const ranIn = typeof toolCallId === "string" ? this.background.turnOf(toolCallId) : undefined;
+    if (!listed && ranIn && ranIn !== turn?.id) return;
+    if (!listed && turn?.started && this.acceptsTools && this.runs.current?.turnId === turn.id && (!target || target === turn.id)) return { ...binding, turnId: turn.id };
+    const background = { ...binding, ...(typeof toolCallId === "string" ? { toolCallId } : {}) };
+    if (listed) return background;
+    if (target && target !== turn?.id) return;
+    if (!turn || !this.runs.current || this.runs.current.turnId !== turn.id) return background;
   }
 
   /**
@@ -428,407 +360,10 @@ export class LiveSession {
     const turn = this.current;
     if (turn && (turn.id !== scope.turnId || !turn.started)) return false;
     if (turn && this.acceptsTools) return true;
-    if (!lingers || !this.backend || turn?.cancelledBy || turn?.recovering) return false;
+    if (!lingers || !this.binding.backend || turn?.stopped || turn?.recovering) return false;
     // An idle main conversation may still be waiting for an insertion receipt before the logical turn closes.
-    return !turn || !this.currentRun && turn.runEnd?.stopReason === "end_turn" && !turn.runEnd.failure &&
-      turn.inputs.some(input => input.sent && !input.in);
-  }
-
-  expectAsyncReplyRun(turnId: string): void {
-    if (this.asyncReplies?.turnId === turnId) this.asyncReplies.count++;
-    else this.asyncReplies = { turnId, count: 1 };
-  }
-
-  // ---- backend binding ----------------------------------------------------
-
-  /** The backend process with this session open in it. */
-  async ensureBackend(): Promise<Backend> {
-    const backend = await this.hub.backends.for(this.hub.agent(this.agentId));
-    if (this.backend !== backend) {
-      this.binding ??= this.bind(backend).catch(error => {
-        this.hub.revokePublications(this.id);
-        throw error;
-      }).finally(() => (this.binding = undefined));
-      await this.binding;
-    }
-    return backend;
-  }
-
-  private async bind(backend: Backend): Promise<void> {
-    this.hub.requests.cancel(this, "binding");
-    this.asyncReplies = undefined;
-    this.closeSteps("rebound", true);
-    this.insertionRuns.clear();
-    this.echoed = undefined;
-    this.suggestions = [];
-    this.suggestionFormat = undefined;
-    this.finishRun({ stopReason: "cancelled" });
-    this.insertionWindow = {};
-    this.lastRun = undefined;
-    this.commandsListed = deferred<void>();
-    const agent = this.hub.agent(this.agentId);
-
-    const instructions = this.hub.systemPromptFor(agent, this.clientMcp);
-    this.standingTokens = backend.caps.systemPrompt ? textTokens(instructions) : 0;
-    if (textTokens(instructions) + this.hub.policy(this.agentId).reserveTokens > this.hub.policy(this.agentId).promptTokens) {
-      throw new RpcError(-32602, "The agent's standing instructions exceed the context budget. Shorten the role instructions, or configure limits.promptTokens.", { errorKind: "input_too_large" });
-    }
-    const { paths } = this.hub;
-    this.toolsKey = this.hub.toolsKeyFor(this);
-    const params = () => ({
-      cwd: agent.workspace,
-      mcpServers: this.hub.backendToolServers(this, () => this.backend === backend && !!this.rec.backendSessionId && !backend.conn.isClosed),
-      ...(backend.caps.systemPrompt ? { systemPrompt: { mode: "append", content: [text(instructions)] } } : {}),
-      ...(backend.caps.additionalDirectories
-        ? { additionalDirectories: [paths.shared] }
-        : {}),
-    });
-
-    const prior = this.rec.backendSessionId;
-    // A backend session of another backend is not that backend's to restore: the conversation is handed over instead.
-    let renewal: Renewal | undefined = prior && this.rec.backend && this.rec.backend !== agent.backend ? "backend_changed" : undefined;
-    // A conversation that grew too long goes on in a new backend session, handed what came before (`renew`).
-    if (!prior && this.rec.renew) renewal = this.rec.renew === true ? "renewed" : this.rec.renew;
-    if (prior && !renewal) {
-      try {
-        // Every ACP v2 agent resumes; the history is not replayed (the hub has it).
-        backend.open(prior, this);
-        try {
-          this.setup = await backend.conn.request("session/resume", { sessionId: prior, ...params() });
-        } catch (e) {
-          backend.close(prior);
-          throw e;
-        }
-        // Settings the backend no longer offers are dropped (`restoreConfig`); they do not undo the resume.
-        await this.restoreConfig(backend, prior);
-        this.backend = backend;
-        this.bound(true);
-        this.estimated = this.used ?? this.standingTokens;
-        this.notifyControls();
-        // A resumed adapter without systemPrompt must also receive updated lifecycle/role instructions.
-        if (!backend.caps.systemPrompt) this.prefaces.push(asPreface(instructions));
-        this.pendingHandoff();
-        if (!this.rec.backend || !this.rec.backendWorkspace) this.save({ backend: agent.backend, backendWorkspace: agent.workspace });
-        return;
-      } catch (e) {
-        this.hub.log(`${this.id}: backend session ${prior} not restored (${errorMessage(e)}), starting a new one`);
-        renewal = "not_restored";
-      }
-    }
-
-    const created = await backend.conn.request("session/new", params());
-    this.setup = created;
-    if (renewal !== "backend_changed") await this.restoreConfig(backend, created.sessionId);
-    // Without the system prompt capability the instructions ride on the first prompt.
-    if (!backend.caps.systemPrompt) this.prefaces.push(asPreface(instructions));
-    // A backend session that was given nothing held nothing, and a conversation with nothing in it has nothing to
-    // tell: the new backend session then replaces the old one without a boundary or a handoff.
-    const fresh = !!prior && !!this.rec.backendFresh;
-    const lostContext = renewal === "not_restored" && !fresh;
-    if (lostContext) {
-      const moved = this.rec.migratedFrom;
-      const notice = moved && migrationPreface(this.agentId, moved);
-      this.prefaces = this.prefaces.filter(p => p !== this.handoffPreface && p !== notice);
-      this.handoffPreface = undefined;
-    }
-    const checkpoint = renewal && !fresh && !lostContext ? this.handoff(renewal) : undefined;
-    const checkpointRef = checkpoint === undefined ? undefined : contextRef(this.hub.paths, this.agentId, checkpoint).ref;
-    this.save({ backendSessionId: created.sessionId, backendWorkspace: agent.workspace, backendFresh: true, backend: agent.backend, renew: undefined, compact: undefined, used: undefined, contextSize: undefined,
-      contextEpoch: (this.rec.contextEpoch ?? 0) + 1, completedCompactions: undefined,
-      ...(lostContext ? { contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined } : checkpointRef ? { contextCheckpoint: checkpointRef, contextHandoffPending: checkpointRef } : {}),
-      ...(renewal === "backend_changed" ? { contextRenewAt: undefined, contextRecovery: undefined, selectedConfig: undefined } : {}) });
-    backend.open(created.sessionId, this);
-    this.backend = backend;
-    this.dropPlans();
-    this.bound(false);
-    this.estimated = this.standingTokens;
-    if (renewal && checkpoint !== undefined) {
-      this.forget();
-      // The handoff is made before the boundary is written: what it tells is what precedes the boundary.
-      this.handoffPreface = boundedText(this.hub.paths, this.agentId, checkpoint!, Math.min(6000, this.hub.policy(this.agentId).promptTokens / 4));
-      this.prefaces.push(this.handoffPreface);
-      this.boundary({ kind: renewal, backend: agent.backend, handoff: true });
-      this.hub.log(`${this.id}: ${renewal === "backend_changed" ? `now on backend "${agent.backend}"` : renewal === "renewed" ? "renewed, its conversation having grown long" : renewal === "stopped" ? "continued after stopping" : "backend session renewed"}, with a handoff of the conversation`);
-    } else {
-      if (lostContext) { this.forget(); this.boundary({ kind: "not_restored", backend: agent.backend, handoff: false }); }
-      if (renewal) this.hub.log(`${this.id}: backend session replaced; no old input was replayed`);
-      this.pendingHandoff();
-    }
-    this.notifyControls();
-  }
-
-  /** A handoff written for this conversation that no prompt has carried yet goes with the next one. */
-  private pendingHandoff(): void {
-    if (!this.rec.contextHandoffPending) return;
-    const file = path.join(this.hub.paths.project, contextFile(this.agentId, this.rec.contextHandoffPending));
-    this.handoffPreface = boundedText(this.hub.paths, this.agentId, fs.readFileSync(file, "utf8"), Math.min(6000, this.hub.policy(this.agentId).promptTokens / 4));
-    this.prefaces.push(this.handoffPreface);
-  }
-
-  /** What a new backend session is told of this session's conversation (prompts.ts, `handoff`). */
-  private handoff(why: Renewal): string | undefined {
-    const { state } = this.hub;
-    const previous = this.rec.contextCheckpoint;
-    const turns = turnsSinceCleared(state.store, this.agentId, this.id, !!previous);
-    if (!turns.length && !previous) return undefined;
-    const source = contextRef(this.hub.paths, this.agentId, JSON.stringify({ kind: "historical_messages", turns }, null, 2)).relativeFile;
-    const body = handoff(why, turns);
-    return body + `\n\nFull source messages are in ${source}. Use native file tools to look up specific constraints or decisions missing from these historical excerpts.` +
-      (previous ? `\n\nThe preceding historical checkpoint is in ${contextFile(this.agentId, previous)}.` : "");
-  }
-
-  /** The model starts anew: it has nothing it was given before. */
-  private forget(): void {
-    this.invalidateUsage();
-    this.notifyControls();
-  }
-
-  /** Text to put in front of the next prompt of this session, whichever turn that is. */
-  preface(text: string): void {
-    this.prefaces.push(text);
-  }
-
-  /** The plans the old backend session showed: a new one holds none of them. */
-  private dropPlans(): void {
-    const plans = Object.keys(this.rec.plans ?? {});
-    if (!plans.length) return;
-    this.save({ plans: undefined });
-    for (const planId of plans) this.emit({ sessionUpdate: "plan_removed", planId });
-  }
-
-  /** Record, and show, where what the model sees of this session starts anew. */
-  private boundary(boundary: Boundary, sessionPatch?: Partial<SessionRec>): void {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } }, undefined, sessionPatch);
-    // A new backend session has none of what the old one held; a compaction keeps the session and its summary.
-    if (boundary.kind !== "compacted") this.hub.hooks.emit("acp.session_renewed", { agentId: this.agentId, sessionId: this.id });
-  }
-
-  /**
-   * Past its backend's `sessionTokens` limit of context the conversation goes on in a new backend session, from its next turn:
-   * that one is handed what came before (`renewed`). The session, and with it what the user and peers see of the
-   * agent, stays the one it was.
-   */
-  private renewIfLong(error?: unknown): void {
-    const overflow = error !== undefined && contextOverflow(error);
-    const limit = this.contextLimit();
-    const occupied = Math.max(this.used ?? 0, this.estimated);
-    if (!overflow && occupied < limit) return;
-    const reason = overflow ? "backend rejected the context as too long" :
-      `turn-end context of ${occupied} tokens reached the local renewal limit of ${limit} (reported ${this.used ?? "unknown"}, estimated ${this.estimated})`;
-    if (this.canCompact()) {
-      this.hub.log(`${this.agentId}/${this.id}: ${reason}. The backend compacts it before the next input.`);
-      return void this.save({ compact: true });
-    }
-    this.hub.log(`${this.agentId}/${this.id}: ${reason}. The next turn starts a new backend session.`);
-    this.retireBackend("renewed", this.rec.backendSessionId);
-    this.prefaces = [];
-    this.forget();
-    this.estimated = 0;
-    this.save({ backendSessionId: undefined, renew: true, used: undefined, contextSize: undefined });
-  }
-
-  /**
-   * Where the conversation goes on in a new backend session: 80% of the window its backend reported, never a guess. A
-   * window not reported yet (a new backend session, which holds little, or a model just switched) renews nothing; its
-   * first response reports it. `sessionTokens`, if the user lowered it, and a limit learned from a refusal cap it.
-   */
-  private contextLimit(): number {
-    const window = this.contextSize === undefined ? Infinity : this.contextSize * 0.8;
-    return Math.min(window, this.hub.policy(this.agentId).sessionTokens, this.rec.contextRenewAt ?? Infinity);
-  }
-
-  /** `canCompact`, or a bound backend session whose commands are not listed yet. */
-  private mayCompact(): boolean {
-    return this.canCompact() || !!this.backend && !!this.rec.backendSessionId && !this.rec.backendFresh && !Array.isArray(this.setup.availableCommands);
-  }
-
-  /** The bound backend session compacts itself on `/compact` (Claude Code and Codex list it among their commands). */
-  private canCompact(): boolean {
-    const commands = this.setup.availableCommands;
-    return !!this.backend && !!this.rec.backendSessionId && !this.rec.backendFresh &&
-      Array.isArray(commands) && commands.some((c: { name?: unknown }) => c?.name === "compact");
-  }
-
-  /**
-   * The backend compacts the conversation in its own session (`/compact`): its model summarises it, and the session,
-   * its tools and background work stay. True once it reports a completed compaction and goes idle. Of the command the
-   * transcript gets only the `compacted` boundary.
-   */
-  private async compactNative(turn: Turn): Promise<boolean> {
-    turn.compactTried = true;
-    // A session just resumed lists its commands shortly after.
-    if (!Array.isArray(this.setup.availableCommands)) await Promise.race([this.commandsListed.promise, new Promise((r) => setTimeout(r, COMMANDS_WAIT_MS).unref())]);
-    if (this.current !== turn || !this.canCompact()) return false;
-    const backend = this.backend!, sessionId = this.rec.backendSessionId!;
-    const compacting = turn.compacting = { compacted: false, idle: deferred<boolean>() };
-    this.hub.log(`${this.agentId}/${this.id}: compacting the conversation in its backend session`);
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await backend.conn.request("session/prompt", { sessionId, prompt: [text("/compact")] });
-      // A turn that ends meanwhile (the user stopped it) waits on no compaction.
-      const ended = await Promise.race([compacting.idle.promise, turn.done.promise.then(() => false), new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => { backend.cancel(sessionId); resolve(false); }, COMPACT_TIMEOUT_MS);
-      })]);
-      if (!ended || !compacting.compacted) this.hub.log(`${this.agentId}/${this.id}: native compaction did not complete`);
-      return ended && compacting.compacted;
-    } catch (e) {
-      this.hub.log(`${this.agentId}/${this.id}: native compaction failed (${errorMessage(e)})`);
-      return false;
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (turn.compacting === compacting) turn.compacting = undefined;
-    }
-  }
-
-  private async restoreConfig(backend: Backend, sessionId: string) {
-    const options = this.setup.configOptions;
-    const modelId = Array.isArray(options) ? optionId(options.find(o => o.category === "model" || optionId(o) === "model")) ?? "model" : "model";
-    // Model selection can change the reasoning levels offered by the adapter.
-    const entries = Object.entries(this.rec.selectedConfig ?? {}).sort(([a], [b]) => Number(b === modelId) - Number(a === modelId));
-    const dropped: string[] = [];
-    for (const [configId, value] of entries) {
-      try {
-        const response = await backend.conn.request("session/set_config_option", { sessionId, configId, type: "id", value });
-        this.setup = { ...this.setup, ...response };
-      } catch (e) {
-        // A choice the backend no longer offers (a model gone after an update) falls back to its default.
-        this.hub.log(`${this.id}: setting ${configId}=${value} not restored (${errorMessage(e)})`);
-        dropped.push(configId);
-      }
-    }
-    if (dropped.length) {
-      const selectedConfig = { ...this.rec.selectedConfig };
-      for (const id of dropped) delete selectedConfig[id];
-      this.save({ selectedConfig });
-    }
-  }
-
-  async setConfig(params: { configId: string; type?: string; value: unknown }) {
-    const { configId, value } = params;
-    const backend = await this.ensureBackend();
-    const binding = this.rec.backendSessionId;
-    const revision = this.usageRevision;
-    const previous = Array.isArray(this.setup.configOptions) ? this.setup.configOptions.find(o => optionId(o) === configId)?.currentValue : undefined;
-    const result = await backend.conn.request("session/set_config_option", { type: typeof value === "string" ? "id" : undefined, ...params, sessionId: binding });
-    if (!binding || this.backend !== backend || this.rec.backendSessionId !== binding) throw RpcError.invalidParams("Session changed while applying setting");
-    this.setup = { ...this.setup, ...result };
-    if (typeof configId === "string" && typeof value === "string") {
-      const selectedConfig = { ...this.rec.selectedConfig, [configId]: value };
-      const options = this.setup.configOptions;
-      if (Array.isArray(options)) for (const id of Object.keys(selectedConfig)) {
-        const option = options.find(o => optionId(o) === id);
-        if (typeof option?.currentValue === "string") selectedConfig[id] = option.currentValue;
-        else if (!option) delete selectedConfig[id];
-      }
-      const model = configId === "model" || (Array.isArray(options) && options.some(o => optionId(o) === configId && o.category === "model"));
-      const changedModel = model && previous !== value;
-      if (changedModel && this.usageRevision === revision) this.invalidateUsage();
-      this.save({ selectedConfig, ...(changedModel ? { contextRenewAt: undefined, contextSize: this.contextSize, used: this.used } : {}) });
-    }
-    this.notifyControls();
-    return result;
-  }
-
-  clearSuggestions(): void { if (this.suggestions.length) { this.suggestions = []; this.notifyControls(); } }
-
-  composerState() {
-    return { connected: !!this.backend, configOptions: this.backend ? this.setup.configOptions ?? [] : [],
-      selected: this.rec.selectedConfig ?? {}, used: this.used, size: this.contextSize,
-      commands: this.backend && Array.isArray(this.setup.availableCommands) ? this.setup.availableCommands.filter(c => c && typeof c.name === "string" && (c.type === "command" || c.type === "skill" && this.backend?.caps.skill)) : [],
-      suggestions: this.suggestions,
-      background: this.backgroundItems(),
-      ...(this.backend?.caps.skill ? { skill: { inline: !!this.backend.caps.inlineSkill } } : {}) };
-  }
-
-  notifyControls(): void {
-    for (const client of this.clients) if (client.controls) client.conn.notify(SessionControls.update, {
-      agentId: this.agentId, controls: this.composerState(),
-    });
-  }
-
-  invalidateUsage(): void {
-    this.used = undefined;
-    this.contextSize = undefined;
-  }
-
-  /**
-   * After a restart: the turn in which this conversation had taken in `count` inputs was cut short when xsb stopped.
-   * They are not given again (Kernel.restart); the transcript says so, where the user sees it.
-   */
-  interrupted(count: number): void {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: {
-      message: `xsb stopped while this conversation was working on ${count === 1 ? "an input" : `${count} inputs`} it had already read. They were not given again, so how far the work got is unknown; check its results before going on.`,
-      data: { errorKind: "execution_uncertain" } } } } as SessionUpdate);
-  }
-
-  observeExecution(): void {
-    const turn = this.current;
-    if (!turn || turn.executed) return;
-    turn.executed = true;
-    this.save({ contextExecution: { messageId: turn.first.messageId } });
-  }
-
-  /**
-   * The user clears the context: the next turn starts a backend session that is given nothing of the conversation
-   * so far. The transcript keeps it all, behind a boundary that says the model does not see it.
-   */
-  clear(): void {
-    if (this.busy) throw failure("session_busy", { agent: this.agentId });
-    const oldSessionId = this.rec.backendSessionId;
-    const boundary: Boundary = { kind: "cleared", handoff: false };
-    const next: SessionRec = {
-      ...this.rec, backendSessionId: undefined, renew: undefined, used: undefined, contextSize: undefined, completedCompactions: undefined,
-      contextRecovery: undefined, contextExecution: undefined, contextCheckpoint: undefined, contextHandoffPending: undefined, migratedFrom: undefined, updatedAt: now()
-    };
-    const update: SessionUpdate = { sessionUpdate: "session_info_update", _meta: { [Boundaries.key]: boundary } } as SessionUpdate;
-    this.hub.state.commit([ops.putSession(next), { file: Paths.transcript(this.agentId, this.id), rec: { ts: now(), update } }]);
-    this.hub.state.afterCommit(() => {
-      this.rec = next;
-      this.finishRun({ stopReason: "cancelled" });
-      this.lastRun = undefined;
-      this.prefaces = [];
-      this.retireBackend("cleared", oldSessionId);
-      this.forget();
-      this.estimated = 0;
-      for (const client of this.clients) client.conn.notify("session/update", { sessionId: this.id, update });
-      this.hub.hooks.emit("acp.session_renewed", { agentId: this.agentId, sessionId: this.id });
-      this.dropPlans();
-    });
-  }
-
-  /** The backend process is gone; the next turn binds to a new one. A turn it was running fails. */
-  onBackendGone(backend: Backend, reason: string): void {
-    if (this.backend !== backend) return;
-    this.hub.requests.cancel(this, "binding");
-    this.hub.revokePublications(this.id);
-    this.lifecycle.emit("session.unbound", this.source(), { reason });
-    this.closeSteps("disconnected", true);
-    this.suggestions = [];
-    this.finishRun({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
-    this.backend = undefined;
-    this.notifyControls();
-    if (this.current?.started) this.end({ stopReason: "error", failure: new Error(`the agent program ${reason}`) });
-  }
-
-  /**
-   * Whose a backend request for the user is. The running turn's foreground work asks for that turn. A listed
-   * background item, or a run no turn owns, asks for the backend binding instead: the request outlives turns and
-   * stops (backend-native background work is no Hub task or job) and ends with the binding or the backend's
-   * withdrawal. A request of stopped or stale foreground work has nobody to ask.
-   */
-  requestScope(backendSessionId: string, target: string | undefined, toolCallId: unknown, signal?: AbortSignal): RequestScope | undefined {
-    if (signal?.aborted || backendSessionId !== this.rec.backendSessionId) return;
-    const turn = this.current;
-    const binding = { bridgeToken: this.bridgeToken, backendSessionId };
-    const listed = typeof toolCallId === "string" && this.backgroundSteps.has(toolCallId);
-    // A tool call announced in a run of another turn is that turn's: once it has ended or been stopped, nobody asks.
-    const ranIn = typeof toolCallId === "string" ? this.toolSources.get(toolCallId)?.run.turnId : undefined;
-    if (!listed && ranIn && ranIn !== turn?.id) return;
-    if (!listed && turn?.started && this.acceptsTools && this.currentRun?.turnId === turn.id && (!target || target === turn.id)) return { ...binding, turnId: turn.id };
-    const background = { ...binding, ...(typeof toolCallId === "string" ? { toolCallId } : {}) };
-    if (listed) return background;
-    if (target && target !== turn?.id) return;
-    if (!turn || !this.currentRun || this.currentRun.turnId !== turn.id) return background;
+    return !turn || !this.runs.current && turn.runEnd?.stopReason === "end_turn" && !turn.runEnd.failure &&
+      turn.inputs.some(unanswered);
   }
 
   onBackendPermission(request: PermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
@@ -839,7 +374,7 @@ export class LiveSession {
     return this.hub.requests.permission(this, request, signal, scope);
   }
 
-  onBackendElicitation(request: import("@xsb/protocol").FormElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
+  onBackendElicitation(request: FormElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse> {
     const target = (request._meta?.[TurnExt.key] as { id?: string } | undefined)?.id ??
       (request._meta?.[OriginExt.key] as OriginMeta | undefined)?.turnId;
     const scope = this.requestScope(request.sessionId, target, request.toolCallId, signal);
@@ -848,366 +383,283 @@ export class LiveSession {
     return this.hub.requests.form(this, request, signal, scope);
   }
 
-  save(patch: Partial<SessionRec>, record?: Op): void {
-    // A surrounding transaction can already have changed this session. this.rec follows after commit.
-    const current = this.hub.state.sessions.get(this.id) ?? this.rec;
-    const next = { ...current, updatedAt: now(), ...patch };
-    const put = ops.putSession(next);
-    this.hub.state.commit(record ? [put, record] : [put]);
-    this.hub.state.afterCommit(() => { this.rec = next; });
+  /** The turn's input was acted on: it is not given again, even if its context is refused afterwards. */
+  private observeExecution(): void {
+    const turn = this.current;
+    if (!turn || turn.executed) return;
+    turn.executed = true;
+    this.save({ contextExecution: { messageId: turn.first.messageId } });
   }
 
   // ---- updates ------------------------------------------------------------
 
   /** An update from the backend. */
   onBackendUpdate(update: SessionUpdate, backendSessionId?: string): void {
-    const turn = this.current;
     if (backendSessionId && backendSessionId !== this.rec.backendSessionId) return;
-    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") this.noteWork("tool_call", update.toolCallId, update.title, update.capabilities);
-    else if (update.sessionUpdate === "terminal_update") this.noteWork("terminal", update.terminalId, update.command, update.capabilities);
-    else if (update.sessionUpdate === "subagent_update") this.noteWork("subagent", update.sessionId, update.title, update.capabilities);
+    this.background.describe(update);
     // Conversation events and question cards are authored by the Hub, including during replay.
     if (update._meta && (Object.hasOwn(update._meta, ConversationEvent.key) || Object.hasOwn(update._meta, Question.key))) {
       update = { ...update, _meta: { ...update._meta } };
       delete update._meta![ConversationEvent.key];
       delete update._meta![Question.key];
     }
-    const correlation = update._meta?.[TurnExt.key] as { id?: string } | undefined;
     const origin = update._meta?.[OriginExt.key] as OriginMeta | undefined;
-    const turnId = correlation?.id ?? origin?.turnId;
-    if ((!turnId || turnId === turn?.id) && !turn?.recovering && update.sessionUpdate === "terminal_update" && typeof update.terminalId === "string" && !this.terminalSources.has(update.terminalId)) {
-      const running = this.currentRun;
-      this.terminalSources.set(update.terminalId, { source: this.source(running?.turnId ?? null), ...(running ? { run: { ...running } } : {}) });
-    }
-    const tracked = update.sessionUpdate === "tool_call_update" ? this.toolSources.get(update.toolCallId) :
-      update.sessionUpdate === "terminal_update" || update.sessionUpdate === "terminal_output_chunk" ? this.terminalSources.get(update.terminalId) : undefined;
-    const late = !!tracked && tracked.source.turnId !== turn?.id;
-    if (turnId && turnId !== turn?.id && (!tracked || tracked.source.turnId !== turnId)) return;
-    if (turn?.compacting && !late) {
+    const turnId = (update._meta?.[TurnExt.key] as { id?: string } | undefined)?.id ?? origin?.turnId;
+    const turn = this.current;
+    if ((!turnId || turnId === turn?.id) && !turn?.recovering) this.background.terminalSeen(update, this.runs.current);
+    // The tool call or terminal it reports on, if followed: one of an earlier turn's goes on as that turn's.
+    const work = this.background.workOf(update);
+    const earlier = !!work && work.source.turnId !== turn?.id;
+    if (turnId && turnId !== turn?.id && work?.source.turnId !== turnId) return;
+    if (turn && !earlier && this.withheld(turn, update)) return;
+    if (turn && this.weighExecution(turn, update, earlier)) return;
+    this.background.follow(update, this.runs.current);
+    const passed = this.apply(update, turn, origin);
+    if (passed) this.forward(passed, work);
+  }
+
+  /** While the turn compacts or recovers its context, the backend's output is not the turn's. */
+  private withheld(turn: Turn, update: SessionUpdate): boolean {
+    if (turn.compacting) {
       // Of the backend's own `/compact` turn only the compaction and the usage after it count; its idle ends it.
       if (update.sessionUpdate === "state_update" && isStateUpdate(update) && update.state === "idle") turn.compacting.idle.resolve(update.stopReason !== "error");
-      if (update.sessionUpdate !== "compaction_update" && update.sessionUpdate !== "usage_update") return;
-    } else if (turn?.recovering && !late) return;
-    const executing = this.currentRun ?? this.lastRun;
-    const belongs = executing ? executing.turnId === turn?.id && !("state" in executing && executing.state === "idle") : !!turn?.started;
-    const said = update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" ? update.content.text :
-      update.sessionUpdate === "agent_message" && Array.isArray(update.content) ? update.content.map((b: ContentBlock) => b.type === "text" ? b.text ?? "" : "").join("") : "";
-    if (turn && belongs && !turn.runEnd && said?.trim() && contextOverflow(said) && !turn.executed) {
+      return update.sessionUpdate !== "compaction_update" && update.sessionUpdate !== "usage_update";
+    }
+    return !!turn.recovering;
+  }
+
+  /**
+   * What an update of the turn's own execution says of it. A context refusal in the model's words is held back (true),
+   * shown only if the turn cannot recover; output and tools are execution, after which its input is not given again.
+   */
+  private weighExecution(turn: Turn, update: SessionUpdate, earlier: boolean): boolean {
+    if (!this.executes(turn) || turn.runEnd) return false;
+    const said = agentText(update);
+    if (said?.trim() && contextOverflow(said) && !turn.executed) {
       (turn.refusalChunks ??= []).push(update);
-      return;
+      return true;
     }
-    if (turn && !late && belongs && !turn.runEnd && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "agent_message" || update.sessionUpdate === "agent_thought_chunk" ||
+    if (!earlier && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "agent_message" || update.sessionUpdate === "agent_thought_chunk" ||
       (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && update.content.text?.trim() && !contextOverflow(update.content.text)))) this.observeExecution();
-    if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string" && this.currentRun) {
-      const id = update.toolCallId;
-      if (!this.toolSteps.has(id)) {
-        const step = this.lifecycle.step(this.source(this.currentRun.turnId), `acp:${this.currentRun.id}:${id}`, { title: update.title });
-        this.toolSteps.set(id, step);
-        this.toolSources.set(id, { source: step.source, run: { ...this.currentRun } });
-        if (this.toolSources.size > 512) { const oldest = [...this.toolSources.keys()].find(key => !this.toolSteps.has(key)); if (oldest) this.toolSources.delete(oldest); }
-      }
-    }
-    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && Array.isArray(update.content)) {
-      const owner = this.toolSources.get(update.toolCallId);
-      if (owner) for (const ref of update.content) if (ref.type === "terminal" && typeof ref.terminalId === "string") this.terminalSources.set(ref.terminalId, { ...owner, toolCallId: update.toolCallId });
-    }
-    if (update.sessionUpdate === "terminal_update" && update.exitStatus) {
-      const owner = this.terminalSources.get(update.terminalId);
-      if (owner?.toolCallId) { this.toolSteps.get(owner.toolCallId)?.end({ status: update.exitStatus.exitCode === 0 ? "completed" : "failed" }); this.toolSteps.delete(owner.toolCallId); }
-    }
-    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && ["completed", "failed", "cancelled"].includes(update.status)) {
-      this.toolSteps.get(update.toolCallId)?.end({ status: update.status });
-      this.toolSteps.delete(update.toolCallId);
-    }
+    return false;
+  }
+
+  /** What an update changes of the session. Returns the update to pass on, if it is passed on. */
+  private apply(update: SessionUpdate, turn: Turn | undefined, origin: OriginMeta | undefined): SessionUpdate | undefined {
     switch (update.sessionUpdate) {
       case "user_message":
-      case "user_message_chunk": {
-        // Record native insertion position; the original response links its message ID to the exact batch.
-        // Responses may follow idle, and a priority prompt can overtake a deferred command.
-        const id = String(update.messageId ?? "");
-        const pending = turn && (id !== this.echoed || origin?.messageId) ? turn.inputs.filter((i) => i.sent && !i.in) : [];
-        if (id && id !== this.echoed) {
-          if (pending.length && !this.insertionRuns.has(id)) this.insertionRuns.set(id, this.insertionWindow);
-          this.emit({ sessionUpdate: "session_info_update", _meta: { [InsertionTrace.key]: {
-            phase: "observed", backendSessionId: this.rec.backendSessionId, nativeMessageId: id,
-          } } });
-        }
-        // The response links this native ID to its exact request, including when it arrives after idle.
-        // An echo alone acknowledges input only with an explicit Hub message identity.
-        const input = origin?.messageId ? pending.find(i => i.messageId === origin.messageId) : undefined;
-        this.echoed = id;
-        if (input) this.landed(input.batch!, this.insertionRuns.get(id), id);
+      case "user_message_chunk":
+        this.echoed(update, turn, origin);
         break;
-      }
       case "state_update":
-        if (!isStateUpdate(update)) break;
-        if (Array.isArray(update.background)) this.backgroundSnapshot(update.background);
-        if (update.state === "running" || update.state === "requires_action") {
-          this.startRun();
-          if (turn && this.currentRun?.turnId === turn.id && !turn.cancelledBy && this.reportedState !== update.state)
-            this.state(update.state);
-        } else if (update.state === "idle") {
-          const stopReason = update.stopReason ?? "end_turn";
-          this.finishRun({ stopReason, ...(stopReason === "error" ? { failure: new RpcError(update.error?.code ?? -32603, update.error?.message ?? "the agent failed", update.error?.data) } : {}) }, update._meta?.["_claude/origin"]);
-          this.idle();
-        }
+        if (isStateUpdate(update)) this.stateUpdated(update, turn);
         break;
-      case "session_info_update": {
-        const legacy = airSuggestions(update);
-        if (legacy) {
-          if (this.suggestionFormat !== "standard") { this.suggestionFormat = "air"; this.suggestions = legacy; this.notifyControls(); }
-          // Suggestion metadata is ephemeral; retain unrelated metadata and the title below.
-          update = { ...update, _meta: { ...update._meta } };
-          delete update._meta!.promptSuggestions;
-        }
-        const title = typeof update.title === "string" ? conversationTitle(update.title) : "";
-        if (!this.rec.titleEdited && title && title !== this.rec.title && !isXsbText(title)) {
-          this.save({ title });
-          // Native generators may publish after idle, when no further state change will refresh the client.
-          this.hub.agentChanged(this.agentId);
-        }
-        break;
-      }
+      case "session_info_update":
+        return this.infoUpdated(update);
       case "plan_update":
-        if (typeof update.plan?.planId === "string") this.save({ plans: { ...this.rec.plans, [update.plan.planId]: update.plan } });
-        break;
       case "plan_removed":
-        if (typeof update.planId === "string" && this.rec.plans && Object.hasOwn(this.rec.plans, update.planId)) {
-          const { [update.planId]: _, ...plans } = this.rec.plans;
-          this.save({ plans: Object.keys(plans).length ? plans : undefined });
-        }
+        this.feed.planChanged(update);
         break;
       case "available_commands_update":
-        this.setup.availableCommands = update.availableCommands ?? [];
-        this.commandsListed.resolve();
-        this.notifyControls();
+        this.binding.commandsChanged(update.availableCommands ?? []);
+        this.composer.notify();
         break;
       case "prompt_suggestions_update":
-        this.suggestionFormat = "standard";
-        this.suggestions = Array.isArray(update.suggestions) ? update.suggestions.filter((s: any) => Array.isArray(s.prompt) && s.prompt.length && s.prompt.every((b: ContentBlock) => b?.type === "text" || b?.type === "resource_link") && s.prompt.some((b: ContentBlock) => b.type === "resource_link" || b.text?.trim())) : [];
-        this.notifyControls();
-        return; // Ephemeral UI state; history replay must not restore stale drafts.
+        this.composer.suggested(update);
+        return undefined; // Ephemeral UI state; history replay must not restore stale drafts.
       case "config_option_update":
         if (Array.isArray(update.configOptions)) {
-          this.setup.configOptions = update.configOptions;
-          this.notifyControls();
+          this.binding.setup.configOptions = update.configOptions;
+          this.composer.notify();
         }
         break;
       case "compaction_update":
         if (update.status === "completed") {
           if (turn?.compacting) turn.compacting.compacted = true;
-          const rec = this.hub.state.sessions.get(this.id) ?? this.rec;
-          const epoch = rec.contextEpoch ?? 0;
-          const ids = rec.completedCompactions?.epoch === epoch ? rec.completedCompactions.ids : [];
-          const id = typeof update.compactionId === "string" && update.compactionId;
-          // Adapters may enrich a completion later. Keep forwarding those updates without applying the boundary twice.
-          if (id && ids.includes(id)) break;
-          this.used = undefined;
-          this.estimated = this.standingTokens;
-          this.boundary({ kind: "compacted", backend: this.hub.agent(this.agentId).backend, handoff: false }, {
-            used: undefined, contextSize: this.contextSize,
-            ...(id ? { completedCompactions: { epoch, ids: [...ids, id] } } : {}),
-          });
-          this.snapshotHints(true);
-          this.notifyControls();
+          this.context.compacted(update);
         }
         break;
       case "usage_update":
-        this.usageRevision++;
-        if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-          this.used = update.used;
-          this.estimated = update.used;
-        }
-        if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) this.contextSize = update.size;
-        this.notifyControls();
+        this.context.usage(update);
+        this.composer.notify();
         break;
     }
-    // Attribution is supplied by the hub, never trusted from backend metadata. Late output after idle stays settled.
-    const run = tracked ? tracked.run && { ...tracked.run, state: this.currentRun?.id === tracked.run.id ? "running" as const : "idle" as const } : this.currentRun ? { ...this.currentRun, state: "running" as const } : this.lastRun;
+    return update;
+  }
+
+  /**
+   * The backend showed an input of its conversation. Its native insertion position is recorded; the original
+   * response links its message ID to the exact batch. Responses may follow idle, and a priority prompt can overtake a
+   * deferred command. An echo alone acknowledges input only with an explicit Hub message identity.
+   */
+  private echoed(update: SessionUpdate, turn: Turn | undefined, origin: OriginMeta | undefined): void {
+    const id = String(update.messageId ?? "");
+    const awaiting = turn ? turn.inputs.filter(unanswered) : [];
+    const window = this.runs.echo(id, awaiting.length > 0);
+    const input = origin?.messageId ? awaiting.find(i => i.messageId === origin.messageId) : undefined;
+    if (input) this.batchInserted(input.batch!, window, id);
+  }
+
+  private stateUpdated(update: SessionUpdate, turn: Turn | undefined): void {
+    if (Array.isArray(update.background)) this.background.snapshot(update.background);
+    if (update.state === "running" || update.state === "requires_action") {
+      if (!this.runs.current) this.startRun();
+      if (turn && this.runs.current?.turnId === turn.id && !turn.stopped && this.feed.state !== update.state) this.feed.showState(update.state);
+    } else if (update.state === "idle") {
+      const stopReason = update.stopReason ?? "end_turn";
+      this.finishRun({ stopReason, ...(stopReason === "error" ? { failure: new RpcError(update.error?.code ?? -32603, update.error?.message ?? "the agent failed", update.error?.data) } : {}) }, update._meta?.["_claude/origin"]);
+      if (this.current) this.endIfOver(this.current);
+    }
+  }
+
+  /** Session information: legacy prompt suggestions, and the title the backend gave the conversation. */
+  private infoUpdated(update: SessionUpdate): SessionUpdate {
+    update = this.composer.legacy(update);
+    const title = typeof update.title === "string" ? conversationTitle(update.title) : "";
+    if (!this.rec.titleEdited && title && title !== this.rec.title && !isXsbText(title)) {
+      this.save({ title });
+      // Native generators may publish after idle, when no further state change will refresh the client.
+      this.hub.agentChanged(this.agentId);
+    }
+    return update;
+  }
+
+  /** Pass an update on to the observers and the transcript, attributed to its run: by the hub, never trusted from backend metadata. */
+  private forward(update: SessionUpdate, work: Work | undefined): void {
+    const run = this.runs.of(work);
     const attributed = { ...update, _meta: { ...update._meta } };
     delete attributed._meta[InsertionTrace.key];
     if (run) attributed._meta[RunExt.key] = { ...run };
     else delete attributed._meta[RunExt.key];
-    this.hub.hooks.emit("acp.session_update", { agentId: this.agentId, sessionId: this.id, source: structuredClone(tracked?.source ?? this.source(run?.turnId ?? null)), update: attributed });
-    if (!OWN.has(update.sessionUpdate)) this.emit(attributed);
+    this.hub.hooks.emit("acp.session_update", { agentId: this.agentId, sessionId: this.id, source: structuredClone(work?.source ?? this.source(run?.turnId ?? null)), update: attributed });
+    if (!HUB_REPORTED.has(update.sessionUpdate)) this.feed.emit(attributed);
   }
 
-  private runStarted(): void {
-    const run = this.currentRun!;
-    if (this.announcedRun?.id === run.id && this.announcedRun.turnId === run.turnId) return;
-    this.announcedRun = { ...run };
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [RunExt.key]: { ...run, state: "running" } } });
-    this.hub.hooks.emit("acp.run_started", { agentId: this.agentId, sessionId: this.id, run: { ...run } });
-    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
-  }
+  // ---- runs ---------------------------------------------------------------
 
+  /**
+   * The backend began an execution. It is the turn's if the turn's prompt is out or in; else it is no turn's, and
+   * input inserted later can claim it from its receipt on (docs/TURN-LIFECYCLE.md 4).
+   */
   private startRun(): void {
-    if (this.currentRun) return;
     const turn = this.current;
     // running is execution evidence, not an insertion receipt. A submitted first prompt can precede its receipt.
-    const pendingNext = turn?.inputs.find(i => i.sent && !i.in && !i.runId);
+    const pendingNext = turn?.inputs.find(i => unanswered(i) && !i.batch!.runId);
     const request = turn?.runEnd ? pendingNext : turn && !turn.inserted ? turn.first : undefined;
     // Codex may start a run for an async answer just as another turn offers its first prompt.
     // Only a real insertion can give that execution to the new turn.
-    const submitted = turn?.inputs.some(i => i.sent);
-    const owned = turn?.started && (!turn.runEnd || pendingNext) && (turn.inserted || !this.asyncReplies && submitted);
-    const run: BackendRun = { id: newId("run"), turnId: owned ? turn!.id : null };
-    this.currentRun = run;
-    this.insertionWindow.runId = run.id;
-    // A follow-up that already started without any Hub submission cannot also be racing a future prompt.
-    if (this.asyncReplies && !submitted && --this.asyncReplies.count === 0) this.asyncReplies = undefined;
+    const submitted = turn?.inputs.some(i => i.batch);
+    const owned = turn?.started && (!turn.runEnd || pendingNext) && (turn.inserted || !this.runs.awaitingReply && submitted);
+    const run = this.runs.open(owned ? turn!.id : null, !submitted);
     if (owned) {
       turn!.runEnd = undefined;
       // Other submitted prompts may still be held for later executions; running does not acknowledge them.
-      for (const input of request?.batch ?? (request ? [request] : [])) if (input.sent && !input.in) input.runId = run.id;
+      if (request && unanswered(request)) request.batch!.runId = run.id;
     }
     const policy = run.turnId === null ? this.hub.hooks.decide("acp.pre_unowned_run", { agentId: this.agentId, sessionId: this.id, run: { ...run }, action: "show" }) : undefined;
-    if (this.currentRun !== run) return;
-    this.runStarted();
+    if (this.runs.current !== run) return;
+    this.runs.announce();
     // A synchronous hook can change the owner or replace the binding: cancel only this still-unowned execution.
-    if (policy && this.currentRun === run && run.turnId === null && (isVeto(policy) || policy.action !== "show")) this.backend?.cancel(this.rec.backendSessionId!);
+    if (policy && this.runs.current === run && run.turnId === null && (isVeto(policy) || policy.action !== "show")) this.binding.backend?.cancel(this.rec.backendSessionId!);
   }
 
   private finishRun(end: TurnEnd, origin?: unknown): void {
-    const run = this.currentRun;
+    const run = this.runs.current;
     if (!run) return;
     // A decision hook can synchronously close an execution before its start was announced.
-    this.runStarted();
-    this.closeSteps(end.stopReason);
-    this.currentRun = undefined;
-    this.insertionWindow.end = end;
-    this.insertionWindow = {};
-    this.lastRun = { ...run, state: "idle", stopReason: end.stopReason, ...(origin !== undefined ? { origin } : {}) };
+    this.runs.announce();
+    this.background.endForeground(end.stopReason);
+    this.runs.close(end, origin);
     if (this.current?.id === run.turnId) this.current.runEnd = end;
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [RunExt.key]: { ...this.lastRun } } });
-    this.hub.hooks.emit("acp.run_ended", { agentId: this.agentId, sessionId: this.id, run: { ...run }, stopReason: end.stopReason, ...(origin !== undefined ? { origin } : {}) });
-    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
   }
 
-  /** Record an update and show it to every attached client but `except`. */
-  emit(update: SessionUpdate, except?: Client, sessionPatch?: Partial<SessionRec>): void {
-    const file = Paths.transcript(this.agentId, this.id);
-    const question = update._meta?.[Question.key] as Question | undefined;
-    const durable = !!sessionPatch || update.sessionUpdate === "user_message_chunk" || !!update._meta?.[Accepted.key] ||
-      !!update._meta?.[Discarded.key] || !!update._meta?.[MessageDelivery.key] || !!question || !!update._meta?.[ConversationEvent.key];
-    const eventId = newId("event");
-    const record = { ts: now(), eventId, update,
-      ...(update.sessionUpdate === "tool_call_update" && { toolOrder: ++toolEventOrder }) };
-    const initialOffset = this.hub.state.store.bytes(file);
-    const indexed = question?.source === "acp" && this.hub.state.sessions.get(this.id);
-    if (indexed && indexed.openForms) {
-      const openForms = indexed.openForms.filter(form => form.id !== question.id);
-      if (question.state === "open") openForms.push(question);
-      sessionPatch = { ...sessionPatch, openForms, updatedAt: indexed.updatedAt };
-    }
-    if (sessionPatch) this.save(sessionPatch, { file, rec: record });
-    else if (durable) this.hub.state.commit([{ file, rec: record }]);
-    else this.hub.state.store.append(file, record, false);
-    this.hub.state.afterCommit(() => {
-      // WAL tags change physical line lengths. Resolve durable image cursors after the whole transaction landed.
-      const needsOffset = update.sessionUpdate === "user_message_chunk" && update.content?.type === "image" ||
-        (update._meta?.[Discarded.key] as import("@xsb/protocol").Discarded | undefined)?.content.some(block => block.type === "image");
-      const offset = durable && needsOffset ? [...this.recordOffset(file, eventId)][0] ?? initialOffset : initialOffset;
-      for (const client of this.clients) if (client !== except) {
-        const view = client.history ? historyUpdate(update, this.id, offset) : userVisibleUpdate(update);
-        if (view) client.conn.notify("session/update", { sessionId: this.id, update: view });
-      }
-    });
+  /** Nothing of the runs so far is followed any more: the one under way is cancelled. */
+  private forgetRuns(): void {
+    this.finishRun({ stopReason: "cancelled" });
+    this.runs.reset();
   }
 
-  /** A host-authorized source publishes prepared Markdown into this conversation, atomically with its caller's state. */
-  appendConversationEntry(id: string, source: ConversationEntry["source"], markdown: string, withdrawn?: true): void {
-    const entry: ConversationEntry = { schemaVersion: 1, sessionId: this.id, id, source, markdown, ...(withdrawn && { withdrawn }) };
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [ConversationEvent.key]: entry } });
-  }
-
-  private *recordOffset(file: string, eventId: string): Generator<number> {
-    for (const entry of this.hub.state.store.readBackwardEntries(file)) if (entry.record.eventId === eventId) {
-      yield entry.offset; return;
-    }
-  }
-
-  /** The state of the session's work, as its clients see it: the hub's turns, not the backend's runs. */
-  private state(state: SessionState, end?: TurnEnd): void {
-    this.reportedState = state;
-    const error = end?.failure ? { code: end.failure instanceof RpcError ? end.failure.code : -32603, message: errorMessage(end.failure), data: (end.failure as RpcError).data } : undefined;
-    const update = { sessionUpdate: "state_update", state, background: this.background, ...(end ? { stopReason: end.stopReason } : {}), ...(error ? { error } : {}) };
-    for (const client of this.clients) client.conn.notify("session/update", { sessionId: this.id, update });
-  }
-
-  /** Show an input, once: when it gets into the conversation. */
-  private show(input: Input): void {
-    if (input.shown) return;
-    input.shown = true;
-    this.settled.add(input.messageId);
-    this.emitInput(input);
-  }
-
-  private emitInput({ messageId, origin, content, from, deliveredAs, backendSessionId, backendMessageId }: Input): void {
-    const meta = { [OriginExt.key]: { ...origin, ...(origin.turnId || this.current ? { turnId: origin.turnId ?? this.current!.id } : {}) },
-      ...(backendSessionId && backendMessageId ? { [InsertionTrace.key]: { phase: "linked", backendSessionId, nativeMessageId: backendMessageId } } : {}), ...(deliveredAs ? { [DeliveredAs.key]: deliveredAs } : {}) };
-    const except = from?.echo ? undefined : from;
-    for (const block of content) {
-      this.emit({ sessionUpdate: "user_message_chunk", content: block, messageId, _meta: meta }, except);
-    }
-  }
-
-  /**
-   * The user's message, accepted: recorded as waiting, so that what the user sees of it (also after a restart) is
-   * what became of it: waiting, in the conversation, or discarded (docs/TURN-LIFECYCLE.md 4).
-   */
-  accept(messageId: string, origin: OriginMeta, content: ContentBlock[], from?: Client): void {
-    // A client that did not opt in to its own input (`OriginExt`) is not sent it, as in plain ACP.
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Accepted.key]: { messageId, origin, content } } } as SessionUpdate, from?.echo ? undefined : from);
-  }
-
-  /**
-   * The user's message ended before it was this session's input (refused, expired, abandoned, dropped on a restart):
-   * recorded as discarded, once. Its content is in its `Accepted` record.
-   */
-  unaccepted(messageId: string, reason: DiscardReason, detail?: string): void {
-    if (this.settled.has(messageId)) return;
-    this.settled.add(messageId);
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin: { kind: "user", messageId }, content: [], reason, ...(detail ? { detail } : {}) } } } as SessionUpdate);
-  }
+  // ---- inputs -------------------------------------------------------------
 
   /** The insertion of a message this session holds (queued or in the running turn), to wait on. */
   insertionOf(messageId: string): Promise<void> | undefined {
     return [...this.queue, ...(this.current?.inputs ?? [])].find((i) => i.messageId === messageId)?.inserted.promise;
   }
 
-  /**
-   * Record, and show, that the model never saw this input (see `Discarded` in @xsb/protocol); `why` it did not.
-   */
-  private discard(input: Input, why?: unknown, reason?: DiscardReason): void {
-    if (input.receipted) return; // A failed replacement context cannot invalidate the original insertion receipt.
-    const { messageId, origin, content } = input;
-    const kind = (why as RpcError | undefined)?.data && typeof (why as RpcError).data === "object" ? ((why as RpcError).data as { errorKind?: string }).errorKind : undefined;
-    reason ??= this.current?.cancelledBy || !why || (why instanceof RpcError && why.code === RpcError.CANCELLED) ? "stopped"
-      : kind === "execution_uncertain" ? "uncertain" : kind === "input_too_large" ? "too_large" : /Target turn has ended or changed/.test(errorMessage(why)) ? "expired" : "failed";
-    if (this.settled.has(messageId) && !input.shown) return void this.receipt(input, false, why);
-    this.settled.add(messageId);
-    const detail = why && reason !== "stopped" ? errorMessage(why) : undefined;
+  /** A queue cancellation cannot withdraw input already owned by the backend. */
+  cancelQueued(messageId: string): void {
+    const input = this.queue.find(i => i.messageId === messageId) ?? this.current?.held.find(i => i.messageId === messageId && !i.batch);
+    if (!input || !this.queueEligible(input)) throw RpcError.invalidParams("This message is no longer queued.");
+    input.withdrawing = true;
+    try {
+      this.hub.state.atomic(() => {
+        const result = this.kernel.withdraw(input.item!);
+        if (isVeto(result)) throw RpcError.invalidParams(result.veto);
+        this.queue = this.queue.filter(i => i !== input);
+        this.removeInput(input);
+        this.discard(input, RpcError.cancelled(), "stopped");
+      });
+    } finally { input.withdrawing = false; }
+    this.publishQueue();
+    this.pump();
+  }
+
+  private queueEligible(input: Input): boolean {
+    const item = input.item;
+    const task = item?.taskId ? this.hub.state.tasks.get(item.taskId) : undefined;
+    return !input.withdrawing && !!item && this.hub.state.mail.has(item.id) &&
+      (!task || !isTerminal(task.status));
+  }
+
+  private deliveryView(input: Input, state: MessageDelivery["state"]): void {
+    this.feed.delivery(input, { messageId: input.messageId, state,
+      canCancel: state === "waiting" && (this.queue.includes(input) || !!this.current?.held.includes(input)) && this.queueEligible(input) });
+  }
+
+  private publishQueue(): void {
     this.hub.state.atomic(() => {
-    this.emit({ sessionUpdate: "session_info_update", _meta: { [Discarded.key]: { messageId, origin, content, reason, ...(detail ? { detail } : {}) } } } as SessionUpdate);
-    this.receipt(input, false, why);
+      for (const input of this.queue) this.deliveryView(input, "waiting");
     });
   }
 
-  /** The receipt of an input: it is in the conversation, or it never will be. Its sender learns which. */
+  /** Record, and show, that the model never saw this input (see `Discarded` in @xsb/protocol); `why` it did not. */
+  private discard(input: Input, why?: unknown, reason?: DiscardReason): void {
+    if (input.outcome === "inserted") return; // A failed replacement context cannot invalidate the original insertion receipt.
+    if (input.outcome === "discarded") return void this.receipt(input, false, why);
+    reason ??= discardReason(why, this.stopped);
+    const detail = why && reason !== "stopped" ? errorMessage(why) : undefined;
+    this.hub.state.atomic(() => {
+      this.feed.discarded(input, reason, detail);
+      this.receipt(input, false, why);
+    });
+  }
+
+  /** The receipt of an input: it is in the conversation, or it never will be. The kernel, the transcript and its sender learn which. */
   private receipt(input: Input, inserted: boolean, why: unknown = RpcError.cancelled()): void {
-    if (inserted && input.receipted) return;
+    if (inserted && input.outcome === "inserted") return;
     const unknown = !inserted && (why as RpcError)?.data && ((why as RpcError).data as any).errorKind === "execution_uncertain";
     this.hub.state.atomic(() => {
-      this.kernel.receipt(input.messageId, aboutOf(this, input), inserted ? "inserted" : unknown ? "unknown" : "not_inserted");
-      if (inserted) this.show(input);
+      this.kernel.receipt(input.messageId, this.about(input), inserted ? "inserted" : unknown ? "unknown" : "not_inserted");
+      if (inserted) this.feed.inserted(input, this.current?.id);
+      input.outcome = inserted ? "inserted" : "discarded";
       this.hub.state.afterCommit(() => {
-        if (inserted) {
-          input.receipted = true;
-          input.inserted.resolve();
-        } else input.inserted.reject(why);
+        if (inserted) input.inserted.resolve();
+        else input.inserted.reject(why);
       });
     });
+  }
+
+  /** What the ledger says an input of this session is about. */
+  private about(input: Input): About {
+    return { agentId: this.agentId, sessionId: this.id, from: { kind: "user" }, ...(input.origin.taskId ? { taskId: input.origin.taskId } : {}) };
+  }
+
+  /** Take input out of the running turn. */
+  private removeInput(input: Input): void {
+    const turn = this.current;
+    if (!turn) return;
+    turn.inputs = turn.inputs.filter((i) => i !== input);
+    turn.held = turn.held.filter((i) => i !== input);
   }
 
   // ---- turns --------------------------------------------------------------
@@ -1221,474 +673,6 @@ export class LiveSession {
     return input;
   }
 
-  /** Start the next turn, when there is input for one and none runs. */
-  pump(): void {
-    // While the hub stops, nothing starts: the next start settles what waits, without giving it (Kernel.restart).
-    if (this.current || this.hub.stopping || this.queue[0]?.cancelling) return;
-    while (this.queue[0]?.item && this.kernel.settled(this.queue[0].item)) this.discard(this.queue.shift()!);
-    if (!this.queue.length) return;
-    void this.run(this.queue.shift()!);
-  }
-
-  private async run(first: Input): Promise<void> {
-    // A new Hub assignment must never receive an answer addressed to an earlier turn's question. Background work's
-    // questions are addressed to no turn and stay open.
-    this.hub.requests.cancel(this, "turn");
-    this.suggestions = [];
-    this.notifyControls();
-    const turn: Turn = { id: newId("turn"), first, inputs: [first], held: [], inserted: false, started: false, done: deferred() };
-    turn.recoveryAttempts = this.rec.contextRecovery?.messageId === first.messageId ? this.rec.contextRecovery.attempts : 0;
-    this.current = turn;
-    this.lifecycle.emit("turn.started", this.source(), { taskId: first.origin.taskId });
-    this.turnChanged();
-    this.publishQueue();
-    this.hub.agentChanged(this.agentId);
-    this.state("running");
-    if (this.rec.contextExecution?.messageId === first.messageId) {
-      first.receipted = ["inserted", "seen"].includes(this.hub.state.ledger.get(first.messageId)?.state ?? "");
-      first.shown = first.receipted;
-      return this.end({ stopReason: "error", failure: new RpcError(-32603,
-        "This interrupted input had already produced output or invoked tools. Verify its results before continuing; xSB did not replay it.", { errorKind: "execution_uncertain" }) });
-    }
-    try {
-      await this.ensureBackend();
-      if (this.current !== turn || turn.cancelledBy) {
-        if (this.current === turn) this.end({stopReason:"cancelled"});
-        return;
-      }
-    } catch (e) {
-      if (this.current === turn) this.end({ stopReason: "error", failure: e });
-      return;
-    }
-    // Stopped meanwhile: it ended already, or ends now.
-    if (this.current !== turn) return;
-    if (turn.cancelledBy) return this.end({ stopReason: "cancelled" });
-    if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
-    turn.started = true;
-    this.send([first, ...turn.held.splice(0)]);
-  }
-
-  /**
-   * Give input through standard ACP session/prompt, including input offered to active work.
-   * Only the turn's first prompt carries more than one input: its inbox comes with it.
-   */
-  private send(batch: Input[]): void {
-    const turn = this.current!;
-    // A synchronous control transaction can revoke an input after preparing a steer.
-    // Render, record the offer, and call ACP against the committed state.
-    this.hub.state.afterCommit(() => {
-      if (this.current === turn && !turn.cancelledBy) this.submit(turn, batch);
-    });
-  }
-
-  private submit(turn: Turn, batch: Input[]): void {
-    batch = batch.filter(i => turn.inputs.includes(i));
-    if (!batch.length) {
-      if (!turn.inputs.length && !turn.inserted) this.end({ stopReason: "cancelled" });
-      return;
-    }
-    if (this.sendingBatch) {
-      for (const input of batch) {
-        if (!turn.held.includes(input)) turn.held.push(input);
-        this.deliveryView(input, "waiting");
-      }
-      return;
-    }
-    const backend = this.backend;
-    if (!backend) return this.end({ stopReason: "error", failure: new Error("the agent program is gone") });
-    const sessionId = this.rec.backendSessionId!;
-    const policy = this.hub.policy(this.agentId);
-    for (const input of batch) this.deliveryView(input, "sending");
-    if (this.handoffPreface && this.prefaces.includes(this.handoffPreface)) {
-      const left = policy.promptTokens - policy.reserveTokens - this.standingTokens - contentTokens(batch.flatMap((i) => i.content)) -
-        contentTokens(this.prefaces.filter((p) => p !== this.handoffPreface).map(text));
-      if (textTokens(this.handoffPreface) > left && this.rec.contextCheckpoint) {
-        const file = contextFile(this.agentId, this.rec.contextCheckpoint);
-        const shorter = left >= 512 ? boundedText(this.hub.paths, this.agentId,
-          fs.readFileSync(path.join(this.hub.paths.project, file), "utf8"), left) :
-          `[xsb] Historical handoff file: ${file}. Look up earlier work here when needed.`;
-        this.prefaces = this.prefaces.map((p) => p === this.handoffPreface ? shorter : p);
-        this.handoffPreface = shorter;
-      }
-    }
-    const content = [...this.prefaces.map(p => assistantOnly(text(p))), ...batch.flatMap(i => {
-      const given = this.spill(i.content, policy);
-      i.deliveredAs = deliveredAs(i.content, given, backend.caps.image);
-      return given;
-    })];
-    const tokens = contentTokens(content);
-    if (tokens + this.standingTokens + policy.reserveTokens > policy.promptTokens) {
-      const error = new RpcError(-32602, "This input exceeds the agent's prompt budget. The original is preserved in the conversation; split the input or reference a file.", { errorKind: "input_too_large" });
-      if (turn.inserted) {
-        for (const input of batch) { this.drop(input); this.discard(input, error); }
-        return;
-      }
-      turn.started = false;
-      return this.end({ stopReason: "error", failure: error });
-    }
-    if (!turn.inserted && !turn.recovering && this.rec.compact) return void this.recover(turn, new Error(
-      "The conversation reached its context limit at the end of its last turn."), false);
-    if (!turn.inserted && !turn.recovering && !this.prefaces.length && (this.used ?? 0) > 0) {
-      const limit = this.contextLimit();
-      const projected = this.estimated + tokens + policy.reserveTokens;
-      if (projected > limit) return void this.recover(turn, new Error(
-        `Before submission, projected context of ${projected} tokens exceeds the local renewal limit of ${limit} ` +
-        `(estimated ${this.estimated} + input ${tokens} + reserve ${policy.reserveTokens}, last reported ${this.used})`), false);
-    }
-    // They go with this batch; they are spent once it is in (`landed`), and come back if it is not (`refused`).
-    const carried = this.prefaces;
-    this.prefaces = [];
-    for (const input of batch) input.prefaces = carried;
-    this.estimated += tokens;
-    if (this.rec.backendFresh || !this.rec.conversed) this.save({ backendFresh: undefined, conversed: true });
-    for (const input of batch) {
-      input.batch = batch; input.sent = true; input.backendSessionId = sessionId;
-      input.origin = { ...input.origin, turnId: turn.id };
-    }
-    // The tasks are the executor's before tools or output can arrive.
-    this.kernel.given(batch.map(input => ({ messageId: input.messageId, about: aboutOf(this, input) })), sessionId, batch[0].messageId);
-    this.sendingBatch = batch;
-    this.insertionRuns.clear();
-    const given = this.current === turn && !turn.cancelledBy && !this.hub.stopping
-      ? backend.prompt(sessionId, content, { ...batch[0].origin, turnId: turn.id })
-      : Promise.reject(RpcError.cancelled());
-    given.then(
-      (messageId) => {
-        if (this.backend === backend && this.rec.backendSessionId === sessionId) {
-          const run = this.sendingBatch === batch ? this.insertionRuns.get(messageId) : undefined;
-          this.landed(batch, run, messageId);
-        }
-      },
-      (e) => {
-        if (this.backend === backend && this.rec.backendSessionId === sessionId) {
-          if (this.sendingBatch === batch) this.sendingBatch = undefined;
-          this.refused(batch, e);
-          if (this.current === turn && !turn.cancelledBy && !turn.recovering) {
-            for (const input of turn.held.splice(0)) this.send([input]);
-            this.publishQueue();
-          }
-        }
-      },
-    );
-    this.publishQueue();
-  }
-
-  /**
-   * Input got into the conversation: the backend showed it, or answered the prompt it was. What the hub held until
-   * the turn's first got in goes now, each on its own.
-   */
-  private landed(batch: Input[], insertionRun?: InsertionWindow, backendMessageId?: string): void {
-    const turn = this.current;
-    // In already, or its turn is over: what became of it was settled then.
-    if (!turn || !batch.every((i) => turn.inputs.includes(i) && i.sent && !i.in)) {
-      for (const input of batch) if (!input.receipted && input.backendSessionId === this.rec.backendSessionId &&
-        this.hub.state.ledger.get(input.messageId)?.state === "insertion_uncertain") {
-        input.backendMessageId = backendMessageId;
-        input.in = true;
-        this.receipt(input, true);
-      }
-      return;
-    }
-    if (insertionRun?.runId) for (const input of batch) input.runId = insertionRun.runId;
-    if (backendMessageId) for (const input of batch) input.backendMessageId = backendMessageId;
-    // A later prompt held by the backend belongs to the next execution of this same logical turn. The first
-    // prompt's receipt may simply follow the idle of its own execution, in which case its end must be retained.
-    if (turn.runEnd && !turn.cancelledBy && batch.every(i => i.runId !== this.lastRun?.id)) turn.runEnd = undefined;
-    // A native echo can precede its response and the whole execution can finish in between.
-    // Correlation settles that completed execution without inventing a new run or retagging old output.
-    if (!turn.runEnd && insertionRun?.end && this.currentRun?.turnId !== turn.id) turn.runEnd = insertionRun.end;
-    turn.inserted = true;
-    if (this.asyncReplies?.turnId !== turn.id) this.asyncReplies = undefined;
-    // Input inserted into an autonomous execution claims it from this point; earlier output keeps its null owner.
-    if (this.currentRun?.turnId === null && !turn.runEnd && !turn.cancelledBy) {
-      this.currentRun.turnId = turn.id;
-      this.runStarted();
-    }
-    if (this.currentRun?.turnId === turn.id) for (const input of batch) input.runId = this.currentRun.id;
-    if (this.rec.contextHandoffPending) this.save({ contextHandoffPending: undefined });
-    const moved = this.rec.migratedFrom;
-    if (moved && moved.pending !== false && batch.some(i => i.prefaces?.includes(migrationPreface(this.agentId, moved)))) {
-      this.save({ migratedFrom: { ...moved, pending: false } });
-    }
-    for (const input of batch) {
-      input.in = true;
-      this.receipt(input, true);
-    }
-    if (this.sendingBatch === batch) {
-      this.sendingBatch = undefined;
-      this.insertionRuns.clear();
-    }
-    for (const input of turn.held.splice(0)) this.send([input]);
-    this.publishQueue();
-    if (this.runEndedFor(turn)) this.idle();
-  }
-
-  /**
-   * The backend did not take input. Not taken (-32800), it is unsent again: a user stop discards it, else it waits in
-   * the turn and is given in the next one (`end`). Refused for another reason, its sender is told why, and a turn that
-   * has nothing in the conversation yet fails with it.
-   */
-  private refused(batch: Input[], e: unknown): void {
-    const turn = this.current;
-    if (!turn || !batch.every((i) => turn.inputs.includes(i) && i.sent && !i.in)) return;
-    if (e instanceof RpcError && e.code === RpcError.CANCELLED) {
-      this.kernel.declined(batch.map((i) => i.messageId));
-      this.restorePrefaces(batch);
-      for (const input of batch) {
-        input.sent = input.batch = input.runId = undefined;
-        if (turn.cancelledBy) { this.drop(input); this.discard(input); }
-      }
-      return this.settle();
-    }
-    if (e instanceof RpcError && e.code === CONNECTION_CLOSED) return this.end({ stopReason: "error", failure: new RpcError(CONNECTION_CLOSED,
-      "The connection ended before insertion could be confirmed. The original input was preserved; verify the outcome before continuing.", { errorKind: "execution_uncertain" }) });
-    if (contextOverflow(e) && this.canRecover(turn)) return void this.recover(turn, e);
-    const failure = e;
-    // What came in front of it (instructions, a handoff) was not given: it goes in front of the next prompt.
-    this.restorePrefaces(batch);
-    if (!turn.inserted) {
-      // The turn could not begin: what it was to begin with fails with it, its task too (`turnEnded`).
-      for (const input of batch) {
-        input.sent = undefined;
-        turn.inputs = turn.inputs.filter((i) => i !== input);
-        this.discard(input, failure);
-      }
-      return this.end({ stopReason: "error", failure });
-    }
-    for (const input of batch) {
-      this.drop(input);
-      this.discard(input, failure);
-    }
-  }
-
-  /**
-   * The user's input as the model is given it: a text block too large for the prompt budget (a huge paste) is saved,
-   * whole, to a file in the agent's context folder, and the model gets its beginning and the file's path to read the
-   * rest from. The transcript keeps what the user sent; nothing of it is lost or rejected for its size.
-   */
-  private spill(content: ContentBlock[], policy: ReturnType<Hub["policy"]>): ContentBlock[] {
-    // Room for this input: half of what the prompt budget leaves. Its largest text blocks are saved first, until
-    // what remains fits; one block over the room on its own is always saved.
-    const room = Math.max(2048, Math.floor((policy.promptTokens - policy.reserveTokens - this.standingTokens) / 2));
-    const out = [...content];
-    const largest = out.map((block, i) => ({ i, tokens: block.type === "text" ? textTokens(block.text ?? "") : 0 }))
-      .filter((x) => x.tokens > PASTE_EXCERPT_BYTES / 2).sort((a, b) => b.tokens - a.tokens);
-    for (const { i } of largest) {
-      if (contentTokens(out) <= room) break;
-      const whole = out[i].text ?? "";
-      const { file } = contextRef(this.hub.paths, this.agentId, whole);
-      const head = Buffer.from(whole, "utf8").subarray(0, PASTE_EXCERPT_BYTES).toString("utf8").replace(/\uFFFD$/, "");
-      out[i] = { ...out[i], text: `[xsb] The user's input was too large to give in full (${whole.length.toLocaleString("en")} characters). ` +
-        `It is saved whole at ${file}; read that file for all of it. It begins:\n\n${head}\n\n[… continues in ${file}]` };
-    }
-    return out;
-  }
-
-  /** Standing instructions and handoffs from an unaccepted offer carry over to the next prompt. */
-  private restorePrefaces(batch: Input[]): void {
-    const owed = (batch[0]?.prefaces ?? []).filter(p => !this.prefaces.includes(p));
-    this.prefaces = [...owed, ...this.prefaces];
-    for (const input of batch) input.prefaces = undefined;
-  }
-
-  /** The backend's work is idle. It ends the turn, unless none of the turn is in the conversation yet. */
-  private idle(): void {
-    const turn = this.current;
-    if (!turn || !this.runEndedFor(turn)) return;
-    // The work that ended was not this turn's: the backend has not taken its first input yet.
-    if (!turn.inserted && !turn.cancelledBy) return;
-    // A prompt receipt can follow idle. Wait for it on normal completion and stop; a failed execution instead
-    // cancels and fences the unanswered requests in end(), so a broken backend cannot hold the turn forever.
-    if (!turn.runEnd?.failure && turn.inputs.some((i) => i.sent && !i.in)) {
-      return;
-    }
-    this.end(turn.runEnd ?? { stopReason: "cancelled" });
-  }
-
-  /** After a stop or a refusal: a turn that has nothing in the conversation or on its way ends at once; else at the backend's idle. */
-  private settle(): void {
-    const turn = this.current;
-    if (!turn) return;
-    if (!turn.inserted && !turn.inputs.some((i) => i.sent)) return this.end({ stopReason: "cancelled" });
-    if (this.runEndedFor(turn)) this.idle();
-  }
-
-  /**
-   * Only the end of an owned execution ends this turn. A stop before execution can finish once the backend is idle.
-   */
-  private runEndedFor(turn: Turn): boolean {
-    return !!turn.runEnd || (!this.currentRun && !!turn.cancelledBy);
-  }
-
-  /** Take input out of the running turn. */
-  private drop(input: Input): void {
-    const turn = this.current;
-    if (!turn) return;
-    turn.inputs = turn.inputs.filter((i) => i !== input);
-    turn.held = turn.held.filter((i) => i !== input);
-  }
-
-  private end(end: TurnEnd): void {
-    const turn = this.current;
-    if (!turn) return;
-    const source = this.source(turn.id);
-    if (end.failure && contextOverflow(end.failure) && this.canRecover(turn)) return void this.recover(turn, end.failure);
-    if (this.currentRun?.turnId === turn.id) this.finishRun(end);
-    if (!turn.cancelledBy) for (const update of turn.refusalChunks ?? []) this.emit(update);
-    turn.refusalChunks = [];
-    // An async question can still be answered in an idle main conversation after a normal end; a stop or a failure
-    // retires every request of the turn.
-    this.hub.requests.cancel(this, !turn.cancelledBy && !end.failure && end.stopReason === "end_turn" ? "held" : "turn");
-    // What is not in the conversation: on its way, or held by the hub.
-    const out = turn.inputs.filter((i) => !i.in);
-    const inserted = turn.inputs.filter((i) => i.in || i.receipted).map((i) => i.messageId);
-    // The user's task the turn ran for: that of its latest input that has one.
-    const taskId = (turn.inputs.findLast((i) => i.origin.taskId) ?? turn.first).origin.taskId;
-    // Input the backend was given and did not answer: it may still have it, and run it later.
-    const unanswered = out.some((i) => i.sent);
-    // A prompt the turn ends without having in the conversation took prefaces along: they are owed still.
-    const unsent = out.find((i) => i.sent && i.prefaces);
-    if (unsent) this.restorePrefaces(unsent.batch ?? [unsent]);
-    let next: Input[] = [];
-    if (turn.cancelledBy || end.failure) {
-      // Stopped or failed: nothing of it is given again (docs/TURN-LIFECYCLE.md 5). What the backend was given and did
-      // not answer is in doubt; what it was not given is discarded. While the hub stops, what never reached the
-      // backend stays in the inbox instead: the next start settles it.
-      if (turn.started || !this.hub.stopping) for (const input of out) {
-        if (input.sent) this.discard(input, new RpcError(-32603, "Sending was interrupted before confirmation.", { errorKind: "execution_uncertain" }), "uncertain");
-        else this.discard(input, end.failure);
-      }
-    } else next = out; // Ended: the backend did not take it in this turn; it is the next (3.1, 5).
-    this.current = undefined;
-    if (this.stopTimer) clearTimeout(this.stopTimer);
-    this.stopTimer = undefined;
-    this.sendingBatch = undefined;
-    this.publishQueue();
-    this.turnChanged();
-    // A stop keeps the backend process: ACP v2 `session/cancel` ends only foreground work, so the backend's background
-    // work goes on, and the idle it answered with means the stopped foreground is over. A late request of that turn
-    // is told apart by its tool call's run (requestScope), not by replacing the process.
-    // A failure is different: it ends without that idle, and the backend may still run the input it did not answer,
-    // which the next turn could not tell from its own. So the old process is fenced; the next turn resumes the backend
-    // session in a new one.
-    if (end.failure && unanswered && this.backend) {
-      this.backend.cancel(this.rec.backendSessionId!);
-      this.retireBackend("failed", this.rec.backendSessionId);
-    }
-    if (this.used !== undefined && (this.used !== this.rec.used || this.contextSize !== this.rec.contextSize)) this.save({ used: this.used, contextSize: this.contextSize });
-    const ended = () => this.lifecycle.emit("turn.ended", source, { stopReason: end.stopReason, failed: !!end.failure, ...(this.hub.stopping ? { shutdown: true } : {}) });
-    // While the hub stops, nothing is acknowledged: the next start settles the turn's input, without giving it again.
-    if (this.hub.stopping) ended();
-    else {
-      if (end.failure) this.hub.log(`${this.agentId}/${this.id}: turn failed: ${errorMessage(end.failure)}`);
-      // Its failure goes into the transcript, where the user sees it: the prompt that started it may have been answered long ago.
-      if (end.failure) this.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: turn.id, message: errorMessage(end.failure), data: (end.failure as RpcError).data } } } as SessionUpdate);
-      this.hub.state.atomic(() => {
-        this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted,
-          continues: next.length > 0 }, () => taskRecord(this.hub.state.store, this.agentId, this.id, taskId!));
-        this.hub.state.afterCommit(ended);
-        this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
-      });
-    }
-    this.state("idle", end);
-    turn.done.resolve(end);
-    if (!end.failure) this.save({ contextRecovery: undefined });
-    if (next.length && !this.hub.stopping) return this.resume(next);
-    this.renewIfLong(end.failure);
-    this.pump();
-  }
-
-  /** Only an explicit refusal with no observed output/tools may replay. No task failure/notification is published yet. */
-  private canRecover(turn: Turn): boolean {
-    return !turn.cancelledBy && !turn.recovering && !turn.executed && !this.hub.stopping &&
-      (turn.recoveryAttempts ?? 0) < this.hub.policy(this.agentId).recoveryAttempts;
-  }
-
-  /**
-   * Give the turn's input again on a context that fits: first the backend compacts the conversation in its own session
-   * (`compactNative`); only if it cannot does the conversation go on in a new backend session with a handoff.
-   */
-  private async recover(turn: Turn, error: unknown, failed = true): Promise<void> {
-    if (this.current !== turn || turn.recovering) return;
-    turn.recovering = true;
-    this.sendingBatch = undefined;
-    this.finishRun({ stopReason: "error", failure: error });
-    turn.refusalChunks = [];
-    turn.started = false;
-    if (failed) turn.recoveryAttempts = (turn.recoveryAttempts ?? 0) + 1;
-    const used = this.used;
-    // This is a conservative renewal policy from observed rejection, not a discovered API capacity.
-    const renewAt = failed && used && used > 8192 ? Math.floor(used * 0.7) : this.rec.contextRenewAt;
-    this.save({ contextRenewAt: renewAt, contextRecovery: { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0 } });
-    this.hub.log(`${this.agentId}/${this.id}: recovering context (${turn.recoveryAttempts ?? 0}); ${errorMessage(error)}`);
-    const compacted = !turn.compactTried && this.mayCompact() && await this.compactNative(turn);
-    if (this.current !== turn) return;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      if (compacted) {
-        this.save({ compact: undefined });
-        this.turnChanged();
-      } else {
-        const oldSessionId = this.rec.backendSessionId;
-        this.save({ backendSessionId: undefined, renew: true, compact: undefined, used: undefined, contextSize: undefined });
-        this.retireBackend("recovering", oldSessionId);
-        this.prefaces = [];
-        this.forget();
-        this.estimated = 0;
-        this.turnChanged();
-        await Promise.race([
-          this.ensureBackend(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              if (this.current === turn) this.hub.backends.stop(this.agentId);
-              reject(new Error("Context recovery timed out while opening the backend."));
-            }, 30_000);
-          }),
-        ]);
-      }
-      if (this.current !== turn) return;
-      turn.recovering = false;
-      if (turn.cancelledBy) return this.end({ stopReason: "cancelled" });
-      // Existing receipts stay valid; only the new backend's insertion is reset. Keep original order and tasks.
-      for (const input of [...turn.inputs]) {
-        const given = input.item && this.kernel.submission(input.item);
-        if (isVeto(given)) { this.drop(input); this.discard(input, new Error(given.veto), "refused"); continue; }
-        if (given) input.content = given;
-        input.in = false; input.sent = undefined; input.batch = undefined; input.runId = undefined;
-      }
-      if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
-      turn.inserted = false;
-      turn.started = true;
-      turn.runEnd = undefined;
-      this.lastRun = undefined;
-      turn.held = [];
-      this.send([...turn.inputs]);
-    } catch (failure) {
-      if (this.current !== turn) return;
-      turn.recovering = false;
-      this.end({ stopReason: "error", failure });
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Input given into work that ended without taking it is the next turn: the backend runs it next (a prompt waits
-   * in the backend for later work), or was cancelled before insertion, and it is given
-   * again, as a prompt.
-   */
-  private resume(inputs: Input[]): void {
-    const turn: Turn = { id: newId("turn"), first: inputs[0], inputs, held: [], inserted: false, started: true, done: deferred() };
-    this.current = turn;
-    this.lifecycle.emit("turn.started", this.source(), { taskId: inputs[0].origin.taskId });
-    this.turnChanged();
-    this.hub.agentChanged(this.agentId);
-    this.state("running");
-    for (const input of inputs) {
-      if (!input.sent) this.send([input]);
-    }
-  }
-
   /**
    * Put input into the running turn: once the backend has the turn's first input, it goes to the backend at once, on
    * its own (docs/DESIGN.md 3.1, 2-3). Returns undefined when no turn runs, or the running one is being stopped.
@@ -1697,15 +681,426 @@ export class LiveSession {
     const turn = this.current;
     // Accepting input does not grant execution permissions to an unowned run. Users still join the logical turn while
     // its first prompt waits for insertion, as they do during context recovery.
-    if (!turn || turn.cancelledBy) return undefined;
-    this.suggestions = [];
-    this.notifyControls();
+    if (!turn || turn.stopped) return undefined;
+    this.composer.clear(true);
     const input = inputOf({ ...req, origin: { ...req.origin, steered: true } });
     turn.inputs.push(input);
     if (turn.started && turn.inserted) this.send([input]);
     else { turn.held.push(input); this.deliveryView(input, "waiting"); }
     return input;
   }
+
+  /** Start the next turn, when there is input for one and none runs. */
+  pump(): void {
+    // While the hub stops, nothing starts: the next start settles what waits, without giving it (Kernel.restart).
+    if (this.current || this.hub.stopping || this.queue[0]?.withdrawing) return;
+    while (this.queue[0]?.item && this.kernel.settled(this.queue[0].item)) this.discard(this.queue.shift()!);
+    if (!this.queue.length) return;
+    void this.run(this.queue.shift()!);
+  }
+
+  /** A turn begins with `inputs`; `started`: they are the backend's already, or about to be. */
+  private begin(inputs: Input[], started: boolean): Turn {
+    const first = inputs[0];
+    const turn: Turn = { id: newId("turn"), first, inputs, held: [], inserted: false, started, done: deferred(),
+      recoveryAttempts: this.rec.contextRecovery?.messageId === first.messageId ? this.rec.contextRecovery.attempts : 0 };
+    this.current = turn;
+    this.lifecycle.emit("turn.started", this.source(), { taskId: first.origin.taskId });
+    this.turnChanged();
+    this.publishQueue();
+    this.hub.agentChanged(this.agentId);
+    this.feed.showState("running");
+    return turn;
+  }
+
+  private async run(first: Input): Promise<void> {
+    // A new Hub assignment must never receive an answer addressed to an earlier turn's question. Background work's
+    // questions are addressed to no turn and stay open.
+    this.hub.requests.cancel(this, "turn");
+    this.composer.clear(true);
+    const turn = this.begin([first], false);
+    if (this.rec.contextExecution?.messageId === first.messageId) {
+      if (["inserted", "seen"].includes(this.hub.state.ledger.get(first.messageId)?.state ?? "")) first.outcome = "inserted";
+      return this.end({ stopReason: "error", failure: new RpcError(-32603,
+        "This interrupted input had already produced output or invoked tools. Verify its results before continuing; xSB did not replay it.", { errorKind: "execution_uncertain" }) });
+    }
+    try {
+      await this.binding.ensure();
+    } catch (e) {
+      if (this.current === turn) this.end({ stopReason: "error", failure: e });
+      return;
+    }
+    // Stopped meanwhile: it ended already, or ends now.
+    if (this.current !== turn) return;
+    if (turn.stopped || !turn.inputs.length) return this.end({ stopReason: "cancelled" });
+    turn.started = true;
+    this.send([first, ...turn.held.splice(0)]);
+  }
+
+  /**
+   * Input given into work that ended without taking it is the next turn: the backend runs it next (a prompt waits
+   * in the backend for later work), or was cancelled before insertion, and it is given again, as a prompt.
+   */
+  private resume(inputs: Input[]): void {
+    this.begin(inputs, true);
+    for (const input of inputs) {
+      if (!input.batch) this.send([input]);
+    }
+  }
+
+  /**
+   * Give input through standard ACP session/prompt, including input offered to active work. A synchronous control
+   * transaction can revoke an input after preparing a steer: render, record the offer, and call ACP against the
+   * committed state.
+   */
+  private send(inputs: Input[]): void {
+    const turn = this.current!;
+    this.hub.state.afterCommit(() => {
+      if (this.current === turn && !turn.stopped) this.submit(turn, inputs);
+    });
+  }
+
+  /**
+   * Only the turn's first prompt carries more than one input: its inbox comes with it. While a prompt awaits its
+   * receipt, input waits for it. A prompt must fit the budget, and a turn's first waits for the context to be
+   * compacted or renewed where that is due.
+   */
+  private submit(turn: Turn, inputs: Input[]): void {
+    inputs = inputs.filter(i => turn.inputs.includes(i));
+    if (!inputs.length) {
+      if (!turn.inputs.length && !turn.inserted) this.end({ stopReason: "cancelled" });
+      return;
+    }
+    if (this.offered) {
+      for (const input of inputs) {
+        if (!turn.held.includes(input)) turn.held.push(input);
+        this.deliveryView(input, "waiting");
+      }
+      return;
+    }
+    const backend = this.binding.backend;
+    if (!backend) return this.end({ stopReason: "error", failure: new Error("the agent program is gone") });
+    for (const input of inputs) this.deliveryView(input, "sending");
+    const { content, tokens } = this.context.compose(inputs, !!backend.caps.image);
+    if (!this.context.fits(tokens)) {
+      const error = new RpcError(-32602, "This input exceeds the agent's prompt budget. The original is preserved in the conversation; split the input or reference a file.", { errorKind: "input_too_large" });
+      if (turn.inserted) {
+        for (const input of inputs) { this.removeInput(input); this.discard(input, error); }
+        return;
+      }
+      turn.started = false;
+      return this.end({ stopReason: "error", failure: error });
+    }
+    const due = !turn.inserted && !turn.recovering ? this.context.dueBeforePrompt(tokens) : undefined;
+    if (due) return void this.recover(turn, due, false);
+    this.prompt(turn, inputs, content, tokens, backend);
+  }
+
+  /** The prompt goes to the backend; its receipt, or its refusal, settles its inputs. */
+  private prompt(turn: Turn, inputs: Input[], content: ContentBlock[], tokens: number, backend: Backend): void {
+    const sessionId = this.rec.backendSessionId!;
+    const batch: PromptBatch = { inputs, prefaces: this.context.take(tokens), backendSessionId: sessionId };
+    if (this.rec.backendFresh || !this.rec.conversed) this.save({ backendFresh: undefined, conversed: true });
+    for (const input of inputs) {
+      input.batch = batch;
+      input.origin = { ...input.origin, turnId: turn.id };
+    }
+    // The tasks are the executor's before tools or output can arrive.
+    this.kernel.given(inputs.map(input => ({ messageId: input.messageId, about: this.about(input) })), sessionId, inputs[0].messageId);
+    this.offered = batch;
+    this.runs.forgetWindows();
+    const given = this.current === turn && !turn.stopped && !this.hub.stopping
+      ? backend.prompt(sessionId, content, { ...inputs[0].origin, turnId: turn.id })
+      : Promise.reject(RpcError.cancelled());
+    const bound = () => this.binding.backend === backend && this.rec.backendSessionId === sessionId;
+    given.then(
+      (messageId) => {
+        if (bound()) this.batchInserted(batch, this.offered === batch ? this.runs.windowOf(messageId) : undefined, messageId);
+      },
+      (e) => {
+        if (!bound()) return;
+        if (this.offered === batch) this.offered = undefined;
+        this.batchRefused(batch, e);
+        if (this.current === turn && !turn.stopped && !turn.recovering) {
+          for (const input of turn.held.splice(0)) this.send([input]);
+          this.publishQueue();
+        }
+      },
+    );
+    this.publishQueue();
+  }
+
+  /**
+   * A prompt got into the conversation: the backend showed it, or answered it. What the hub held until then goes now,
+   * each on its own. `window`: the run it was shown in.
+   */
+  private batchInserted(batch: PromptBatch, window?: InsertionWindow, backendMessageId?: string): void {
+    const turn = this.current;
+    // In already, or its turn is over: what became of it was settled then.
+    if (!turn || !batch.inputs.every((i) => turn.inputs.includes(i) && unanswered(i))) return this.lateInsertion(batch, backendMessageId);
+    if (window?.runId) batch.runId = window.runId;
+    if (backendMessageId) batch.backendMessageId = backendMessageId;
+    // A later prompt held by the backend belongs to the next execution of this same logical turn. The first
+    // prompt's receipt may simply follow the idle of its own execution, in which case its end must be retained.
+    if (turn.runEnd && !turn.stopped && batch.runId !== this.runs.last?.id) turn.runEnd = undefined;
+    // A native echo can precede its response and the whole execution can finish in between.
+    // Correlation settles that completed execution without inventing a new run or retagging old output.
+    if (!turn.runEnd && window?.end && this.runs.current?.turnId !== turn.id) turn.runEnd = window.end;
+    turn.inserted = true;
+    this.runs.inserted(turn.id);
+    // Input inserted into an autonomous execution claims it from this point; earlier output keeps its null owner.
+    if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
+    if (this.runs.current?.turnId === turn.id) batch.runId = this.runs.current.id;
+    if (this.rec.contextHandoffPending) this.save({ contextHandoffPending: undefined });
+    const moved = this.rec.migratedFrom;
+    if (moved && moved.pending !== false && batch.prefaces.includes(migrationPreface(this.agentId, moved))) {
+      this.save({ migratedFrom: { ...moved, pending: false } });
+    }
+    for (const input of batch.inputs) {
+      input.in = true;
+      this.receipt(input, true);
+    }
+    if (this.offered === batch) {
+      this.offered = undefined;
+      this.runs.forgetWindows();
+    }
+    for (const input of turn.held.splice(0)) this.send([input]);
+    this.publishQueue();
+    this.endIfOver(turn);
+  }
+
+  /** A receipt that comes after its turn moved on settles only input recorded as of uncertain insertion. */
+  private lateInsertion(batch: PromptBatch, backendMessageId?: string): void {
+    for (const input of batch.inputs) if (input.outcome !== "inserted" && batch.backendSessionId === this.rec.backendSessionId &&
+      this.hub.state.ledger.get(input.messageId)?.state === "insertion_uncertain") {
+      batch.backendMessageId = backendMessageId;
+      input.in = true;
+      this.receipt(input, true);
+    }
+  }
+
+  /**
+   * The backend did not take a prompt. Not taken (-32800), its inputs are unsent again: a user stop discards them, else
+   * they wait in the turn and are given in the next one (`end`). Refused for another reason, their sender is told why,
+   * and a turn that has nothing in the conversation yet fails with it.
+   */
+  private batchRefused(batch: PromptBatch, e: unknown): void {
+    const turn = this.current;
+    if (!turn || !batch.inputs.every((i) => turn.inputs.includes(i) && unanswered(i))) return;
+    if (e instanceof RpcError && e.code === RpcError.CANCELLED) {
+      this.kernel.declined(batch.inputs.map((i) => i.messageId));
+      this.context.restore(batch);
+      for (const input of batch.inputs) {
+        input.batch = undefined;
+        if (turn.stopped) { this.removeInput(input); this.discard(input); }
+      }
+      return this.endIfOver(turn, true);
+    }
+    if (e instanceof RpcError && e.code === CONNECTION_CLOSED) return this.end({ stopReason: "error", failure: new RpcError(CONNECTION_CLOSED,
+      "The connection ended before insertion could be confirmed. The original input was preserved; verify the outcome before continuing.", { errorKind: "execution_uncertain" }) });
+    if (contextOverflow(e) && this.canRecover(turn)) return void this.recover(turn, e);
+    // What came in front of it (instructions, a handoff) was not given: it goes in front of the next prompt.
+    this.context.restore(batch);
+    for (const input of batch.inputs) {
+      this.removeInput(input);
+      this.discard(input, e);
+    }
+    // The turn could not begin: what it was to begin with fails with it, its task too (`turnEnded`).
+    if (!turn.inserted) this.end({ stopReason: "error", failure: e });
+  }
+
+  /**
+   * End the turn if it is over. Only the end of its own execution ends it, or, once stopped, the backend's idle; and
+   * then only once every input it gave has its receipt, unless that execution failed. After a refusal or a stop
+   * (`withdrawn`), a turn that has nothing in the conversation or on its way is over at once.
+   */
+  private endIfOver(turn: Turn, withdrawn = false): void {
+    if (withdrawn && !turn.inserted && !turn.inputs.some((i) => i.batch)) return this.end({ stopReason: "cancelled" });
+    const ran = !!turn.runEnd || !this.runs.current && !!turn.stopped;
+    // The work that ended was not this turn's: the backend has not taken its first input yet.
+    if (!ran || !turn.inserted && !turn.stopped) return;
+    // A prompt receipt can follow idle. Wait for it on normal completion and stop; a failed execution instead
+    // cancels and fences the unanswered requests in end(), so a broken backend cannot hold the turn forever.
+    if (!turn.runEnd?.failure && turn.inputs.some(unanswered)) return;
+    this.end(turn.runEnd ?? { stopReason: "cancelled" });
+  }
+
+  private end(end: TurnEnd): void {
+    const turn = this.current;
+    if (!turn) return;
+    const source = this.source(turn.id);
+    if (end.failure && contextOverflow(end.failure) && this.canRecover(turn)) return void this.recover(turn, end.failure);
+    if (this.runs.current?.turnId === turn.id) this.finishRun(end);
+    if (!turn.stopped) for (const update of turn.refusalChunks ?? []) this.feed.emit(update);
+    turn.refusalChunks = [];
+    // An async question can still be answered in an idle main conversation after a normal end; a stop or a failure
+    // retires every request of the turn.
+    this.hub.requests.cancel(this, !turn.stopped && !end.failure && end.stopReason === "end_turn" ? "held" : "turn");
+    const inserted = turn.inputs.filter((i) => i.in || i.outcome === "inserted").map((i) => i.messageId);
+    // Input the backend was given and did not answer: it may still have it, and run it later.
+    const unsure = turn.inputs.some(unanswered);
+    const next = this.settleInputs(turn, end);
+    this.current = undefined;
+    if (this.stopTimer) clearTimeout(this.stopTimer);
+    this.stopTimer = undefined;
+    this.offered = undefined;
+    this.publishQueue();
+    this.turnChanged();
+    // A stop keeps the backend process: ACP v2 `session/cancel` ends only foreground work, so the backend's background
+    // work goes on, and the idle it answered with means the stopped foreground is over. A late request of that turn
+    // is told apart by its tool call's run (requestScope), not by replacing the process.
+    // A failure is different: it ends without that idle, and the backend may still run the input it did not answer,
+    // which the next turn could not tell from its own. So the old process is fenced; the next turn resumes the backend
+    // session in a new one.
+    if (end.failure && unsure && this.binding.backend) {
+      this.binding.backend.cancel(this.rec.backendSessionId!);
+      this.binding.retire("failed", this.rec.backendSessionId);
+    }
+    this.context.persist();
+    this.report(turn, end, source, inserted, next.length > 0);
+    this.feed.showState("idle", end);
+    turn.done.resolve(end);
+    if (!end.failure) this.save({ contextRecovery: undefined });
+    if (next.length && !this.hub.stopping) return this.resume(next);
+    this.renewIfLong(end.failure);
+    this.pump();
+  }
+
+  /**
+   * What becomes of the inputs of an ending turn that are not in the conversation. Ended, what the backend did not take
+   * is the next turn's: returned (3.1, 5). Stopped or failed, nothing of it is given again (docs/TURN-LIFECYCLE.md 5):
+   * what the backend was given and did not answer is in doubt; what it was not given is discarded. While the hub stops,
+   * what never reached the backend stays in the inbox instead: the next start settles it.
+   */
+  private settleInputs(turn: Turn, end: TurnEnd): Input[] {
+    const out = turn.inputs.filter((i) => !i.in);
+    // A prompt the turn ends without having in the conversation took prefaces along: they are owed still.
+    const unsent = out.find((i) => i.batch);
+    if (unsent) this.context.restore(unsent.batch!);
+    if (!turn.stopped && !end.failure) return out;
+    if (turn.started || !this.hub.stopping) for (const input of out) {
+      if (input.batch) this.discard(input, new RpcError(-32603, "Sending was interrupted before confirmation.", { errorKind: "execution_uncertain" }), "uncertain");
+      else this.discard(input, end.failure);
+    }
+    return [];
+  }
+
+  /**
+   * Tell how the turn ended: the kernel (`turnEnded`, for the task the turn ran for), the observers (`turn.ended`),
+   * and the user, where it failed. While the hub stops, nothing is acknowledged: the next start settles the turn's
+   * input, without giving it again.
+   */
+  private report(turn: Turn, end: TurnEnd, source: ExecutionSource, inserted: string[], continues: boolean): void {
+    const ended = () => this.lifecycle.emit("turn.ended", source, { stopReason: end.stopReason, failed: !!end.failure, ...(this.hub.stopping ? { shutdown: true } : {}) });
+    if (this.hub.stopping) return ended();
+    if (end.failure) this.hub.log(`${this.agentId}/${this.id}: turn failed: ${errorMessage(end.failure)}`);
+    // Its failure goes into the transcript, where the user sees it: the prompt that started it may have been answered long ago.
+    if (end.failure) this.feed.emit({ sessionUpdate: "session_info_update", _meta: { [TurnFailure.key]: { turnId: turn.id, message: errorMessage(end.failure), data: (end.failure as RpcError).data } } } as SessionUpdate);
+    // The user's task the turn ran for: that of its latest input that has one.
+    const taskId = (turn.inputs.findLast((i) => i.origin.taskId) ?? turn.first).origin.taskId;
+    this.hub.state.atomic(() => {
+      this.kernel.turnEnded({ taskId, stopReason: end.stopReason, failure: end.failure ? errorMessage(end.failure) : undefined, inserted, continues },
+        () => taskRecord(this.hub.state.store, this.agentId, this.id, taskId!));
+      this.hub.state.afterCommit(ended);
+      this.hub.state.afterCommit(() => this.hub.agentChanged(this.agentId));
+    });
+  }
+
+  private turnChanged(): void {
+    const time = Date.now();
+    const last = this.turnWindows.at(-1);
+    if (last && last.endedAt === undefined) last.endedAt = time;
+    if (this.current) this.turnWindows.push({ id: this.current.id, startedAt: time });
+    if (this.turnWindows.length > 128) this.turnWindows.shift();
+    this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
+  }
+
+  // ---- context recovery ---------------------------------------------------
+
+  /** Only an explicit refusal with no observed output/tools may replay. No task failure/notification is published yet. */
+  private canRecover(turn: Turn): boolean {
+    return !turn.stopped && !turn.recovering && !turn.executed && !this.hub.stopping &&
+      (turn.recoveryAttempts ?? 0) < this.hub.policy(this.agentId).recoveryAttempts;
+  }
+
+  /**
+   * Give the turn's input again on a context that fits: first the backend compacts the conversation in its own session
+   * (`BackendBinding.compact`); only if it cannot does the conversation go on in a new backend session with a handoff.
+   * `failed`: the backend refused the context; else it is renewed before the turn's first prompt.
+   */
+  private async recover(turn: Turn, error: unknown, failed = true): Promise<void> {
+    if (this.current !== turn || turn.recovering) return;
+    turn.recovering = true;
+    this.offered = undefined;
+    this.finishRun({ stopReason: "error", failure: error });
+    turn.refusalChunks = [];
+    turn.started = false;
+    if (failed) turn.recoveryAttempts = (turn.recoveryAttempts ?? 0) + 1;
+    const used = this.context.used;
+    // This is a conservative renewal policy from observed rejection, not a discovered API capacity.
+    const renewAt = failed && used && used > 8192 ? Math.floor(used * 0.7) : this.rec.contextRenewAt;
+    this.save({ contextRenewAt: renewAt, contextRecovery: { messageId: turn.first.messageId, attempts: turn.recoveryAttempts ?? 0 } });
+    this.hub.log(`${this.agentId}/${this.id}: recovering context (${turn.recoveryAttempts ?? 0}); ${errorMessage(error)}`);
+    const compacted = !turn.compactTried && this.binding.mayCompact() && await this.binding.compact(turn);
+    if (this.current !== turn) return;
+    try {
+      if (compacted) {
+        this.save({ compact: undefined });
+        this.turnChanged();
+      } else await this.renewForRecovery(turn);
+      if (this.current !== turn) return;
+      turn.recovering = false;
+      if (turn.stopped) return this.end({ stopReason: "cancelled" });
+      this.giveAgain(turn);
+    } catch (failure) {
+      if (this.current !== turn) return;
+      turn.recovering = false;
+      this.end({ stopReason: "error", failure });
+    }
+  }
+
+  /** The conversation goes on in a new backend session, bound within 30 seconds. */
+  private async renewForRecovery(turn: Turn): Promise<void> {
+    this.binding.release("recovering", { renew: true, compact: undefined });
+    this.turnChanged();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.binding.ensure(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            if (this.current === turn) this.hub.backends.stop(this.agentId);
+            reject(new Error("Context recovery timed out while opening the backend."));
+          }, 30_000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The turn's input, given again after recovery. Existing receipts stay valid; only the new backend's insertion is
+   * reset. Keep original order and tasks.
+   */
+  private giveAgain(turn: Turn): void {
+    for (const input of [...turn.inputs]) {
+      const given = input.item && this.kernel.submission(input.item);
+      if (isVeto(given)) { this.removeInput(input); this.discard(input, new Error(given.veto), "refused"); continue; }
+      if (given) input.content = given;
+      input.in = false;
+      input.batch = undefined;
+    }
+    if (!turn.inputs.length) return this.end({ stopReason: "cancelled" });
+    turn.inserted = false;
+    turn.started = true;
+    turn.runEnd = undefined;
+    this.runs.forgetLast();
+    turn.held = [];
+    this.send([...turn.inputs]);
+  }
+
+  // ---- the user's stop ----------------------------------------------------
 
   /**
    * The user's stop is committed (Delivery.userStop): what the session holds of the stopped work goes, and the backend
@@ -1715,24 +1110,27 @@ export class LiveSession {
     this.hub.requests.cancel(this, "turn");
     for (const input of this.queue.splice(0)) this.discard(input);
     const turn = this.current;
-    if (!turn || turn.cancelledBy) return;
-    turn.cancelledBy = "user";
+    if (!turn || turn.stopped) return;
+    turn.stopped = true;
     this.hub.hooks.emit("acp.turn_changed", { agentId: this.agentId, sessionId: this.id });
-    for (const input of turn.inputs.filter((i) => !i.in && !i.sent)) {
-      this.drop(input);
+    for (const input of turn.inputs.filter((i) => !i.in && !i.batch)) {
+      this.removeInput(input);
       this.discard(input);
     }
     if (!turn.started) return this.end({ stopReason: "cancelled" });
-    this.stopTimer = setTimeout(() => {
-      if (this.current !== turn) return;
-      this.hub.log(`${this.agentId}/${this.id}: user stop timed out; closing the old backend`);
-      // Close the transport before a new turn can bind: old replies and tools must not reach new work.
-      this.backend?.stop();
-      this.retireBackend("stop_timed_out");
-      this.save({ backendSessionId: undefined, renew: "stopped" });
-      this.end({ stopReason: "cancelled" });
-    }, 10_000);
-    this.backend?.cancel(this.rec.backendSessionId!);
-    this.settle();
+    this.stopTimer = setTimeout(() => this.stopTimedOut(turn), 10_000);
+    this.binding.backend?.cancel(this.rec.backendSessionId!);
+    this.endIfOver(turn, true);
+  }
+
+  /** The backend did not answer the stop: its process is closed, and the next turn continues in a new backend session. */
+  private stopTimedOut(turn: Turn): void {
+    if (this.current !== turn) return;
+    this.hub.log(`${this.agentId}/${this.id}: user stop timed out; closing the old backend`);
+    // Close the transport before a new turn can bind: old replies and tools must not reach new work.
+    this.binding.backend?.stop();
+    this.binding.retire("stop_timed_out");
+    this.save({ backendSessionId: undefined, renew: "stopped" });
+    this.end({ stopReason: "cancelled" });
   }
 }

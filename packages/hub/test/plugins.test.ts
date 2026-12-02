@@ -141,7 +141,7 @@ test("conversations get the active plugins in name order; only a change restarts
   assert.match(hub.systemPromptFor(agent), /alpha\nzeta/);
   const stopped: string[] = [];
   (hub as any).backends = { stop: (id: string) => stopped.push(id) };
-  session.toolsKey = hub.toolsKeyFor(session);
+  session.binding.toolsKey = hub.toolsKeyFor(session);
   put("global", "unused", null, {});
   setPluginEnabled("global", "nothing-there", false);
   hub.applyTools();
@@ -188,7 +188,7 @@ test("only installed stdio plugins receive a publication credential, fenced at e
   // Exercise the actual resume fallback and capture what the backend would give each stdio process.
   session.save({ backendSessionId: "prior" });
   hub.backends.for = async () => backend as unknown as Backend;
-  await session.ensureBackend();
+  await session.binding.ensure();
   assert.equal(granted.length, 2);
   assert.notEqual(granted[0], granted[1]);
   assert.equal(hub["publisher"](granted[0]), undefined);
@@ -196,7 +196,7 @@ test("only installed stdio plugins receive a publication credential, fenced at e
   hub.rotateBridge(session);
   assert.equal(hub["publisher"](granted[1]), undefined);
   session.onBackendGone(backend as unknown as Backend, "closed");
-  await session.ensureBackend();
+  await session.binding.ensure();
   const rebound = granted.at(-1)!;
   assert.deepEqual(hub["publisher"](rebound), { session, pluginId: "reports" });
   session.onBackendGone(backend as unknown as Backend, "closed");

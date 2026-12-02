@@ -57,7 +57,7 @@ try {
   };
 
   const first = await turn("请记住这个暗号：蓝鲸-4711。现在只回复“好的”。");
-  console.log(`turn 1: ${JSON.stringify(first.trim())}; used ${session.composerState().used} of ${session.composerState().size}`);
+  console.log(`turn 1: ${JSON.stringify(first.trim())}; used ${session.composer.state().used} of ${session.composer.state().size}`);
   assert.equal(session.rec.compact, true, "the first turn ends past the 10K limit: the next input is compacted first");
   const backendId = session.rec.backendSessionId;
 
@@ -65,7 +65,7 @@ try {
   const rec = hub.session(sessionId).rec;
   const updates = hub.state.store.read(Paths.transcript(session.agentId, sessionId)).map((r: any) => r.update);
   const kinds = updates.flatMap((u: any) => u._meta?.[Boundaries.key]?.kind ?? []);
-  console.log(`turn 2: ${JSON.stringify(second.trim())}; used ${hub.session(sessionId).composerState().used}; boundaries ${JSON.stringify(kinds)}`);
+  console.log(`turn 2: ${JSON.stringify(second.trim())}; used ${hub.session(sessionId).composer.state().used}; boundaries ${JSON.stringify(kinds)}`);
   console.log(log.filter((l) => /compact|recover|renew/i.test(l)).join("\n"));
   assert.ok(kinds.includes("compacted"), "the backend compacted the conversation");
   assert.ok(!kinds.includes("renewed"), "no new backend session with a handoff");

@@ -37,7 +37,7 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 | `message.ledger` | 台账的每次变化：接受（`submitted`）、写入后端前（`offered`）、-32800（清除 `offered`）、插入回执、turn 结束（`inserted_unprocessed`）、撤回与拒收、重启结算 | `LedgerEntry`：`state`、`discardReason`、`taskId`、`offered` 等 |
 | `session.opened` / `session.closed` | 会话登记时 / 中枢关闭或清理删除的会话时 | `LifecycleEvent`，data：`{ restored }` / `{ reason }` |
 | `session.bound` | 后端会话绑定成功（恢复或新建） | data：`{ resumed }` |
-| `session.unbound` | 后端绑定结束：进程退出或断开（`onBackendGone`），或中枢主动关闭进程（`retireBackend`：上下文换新、清空、turn 失败、恢复上下文、停止超时） | data：`{ reason }` |
+| `session.unbound` | 后端绑定结束：进程退出或断开（`onBackendGone`），或中枢主动关闭进程（`BackendBinding.retire`：上下文换新、清空、turn 失败、恢复上下文、停止超时） | data：`{ reason }` |
 | `session.background_changed` | 后端的后台列表变化 | data：`{ items }`，每项带来源 |
 | `turn.started` | turn 建立时（绑定后端之前） | source 带新 turnId；data：`{ taskId }`，开这一轮的输入所属任务 |
 | `turn.ended` | turn 结束、其结局（台账与任务）提交之后；中枢关闭中则不提交，直接发出 | data：`{ stopReason, failed, shutdown? }` |
@@ -53,7 +53,7 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 - **合并**：`acp.turn_ended` 与 `turn.ended` 是同一时刻的同一件事，删去前者；载荷并入 `turn.ended` 的 data（`stopReason`、`failed`）。中枢关闭中的 turn 结束原来只发 `turn.ended`，现在两种情形都只发这一个。
 - **合并**：`message.insertion_receipt`、`message.discarded`、`message.withdrawn` 都是 `message.ledger` 上同一次状态变化的另一种说法（回执即 `inserted` / `discarded_unseen` / `insertion_uncertain`，丢弃与撤回即 `discarded_unseen`），删去，统一由 `message.ledger` 报告。原来 `-32800` 清除 `offered` 不发事件，现在也发。
 - **删除**：`message.routed` 是内核通知 Delivery 去投递的内部事件，现在 Delivery 直接调用；投递与否由 `message.pre_deliver` 裁决。该裁决不再选择 `turn` / `interject` 去向：并入运行中的 turn 还是自成一轮由会话状态决定，内核不知道 turn。
-- **调整时机**：`session.unbound` 原来只在后端进程退出时发，中枢主动关闭进程（`retireBackend`）时漏发；现在都发并带原因。`acp.turn_changed` 原来在用户停止提交之前发，现在在提交之后、turn 真正标记为停止时发。`turn.started` 的载荷由 `taskIds` 数组改为单个 `taskId`。
+- **调整时机**：`session.unbound` 原来只在后端进程退出时发，中枢主动关闭进程（`BackendBinding.retire`）时漏发；现在都发并带原因。`acp.turn_changed` 原来在用户停止提交之前发，现在在提交之后、turn 真正标记为停止时发。`turn.started` 的载荷由 `taskIds` 数组改为单个 `taskId`。
 - **保留**：`task.changed` 与 `task.created` / `task.started` / `task.ended` 有重叠，前者是给显示用的全量流，后三者是扩展挂接的生命周期节点（`task.ended` 还带结束前的状态）；`acp.session_renewed` 与 `session.bound` 不同时：前者在上下文边界写入时（清空时下一次绑定前就发），后者在后端会话绑定成功时。
 - **默认处理者**：内核不再为 `acp.pre_unowned_run`、`message.pre_deliver` 注册默认处理者；没有处理者时载荷原样通过，即默认行为。
 - **请求不设钩子点，也不由观察点驱动**：授权、表单、URL 交互（`requests.ts`）的撤销必须同步生效，观察点是提交后异步分发的，不能用来撤销，所以由会话在状态变化处直接调用 `Requests.cancel`，与相应观察点同一时刻：turn 建立时撤销旧 turn 的请求，先于 `turn.started`；turn 结束时撤销本轮请求（正常结束保留异步问题），先于 `turn.ended`；用户停止撤销本轮请求，先于 `acp.turn_changed`；换绑（`bind`，先于 `session.bound`）、进程退出（先于 `session.unbound`）、中枢关闭进程（`retireBackend` → `rotateBridge`，紧随 `session.unbound`）撤销该绑定的全部请求。前后顺序只在同一同步段内不同，观察者总是看到撤销之后的状态，无需调整。请求的打开与结算只通过 `agentChanged` 刷新客户端看到的状态（等你回答、后台提问、归档可否），不是扩展接口，不另加钩子点。

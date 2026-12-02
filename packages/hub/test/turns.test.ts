@@ -61,10 +61,10 @@ function setup(t: test.TestContext, reopen?: string) {
       },
       cancel() { effects.push("cancel"); for (const reject of pending) reject(RpcError.cancelled()); pending.clear(); }, close(id: string) { effects.push(`close ${id}`); }, stop() { effects.push("close transport"); },
     };
-    (session as any).ensureBackend = async () => {
-      if (!(session as any).backend) {
-        (session as any).backend = backend;
-        (session as any).setup = { availableCommands: [] };
+    (session.binding as any).ensure = async () => {
+      if (!(session.binding as any).backend) {
+        (session.binding as any).backend = backend;
+        (session.binding as any).setup = { availableCommands: [] };
         session.save({ backendSessionId: `backend-${to.agentId}-${++generation}`, renew: undefined, contextEpoch: (session.rec.contextEpoch ?? 0) + 1 });
       }
       return backend;
@@ -96,7 +96,7 @@ function setup(t: test.TestContext, reopen?: string) {
     heldReplies.delete(id); reply.resolve(`receipt:${id}`);
   };
   const unread = (id: string) => {
-    if (!(session as any).sendingBatch) heldMessageIds.add(id);
+    if (!(session as any).offered) heldMessageIds.add(id);
     const item: MailItem = { id, to: B, from: { kind: "user" }, kind: "message", prompt: [text(id)], ts: "" };
     state.commit([ops.enqueue(item)]);
     kernel.mark(id, "submitted");
@@ -155,8 +155,8 @@ test("context refusal recovers the same task without publishing a terminal resul
 
 test("a prompt rejection for overflow retires the backend before another turn", async (t) => {
   const { session, A, B, give, settle } = setup(t);
-  await (session as any).ensureBackend();
-  const backend = (session as any).backend;
+  await (session.binding as any).ensure();
+  const backend = (session.binding as any).backend;
   backend.prompt = async () => { throw new RpcError(-32603, "Internal error: Prompt is too long"); };
   give(B, "rejected prompt"); await settle();
   assert.equal(session.busy, false);
@@ -242,7 +242,7 @@ test("user cancellation during binding recovery cannot resume the old task", asy
   const { session, kernel, state, A, B, give, settle, hub } = setup(t);
   const task = give(B, "cancel recovery"); await settle();
   let finish!: () => void;
-  (session as any).ensureBackend = () => new Promise<void>((resolve) => { finish = resolve; });
+  (session.binding as any).ensure = () => new Promise<void>((resolve) => { finish = resolve; });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long" } });
   assert.equal(session.current!.recovering, true);
   hub.delivery.userStop(session);
@@ -258,9 +258,9 @@ test("a refusal is compacted in the same backend session first; a user stop duri
     const task = give(B, "compact first"); await settle();
     const backendId = session.rec.backendSessionId;
     const asked: string[] = [];
-    const backend = (session as any).backend;
+    const backend = (session.binding as any).backend;
     backend.conn = { request: async (_method: string, p: any) => { asked.push(p.prompt[0].text); return {}; } };
-    (session as any).setup = { availableCommands: [{ name: "compact" }] };
+    (session.binding as any).setup = { availableCommands: [{ name: "compact" }] };
     const before = prompts.length;
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long" } });
     await settle();
@@ -291,9 +291,9 @@ test("a refusal is compacted in the same backend session first; a user stop duri
 test("user input during context recovery joins that turn before backend insertion", async (t) => {
   const { session, say, B, give, settle, prompts } = setup(t);
   const task = give(B, "recovering work"); await settle();
-  const bind = (session as any).ensureBackend;
+  const bind = (session.binding as any).ensure;
   let finish!: () => void;
-  (session as any).ensureBackend = async () => { await new Promise<void>(resolve => { finish = resolve; }); return bind(); };
+  (session.binding as any).ensure = async () => { await new Promise<void>(resolve => { finish = resolve; }); return bind(); };
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { code: -32603, message: "Internal error: Prompt is too long" } });
   assert.equal(session.current!.recovering, true);
   const turn = session.current!;
@@ -311,8 +311,8 @@ test("handoff content yields budget to the new instructions without losing its r
   const body = "historical decision\n".repeat(2000);
   const { ref, relativeFile } = contextRef(hub.paths, session.agentId, body);
   session.save({ contextCheckpoint: ref });
-  (session as any).handoffPreface = body;
-  session.preface(body);
+  (session.context as any).handoffPreface = body;
+  session.context.preface(body);
   const task = give(B, "x".repeat(20000)); await settle();
   assert.equal(session.current?.inserted, true);
   assert.ok(prompts[0].includes(relativeFile));
@@ -323,7 +323,7 @@ test("handoff content yields budget to the new instructions without losing its r
 test("a migrated conversation that saw the old tool learns its file on resume, once inserted", async t => {
   const { session, hub, idle, prompts, settle } = setup(t);
   const { ref, relativeFile } = contextRef(hub.paths, session.agentId, "older decision");
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   const moved = { ref, agentId: "a", sessionId: "sa", title: "Previous", backend: "old" };
   session.save({ migratedFrom: moved });
   hub.systemPromptFor = () => "agent instructions";
@@ -334,7 +334,7 @@ test("a migrated conversation that saw the old tool learns its file on resume, o
     if (rejectResume && method === "session/resume") throw Error("unknown backend session");
     return { sessionId: "next" };
   } } });
-  await (session as any).bind(backend);
+  await (session.binding as any).bind(backend);
   const receipt = deferred<string>();
   const offer = backend.prompt.bind(backend);
   backend.prompt = async (...args) => { await offer(...args); return receipt.promise; };
@@ -353,13 +353,13 @@ test("a migrated conversation that saw the old tool learns its file on resume, o
   assert.ok(!prompts.at(-1)!.includes(relativeFile), "the file notice is not sent on each turn");
   idle(); await settle();
 
-  await (session as any).bind(backend);
+  await (session.binding as any).bind(backend);
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Continue after reconnecting")] }).inserted.promise;
   assert.ok(prompts.at(-1)!.includes(relativeFile), "a new binding can rediscover the file");
   idle(); await settle();
 
   rejectResume = true;
-  await (session as any).bind(backend);
+  await (session.binding as any).bind(backend);
   assert.equal(session.rec.migratedFrom, undefined);
   await session.enqueue({ origin: { kind: "user" }, prompt: [text("Start fresh")] }).inserted.promise;
   assert.ok(!prompts.at(-1)!.includes(relativeFile), "failed resume never reintroduces the old history");
@@ -384,9 +384,9 @@ test("a clear retires the migrated snapshot, including clears recorded by older 
 
 test("a late receipt from the refused binding cannot land the replacement's input", async (t) => {
   const { session, A, B, give, settle } = setup(t);
-  await (session as any).ensureBackend();
+  await (session.binding as any).ensure();
   const replies: (() => void)[] = [];
-  (session as any).backend.prompt = () => {
+  (session.binding as any).backend.prompt = () => {
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
     return new Promise<void>((resolve) => replies.push(resolve));
   };
@@ -409,7 +409,7 @@ test("execution evidence survives restart and prevents an interrupted input bein
   const reloaded = new State(state.store); reloaded.load();
   assert.equal(reloaded.sessions.get(B.sessionId)!.contextExecution!.messageId, item.id);
   const restarted = new LiveSession(hub, reloaded.sessions.get(B.sessionId)!);
-  (restarted as any).ensureBackend = () => { throw new Error("must not replay"); };
+  (restarted.binding as any).ensure = () => { throw new Error("must not replay"); };
   hub.live.set(B.sessionId, restarted);
   const count = prompts.length;
   restarted.enqueue({ item, origin: { ...item.from, messageId: item.id, taskId: task.id, role: "task" }, prompt: [text(task.instructions)] });
@@ -439,11 +439,11 @@ test("confirmed stop preserves the backend while rejecting old turn-tagged updat
 test("a stop keeps the backend process and session; a late request of the stopped turn is not the new turn's", async (t) => {
   const { session, give, settle, stop, idle, effects, A, B } = setup(t);
   const task = give(B, "old work"); await settle();
-  const backend = (session as any).backend, backendSessionId = session.rec.backendSessionId!, token = session.bridgeToken;
+  const backend = (session.binding as any).backend, backendSessionId = session.rec.backendSessionId!, token = session.bridgeToken;
   session.onBackendUpdate({ sessionUpdate: "tool_call", toolCallId: "old-tool", title: "old tool", status: "in_progress" } as any);
   stop(task); await settle(); idle("cancelled"); await settle();
   assert.ok(!effects.includes("stop process") && !effects.includes("revoke"), "nothing is fenced off by replacing the process");
-  assert.equal((session as any).backend, backend);
+  assert.equal((session.binding as any).backend, backend);
   assert.equal(session.rec.backendSessionId, backendSessionId);
   assert.equal(session.bridgeToken, token);
   give(B, "new work"); await settle();
@@ -481,7 +481,7 @@ test("a turn that ends normally keeps its backend process: no restart, its promp
   idle(); await settle();
   assert.ok(!effects.includes("stop process"), "ended normally: nothing late to fence off");
   assert.ok(!effects.includes("revoke"));
-  assert.ok((session as any).backend, "the same process serves the next turn");
+  assert.ok((session.binding as any).backend, "the same process serves the next turn");
   assert.equal(session.rec.backendSessionId, backendId, "and the same backend session");
 });
 
@@ -511,7 +511,7 @@ test("after a restart, what the backend had already taken in is not given again;
 
 test("a prompt whose connection closes before its receipt is uncertain: kept, said so, never given again", async (t) => {
   const { state, session, give, settle, prompts, A, B } = setup(t);
-  const backend = await (session as any).ensureBackend();
+  const backend = await (session.binding as any).ensure();
   backend.prompt = async (_id: string, blocks: any[]) => { prompts.push(blocks.map((b) => b.text).join("\n")); throw new RpcError(CONNECTION_CLOSED, "backend: connection closed"); };
   const task = give(B, "maybe taken"); await settle();
   const entry = [...state.ledger.values()].find((e) => e.taskId === task.id)!;
@@ -524,7 +524,7 @@ test("a prompt whose connection closes before its receipt is uncertain: kept, sa
 
 test("after a restart, neither an unanswered nor a declined pre-restart input is replayed", async (t) => {
   const first = setup(t);
-  const backend = await (first.session as any).ensureBackend();
+  const backend = await (first.session.binding as any).ensure();
   backend.prompt = (_id: string, blocks: any[]) => { first.prompts.push(blocks.map((b: any) => b.text).join("\n")); return new Promise<string>(() => {}); };
   const task = first.give(first.B, "power lost"); await first.settle();
   const offered = [...first.state.ledger.values()].find((e) => e.taskId === task.id)!;
@@ -559,7 +559,7 @@ test("while the hub stops, no turn starts: what waits runs on the next start", a
   give(B, "one"); await settle();
   const sent = prompts.length;
   hub.stopping = true;
-  session.onBackendGone((session as any).backend, "exited (SIGTERM)");
+  session.onBackendGone((session.binding as any).backend, "exited (SIGTERM)");
   await settle();
   const second = give(B, "two"); await settle();
   assert.equal(prompts.length, sent, "the waiting task is not given to the model");
@@ -569,8 +569,8 @@ test("while the hub stops, no turn starts: what waits runs on the next start", a
 
 test("a first prompt the backend refuses for another reason than a stop keeps its handoff for the next prompt", async (t) => {
   const { session, give, settle, prompts, A, B } = setup(t);
-  (session as any).prefaces = ["[handoff] what came before"];
-  const backend = await (session as any).ensureBackend();
+  (session.context as any).prefaces = ["[handoff] what came before"];
+  const backend = await (session.binding as any).ensure();
   const realPrompt = backend.prompt;
   let refuse = true;
   backend.prompt = async (id: string, blocks: any[]) => {
@@ -594,7 +594,7 @@ test("native compaction progress and enriched completion describe one boundary p
   const updates = () => state.store.read(Paths.transcript(B.agentId, B.sessionId)).map(r => r.update);
   const boundaries = () => updates().flatMap(u => u._meta?.[Boundaries.key] ?? []);
   assert.deepEqual(boundaries().map(b => [b.kind, b.handoff]), [["compacted", false]]);
-  assert.equal(session.composerState().used, 2500, "duplicate completion preserves the new usage");
+  assert.equal(session.composer.state().used, 2500, "duplicate completion preserves the new usage");
   assert.ok(updates().some(u => u.summary?.[0]?.text === "retained summary"), "the enriched ACP update reaches history");
 
   session.onBackendUpdate({ ...completed, compactionId: "c2" });
@@ -617,8 +617,8 @@ test("native compaction discards pre-compaction usage across idle and restart an
   assert.equal(session.rec.backendSessionId, backendId, "old occupancy cannot renew a compacted backend");
   assert.equal(session.rec.renew, undefined);
   const reopened = new LiveSession(hub, state.sessions.get(session.id)!);
-  assert.equal(reopened.composerState().used, undefined, "a restart cannot restore the pre-compaction measurement");
-  assert.equal(reopened.composerState().size, 200000);
+  assert.equal(reopened.composer.state().used, undefined, "a restart cannot restore the pre-compaction measurement");
+  assert.equal(reopened.composer.state().size, 200000);
 
   await prompt("third turn");
   session.onBackendUpdate({ sessionUpdate: "usage_update", used: 24000, size: 30000 });
@@ -649,7 +649,7 @@ test("native compaction IDs survive a Hub restart and are scoped to the backend 
 test("a turn that fails with input given and unanswered never gives it again: it is in doubt, and its task fails as unconfirmed", async (t) => {
   const { session, state, effects, prompts, say, give, settle, B } = setup(t);
   const task = give(B, "work"); await settle();
-  const backend = (session as any).backend;
+  const backend = (session.binding as any).backend;
   backend.prompt = (_id: string, blocks: any[]) => { prompts.push(blocks.map((b: any) => b.text).join("\n")); return new Promise<string>(() => {}); };
   const spoken = say(B, "change it to blue"); await settle();
   assert.equal(state.ledger.get(spoken)?.offered?.backendSessionId, session.rec.backendSessionId, "given to the backend, and not answered");
@@ -708,7 +708,7 @@ test("a backend update cannot impersonate a plugin publication in live or persis
 
 test("autonomous backend runs have durable boundaries without creating turns, tasks or busy state", async (t) => {
   const { session, state, B, hooks, settle, effects } = setup(t);
-  await session.ensureBackend();
+  await session.binding.ensure();
   const events: any[] = [], shown: any[] = [];
   hooks.decider("acp.pre_unowned_run", (p: any) => { events.push(["pre", p.run]); return p; });
   hooks.on("acp.run_started", (event: any) => { events.push(["start", event.run]); });
@@ -741,8 +741,8 @@ for (const afterAnswer of [false, true]) test(afterAnswer
   ? "a native async reply racing a submitted prompt cannot claim its turn without insertion"
   : "an unowned run ending while a new prompt waits cannot finish or execute that turn", async (t) => {
   const { session, state, hub, B, settle } = setup(t);
-  const backend = await session.ensureBackend();
-  if (afterAnswer) session.expectAsyncReplyRun("earlier-turn");
+  const backend = await session.binding.ensure();
+  if (afterAnswer) session.runs.expectReply("earlier-turn");
   else session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   let receipt!: () => void;
   (backend as any).prompt = () => new Promise<void>(resolve => { receipt = resolve; });
@@ -783,7 +783,7 @@ test("only a live conversation that is not stopping accepts an async answer betw
     hub.requests = new Requests(hub);
     const answer = deferred<{ action: "accept"; content: { choice: string } }>();
     session.clients.add({ forms: true, conn: { notify() {}, request: () => answer.promise } } as any);
-    const backend = await session.ensureBackend(), receipt = deferred<string>();
+    const backend = await session.binding.ensure(), receipt = deferred<string>();
     backend.prompt = () => {
       session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
       return receipt.promise;
@@ -812,11 +812,11 @@ test("completed standalone async follow-ups do not hold the next prompt open whe
   const { session, state, A, B, give, idle, settle } = setup(t);
   give(B, "ask two questions"); await settle();
   const origin = session.current!.id;
-  session.expectAsyncReplyRun(origin);
-  session.expectAsyncReplyRun(origin);
+  session.runs.expectReply(origin);
+  session.runs.expectReply(origin);
   idle(); await settle();
   idle(); idle(); // Both follow-ups ran with no submitted Hub input.
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   (backend as any).prompt = async () => {
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
     assert.equal(session.acceptsTools, true);
@@ -833,9 +833,9 @@ test("completed standalone async follow-ups do not hold the next prompt open whe
 
 test("each async answer can start a separate follow-up, including while the next Hub prompt awaits insertion", async t => {
   const { session, hub, idle, settle } = setup(t);
-  const backend = await session.ensureBackend();
-  session.expectAsyncReplyRun("prior-turn");
-  session.expectAsyncReplyRun("prior-turn");
+  const backend = await session.binding.ensure();
+  session.runs.expectReply("prior-turn");
+  session.runs.expectReply("prior-turn");
   idle();
   let receipt!: (id: string) => void;
   (backend as any).prompt = () => new Promise<string>(resolve => receipt = resolve);
@@ -855,8 +855,8 @@ test("each async answer can start a separate follow-up, including while the next
 
 test("an exact native echo preceding running keeps that execution's end until its response, even across another run", async t => {
   const { session, hub, state, B, settle } = setup(t);
-  const backend = await session.ensureBackend();
-  session.expectAsyncReplyRun("prior-turn");
+  const backend = await session.binding.ensure();
+  session.runs.expectReply("prior-turn");
   let receipt!: (id: string) => void;
   (backend as any).prompt = () => new Promise<string>(resolve => receipt = resolve);
   const input = hub.delivery.fromUser(session, [text("new input")], { kind: "user", messageId: "echo-before-running" });
@@ -881,7 +881,7 @@ test("an exact native echo preceding running keeps that execution's end until it
 
 test("an insertion receipt claims an unowned run from that point, preserving earlier output attribution", async (t) => {
   const { session, state, hub, B, settle, hooks } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   const owners: (string | null)[] = [];
   hooks.on("acp.run_started", ({ run }: any) => { owners.push(run.turnId); });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
@@ -912,7 +912,7 @@ test("an insertion receipt claims an unowned run from that point, preserving ear
 
 test("owned execution can end before its prompt receipt without losing the turn end", async (t) => {
   const { session, hub, settle } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   (backend as any).prompt = async () => {
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
     session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
@@ -924,7 +924,7 @@ test("owned execution can end before its prompt receipt without losing the turn 
 
 test("a turn waits for pending prompt receipts and can own several backend executions", async (t) => {
   const { session, hub, settle, hooks } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   await hub.delivery.fromUser(session, [text("first")], { kind: "user", messageId: "multi-first" });
   await settle();
   const turn = session.current!, runs: any[] = [];
@@ -946,7 +946,7 @@ test("a turn waits for pending prompt receipts and can own several backend execu
 
 test("running never associates a later queued prompt with the first prompt's execution", async (t) => {
   const { session, hub, settle } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   (backend as any).prompt = async () => {};
   await hub.delivery.fromUser(session, [text("first")], { kind: "user", messageId: "early-first" });
   await settle();
@@ -956,7 +956,7 @@ test("running never associates a later queued prompt with the first prompt's exe
   const later = hub.delivery.fromUser(session, [text("later")], { kind: "user", messageId: "early-later" });
   await settle();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
-  assert.equal(turn.inputs.find(i => i.messageId === "early-later")!.runId, undefined);
+  assert.equal(turn.inputs.find(i => i.messageId === "early-later")!.batch?.runId, undefined);
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
   receipt(); await later; await settle();
   assert.equal(session.current, turn);
@@ -969,7 +969,7 @@ test("running never associates a later queued prompt with the first prompt's exe
 
 test("user corrections still join a pending turn while backend execution is unowned", async (t) => {
   const { session, hub, settle } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   let receipt!: () => void;
   (backend as any).prompt = () => new Promise<void>(resolve => { receipt = resolve; });
@@ -992,7 +992,7 @@ test("user corrections still join a pending turn while backend execution is unow
 
 for (const policy of ["stop", "veto", "throw"]) test(`unowned execution policy ${policy} cancels the backend without creating work`, async (t) => {
   const { session, state, effects, hooks, settle } = setup(t);
-  await session.ensureBackend();
+  await session.binding.ensure();
   hooks.decider("acp.pre_unowned_run", (p: any) => {
     if (policy === "throw") throw new Error("policy unavailable");
     return policy === "veto" ? { veto: "no autonomous work" } : { ...p, action: "stop" };
@@ -1007,7 +1007,7 @@ for (const policy of ["stop", "veto", "throw"]) test(`unowned execution policy $
 
 test("autonomous execution asks the user for itself, outside any turn", async (t) => {
   const { session, hub } = setup(t);
-  await session.ensureBackend();
+  await session.binding.ensure();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   await session.onBackendPermission({ sessionId: session.rec.backendSessionId!, title: "background write", options: [] } as any);
   assert.deepEqual(hub.requests.asked, [{ bridgeToken: session.bridgeToken, backendSessionId: session.rec.backendSessionId }]);
@@ -1037,7 +1037,7 @@ test("listed background work asks for itself while a later turn runs; stale fore
 
 test("failed user input stays in history but is not automatically added to the next prompt", async (t) => {
   const { session, state, hub, settle, prompts, idle, B } = setup(t);
-  const backend = await (session as any).ensureBackend();
+  const backend = await (session.binding as any).ensure();
   const real = backend.prompt;
   let refuse = true;
   backend.prompt = async (id: string, blocks: any[]) => {
@@ -1092,7 +1092,7 @@ test("a user stop records what it took from the model: queued user mail is shown
 
 test("while the hub stops, a turn that could not start keeps its input in the inbox for the next start", async (t) => {
   const { session, state, hub, settle, B } = setup(t);
-  (session as any).ensureBackend = async () => { hub.stopping = true; throw new Error("the agent program is gone"); };
+  (session.binding as any).ensure = async () => { hub.stopping = true; throw new Error("the agent program is gone"); };
   const client: any = { echo: true };
   void hub.delivery.fromUser(session, [text("KEEP")], { kind: "user", messageId: "k1" }, client).catch(() => {});
   await settle();
@@ -1136,7 +1136,7 @@ test("native background steps finish under their original turn while a later tur
 
 test("user prompts wait for each real insertion receipt, without waiting for turn completion", async (t) => {
   const { session, hub, settle, state } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   const replies: ((id: string) => void)[] = [];
   const offered: string[] = [];
   (backend as any).prompt = (_id: string, _blocks: any[], origin: any) => {
@@ -1160,7 +1160,7 @@ test("user prompts wait for each real insertion receipt, without waiting for tur
 
 test("an exact prompt receipt settles an unowned execution that already ended without replay or retroactive ownership", async (t) => {
   const { session, hub, state, B, settle } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   let receipt!: (id: string) => void;
   (backend as any).prompt = () => new Promise<string>(resolve => receipt = resolve);
@@ -1179,7 +1179,7 @@ test("an exact prompt receipt settles an unowned execution that already ended wi
 
 test("a durable insertion cannot survive without its history when storage fails between transaction records", async t => {
   const { hub, session, state, settle, dir, B } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   (backend as any).prompt = () => new Promise(() => {});
   void hub.delivery.fromUser(session, [text("durable original")], { kind: "user", messageId: "atomic-input" }).catch(() => {});
   await settle();
@@ -1203,7 +1203,7 @@ test("acceptance is durable with the mailbox before any backend submission", asy
 
 test("restart withdraws unsent and in-flight old work instead of giving it again", async t => {
   const first = setup(t);
-  const backend = await first.session.ensureBackend();
+  const backend = await first.session.binding.ensure();
   (backend as any).prompt = () => new Promise(() => {});
   void first.hub.delivery.fromUser(first.session, [text("old user input")], { kind: "user", messageId: "restart-first" }).catch(() => {});
   await first.settle();
@@ -1222,7 +1222,7 @@ test("restart withdraws unsent and in-flight old work instead of giving it again
 
 test("disconnect during user stop remains unconfirmed instead of claiming the model never received it", async t => {
   const { hub, session, state, settle, B } = setup(t);
-  const backend = await session.ensureBackend();
+  const backend = await session.binding.ensure();
   (backend as any).prompt = () => new Promise(() => {});
   const waiting = hub.delivery.fromUser(session, [text("possibly inserted")], { kind: "user", messageId: "stop-uncertain" }).catch(() => {});
   await settle();

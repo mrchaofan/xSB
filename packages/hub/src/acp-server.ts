@@ -91,7 +91,7 @@ export class Client {
           if (view) conn.notify("session/update", { sessionId: session.id, update: view });
         }
       }
-      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.backgroundList } });
+      conn.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "state_update", state: session.foregroundState, background: session.background.list } });
       this.attach(session);
       return { ...setup(session), _meta: sessionMeta(session) };
     });
@@ -154,7 +154,7 @@ export class Client {
       origin.messageId ??= newId("m");
       // The same message sent again (its answer was lost): no second copy.
       if (hub.delivery.known(origin.messageId)) return hub.delivery.fromUser(session, p.prompt, origin, this);
-      session.clearSuggestions();
+      session.composer.clear();
       hub.requests.cancel(session, "questions");
       const first = !session.rec.title && p.prompt.find((b: any) => b.type === "text")?.text?.trim();
       const title = typeof first === "string" ? conversationTitle(first) : "";
@@ -188,8 +188,8 @@ export class Client {
     conn.onRequest(SessionControls.get, async (p, ctx) => {
       const session = this.own(p.sessionId);
       // Its settings are the backend session's: a new conversation opens one here, given nothing yet (`backendFresh`).
-      if (p.discover === true) await hub.requests.forward(this, ctx.id, ctx.signal, () => session.ensureBackend());
-      return session.composerState();
+      if (p.discover === true) await hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.ensure());
+      return session.composer.state();
     });
 
     // The user stops one background item; the turn and the rest of the list are untouched.
@@ -201,7 +201,7 @@ export class Client {
 
     conn.onRequest("session/set_config_option", (p, ctx) => {
       const session = this.own(p.sessionId);
-      return hub.requests.forward(this, ctx.id, ctx.signal, () => session.setConfig(p));
+      return hub.requests.forward(this, ctx.id, ctx.signal, () => session.binding.setConfig(p));
     });
 
     // ---- agents ------------------------------------------------------------
@@ -310,7 +310,7 @@ function userOrigin(params: any): OriginMeta {
 }
 
 function setup(session: LiveSession): Record<string, unknown> {
-  const { configOptions, availableCommands } = session.setup;
+  const { configOptions, availableCommands } = session.binding.setup;
   return { ...(configOptions ? { configOptions } : {}), ...(availableCommands ? { availableCommands } : {}) };
 }
 

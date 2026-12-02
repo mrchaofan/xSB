@@ -71,7 +71,7 @@ test("conversations get localized effective consultation guidance without interr
   const agent = hub.agent(session.agentId);
   const stopped: string[] = [];
   (hub as any).backends = { stop: (id: string) => stopped.push(id) };
-  session.toolsKey = hub.toolsKeyFor(session);
+  session.binding.toolsKey = hub.toolsKeyFor(session);
   assert.match(hub.systemPromptFor(agent), /Current preference: disabled/);
   hub.applyTools();
   assert.deepEqual(stopped, []);

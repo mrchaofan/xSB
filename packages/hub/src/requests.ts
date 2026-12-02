@@ -107,12 +107,12 @@ export class Requests {
     const owner = scope.turnId ? { turnId: scope.turnId } : { background: true };
     const meta = { ...request._meta };
     delete meta[BackgroundRequest.key];
-    const record = (state: QuestionState, response?: ElicitationResponse): void => session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: {
+    const record = (state: QuestionState, response?: ElicitationResponse): void => this.record(session, {
       id, ...owner, source: "acp", state,
       ...((lingers || state === "open") ? { questions: form.questions } : {}),
       ...(lingers ? { delivery: "async" } : {}),
       ...(response?.action === "accept" ? { answers: elicitationAnswers(form, response.content ?? {}) } : {}),
-    } } });
+    });
     record("open");
     return this.ask<ElicitationResponse>({
       agentId: session.agentId, method: "elicitation/create", session, scope, able: (c) => c.forms, lingers,
@@ -123,7 +123,7 @@ export class Requests {
         // An async answer with content may start a follow-up run of the backend's own; it claims no turn.
         if (scope.turnId && lingers && answer.action === "accept" && elicitationAnswers(form, answer.content ?? {}).some(
           value => Array.isArray(value) ? value.length > 0 : typeof value === "string" && value.trim().length > 0,
-        )) session.expectAsyncReplyRun(scope.turnId);
+        )) session.runs.expectReply(scope.turnId);
         record(answer.action === "accept" ? "answered" : answer.action === "decline" ? "skipped" : "cancelled", answer);
       },
     }, signal);
@@ -262,8 +262,16 @@ export class Requests {
       for (const id of legacy.keys()) this.hub.session(id).rec = state.sessions.get(id)!;
     }
     for (const session of this.hub.live.values()) {
-      for (const q of session.rec.openForms!) session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { ...q, state: "cancelled" } } });
+      for (const q of session.rec.openForms!) this.record(session, { ...q, state: "cancelled" });
     }
+  }
+
+  /** A native form's card, as it stands, in the transcript; the session's index of open forms follows with it. */
+  private record(session: LiveSession, question: Question): void {
+    const indexed = this.hub.state.sessions.get(session.id);
+    const openForms = indexed?.openForms && [...indexed.openForms.filter(form => form.id !== question.id), ...(question.state === "open" ? [question] : [])];
+    session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: question } }, undefined,
+      openForms ? { openForms, updatedAt: indexed!.updatedAt } : undefined);
   }
 
   private ask<A>(spec: Ask<A>, signal = new AbortController().signal): Promise<A> {

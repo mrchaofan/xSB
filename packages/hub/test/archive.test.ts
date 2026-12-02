@@ -58,9 +58,9 @@ test("old records use message timestamps and ignore title or settings updates", 
   t.mock.timers.enable({ apis: ["Date"], now: earlier });
   const talked = hub.createConversation(), quiet = hub.createConversation();
   t.mock.timers.setTime(earlier + 10 * day);
-  talked.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task finished." } });
+  talked.feed.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Task finished." } });
   quiet.save({ title: "Recently renamed", selectedConfig: { model: "new" } });
-  quiet.emit({ sessionUpdate: "session_info_update", title: "Recently renamed" });
+  quiet.feed.emit({ sessionUpdate: "session_info_update", title: "Recently renamed" });
   const scanned = t.mock.method(hub.state.store, "readBackwardEntries");
   hub.archive.sweep();
   assert.equal(hub.agent(talked.agentId).archivedAt, undefined);

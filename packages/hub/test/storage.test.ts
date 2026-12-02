@@ -26,7 +26,7 @@ function hub(t: test.TestContext) {
 test("failed clear restores the session and replays its durable boundary on restart", t => {
   const h = hub(t), s = h.createConversation();
   s.save({ backendSessionId: "before", conversed: true });
-  s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "old" } });
+  s.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "old" } });
   const original = s.rec;
   h.state.store.failpoint = point => { if (point === "after-op-0") throw Error("interrupted clear"); };
   assert.throws(() => s.clear(), /interrupted clear/);
@@ -78,7 +78,7 @@ test("loading an older project leaves out workflow task agents, agent-dispatched
 
 test("compaction preserves pending mail, deduplication and transcript offsets", t => {
   const h = hub(t), s = h.createConversation();
-  s.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
+  s.feed.emit({ sessionUpdate: "user_message_chunk", messageId: "m", content: { type: "text", text: "history" } });
   const file = `agents/${s.agentId}/sessions/${s.id}.jsonl`, transcript = h.state.store.read(file);
   h.state.commit([ops.enqueue({ id: "mail", to: { agentId: s.agentId, sessionId: s.id }, from: { kind: "user" }, kind: "message", prompt: [{ type: "text", text: "one" }], ts: "now" }), ops.mark({ messageId: "consumed", agentId: s.agentId, sessionId: s.id, from: { kind: "user" }, state: "seen", ts: "now" })]);
   h.state.compact();

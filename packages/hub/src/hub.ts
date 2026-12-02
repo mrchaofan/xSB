@@ -136,7 +136,7 @@ export class Hub {
       const id = session.rec.question;
       if (id) this.state.atomic(() => {
         session.save({ question: undefined });
-        session.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "cancelled" } } });
+        session.feed.emit({ sessionUpdate: "session_info_update", _meta: { [Question.key]: { id, state: "cancelled" } } });
       });
     }
     this.requests.restart();
@@ -219,7 +219,7 @@ export class Hub {
     // A request of background work waits on no turn: it is shown on its own and leaves the state to the turn's work.
     const asking = this.requests.waitingOn(agent.id, "question");
     const state = this.requests.waitingOn(agent.id, "turn") ? "requires_action" : session?.busy ? "running" : "idle";
-    const background = session?.backgroundList.length ?? 0;
+    const background = session?.background.list.length ?? 0;
     const backgroundAsking = this.requests.waitingOn(agent.id, "background");
     const turn = session?.current;
     return {
@@ -285,8 +285,8 @@ export class Hub {
         if (!active.has(grant.toolKey)) this.publicationTokens.delete(token);
     }
     for (const session of this.live.values()) {
-      if (!session.rec.main || !this.state.agents.has(session.agentId) || !session.toolsKey) continue;
-      if (session.toolsKey === this.toolsKeyFor(session)) continue;
+      if (!session.rec.main || !this.state.agents.has(session.agentId) || !session.binding.toolsKey) continue;
+      if (session.binding.toolsKey === this.toolsKeyFor(session)) continue;
       this.toolsPending.add(session.agentId);
       this.retool(session.agentId);
     }

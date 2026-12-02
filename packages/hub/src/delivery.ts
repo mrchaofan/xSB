@@ -17,7 +17,7 @@ import { isVeto } from "./hooks.ts";
 import type { Veto } from "./hooks.ts";
 import { TAKEN_IN, USER } from "./kernel.ts";
 import { Paths } from "./paths.ts";
-import type { LiveSession } from "./session.ts";
+import type { Input, LiveSession } from "./session.ts";
 import { newId, now } from "./util.ts";
 
 export class Delivery {
@@ -39,27 +39,30 @@ export class Delivery {
     const messageId = origin.messageId ?? newId("m");
     if (this.known(messageId)) return this.again(session, messageId);
     const to = { agentId: session.agentId, sessionId: session.id };
+    let input: Input;
     try {
       const accepted = state.atomic(() => {
         this.hub.archive.newInput(session);
-        session.accept(messageId, { ...origin, messageId }, prompt, client);
+        session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
         return kernel.accept(to, prompt, messageId);
       });
       if (isVeto(accepted)) throw new Error(`the message was refused: ${accepted.veto}`);
       const { item } = accepted;
       const request = { origin: { ...item.from, messageId, taskId: item.taskId, role: item.kind }, prompt: accepted.prompt, item, from: client };
-      await (session.steer(request) ?? session.enqueue(request)).inserted.promise;
-      return { messageId };
+      input = session.steer(request) ?? session.enqueue(request);
     } catch (e) {
       if (state.store.healthy) state.atomic(() => {
         if (!state.ledger.has(messageId)) {
-          session.accept(messageId, { ...origin, messageId }, prompt, client);
+          session.feed.accept(messageId, { ...origin, messageId }, prompt, client);
           kernel.mark(messageId, "discarded_unseen", { ...to, from: { kind: "user" } });
         }
-        session.unaccepted(messageId, reasonOf(e), errorMessage(e));
+        session.feed.unaccepted(messageId, reasonOf(e), errorMessage(e));
       });
       throw e;
     }
+    // The session's input now: what becomes of it, the session records.
+    await input.inserted.promise;
+    return { messageId };
   }
 
   /** Whether xsb has accepted a message of this id: a client sending it again (it lost the answer) gets no second copy. */
@@ -131,7 +134,7 @@ export class Delivery {
     });
     const cut = new Map<string, number>();
     for (const item of taken) cut.set(item.to.sessionId, (cut.get(item.to.sessionId) ?? 0) + 1);
-    for (const [sessionId, count] of cut) this.hub.live.get(sessionId)?.interrupted(count);
+    for (const [sessionId, count] of cut) this.hub.live.get(sessionId)?.feed.interrupted(count);
   }
 }
 

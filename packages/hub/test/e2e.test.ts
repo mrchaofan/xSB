@@ -691,7 +691,7 @@ let refusedId: string;
   await prompt(session.id, "!say KEEP-THIS-DECISION");
   hub.backends.stop(session.agentId);
   session.save({ backendSessionId: undefined, renew: true });
-  await session.ensureBackend();
+  await session.binding.ensure();
   assert.ok(session.rec.contextHandoffPending);
   const pending = session.rec.contextHandoffPending;
   await hub.shutdown(); conn.close();
@@ -751,7 +751,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
     if (compacts) {
       assert.equal(rec.backendSessionId, backendId, "compaction keeps the backend session");
       assert.deepEqual(kinds(session), ["compacted"]);
-      assert.equal(hub.session(session.id).composerState().used !== undefined && hub.session(session.id).composerState().used! < 100000, true);
+      assert.equal(hub.session(session.id).composer.state().used !== undefined && hub.session(session.id).composer.state().used! < 100000, true);
     } else {
       assert.notEqual(rec.backendSessionId, backendId, "a failed compaction goes on in a new backend session");
       assert.deepEqual(kinds(session), ["renewed"]);
@@ -809,7 +809,7 @@ console.log("ok renewal needs a reported window, and a restart renews nothing");
 // 44. A stop keeps the backend process: tools attached in the stopped turn stay attached, the next turn runs on it.
 {
   const session = await create("mock"),sessionId=session.id;
-  await session.ensureBackend();
+  await session.binding.ensure();
   const originalId = session.rec.backendSessionId, oldToken = session.bridgeToken;
   const scoped = hub.withToolContext({ type: "stdio", name: "browser", command: "browser" }, session);
   assert.ok(scoped.type === "stdio");
