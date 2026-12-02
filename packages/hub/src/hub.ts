@@ -138,7 +138,13 @@ export class Hub {
   async start(): Promise<void> {
     fs.mkdirSync(this.paths.run, { recursive: true });
     if (!this.readOnly) fs.mkdirSync(this.paths.shared, { recursive: true });
-    if (!this.readOnly) this.requests.restart();
+    const pending = this.state.mail.size;
+    const abandoned = fs.existsSync(this.paths.abandonMark);
+    if (!this.readOnly) {
+      this.requests.restart();
+      this.delivery.restart(abandoned);
+      if (abandoned) fs.rmSync(this.paths.abandonMark);
+    }
     await this.listen(this.paths.socket("acp"), (socket) => {
       const client = new Client(this, new Connection(socket, socket, "client"));
       this.clients.add(client);
@@ -151,14 +157,7 @@ export class Hub {
       serveToolContext(this, conn, (token) => this.contextTokens.get(token));
       servePublications(this, conn, (token) => this.publisher(token));
     });
-    // What the last hub left unfinished is settled, not given again; its stopper may have abandoned it outright.
-    const pending = this.state.mail.size;
-    const abandoned = fs.existsSync(this.paths.abandonMark);
-    if (!this.readOnly) {
-      this.delivery.restart(abandoned);
-      if (abandoned) fs.rmSync(this.paths.abandonMark);
-      this.archive.start();
-    }
+    if (!this.readOnly) this.archive.start();
     this.log(`hub up: ${this.state.agents.size} agents, ${pending} mail items settled${abandoned ? " (given up, as asked)" : ""}` +
       (this.readOnly ? `; read-only, as the project requires ${this.paths.missing.join(", ")}` : ""));
   }

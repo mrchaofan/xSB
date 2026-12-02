@@ -43,9 +43,11 @@ ACP 没有 turn 标识，Hub 用 ACP v2 提供的标识加上时序把后端消�
 
 第 1 条依赖 ACP v2 的时序：取消后，后端先报完旧工作的最终状态，再报 `idle`。Hub 等到这个 idle 才开始下一个 turn。违反该时序、在 idle 之后才到达且不带 `toolCallId` 的输出，Hub 无法区分，会计入当时的 run。
 
-每条后端输出附 `_meta["dev.xsb/run"] = { id, turnId, state }`；开始、认领与结束另写 `session_info_update`，结束带 `stopReason` 和后端的 `_claude/origin`（如果有）。无主输出不推进输入消费、不成为任务交付。会话流记 `xsb.run.started`、`xsb.run.ended`，扩展订阅即可观察；`acp.pre_unowned_run` 是决策点（默认 `show`，扩展可改为 `stop`，否决或抛错按 fail-closed 请求后端取消）。
+每条后端输出附 `_meta["dev.xsb/run"] = { id, turnId, state }`；开始、认领与结束分别记 `xsb.run.started`、`xsb.run.claimed`、`xsb.run.ended` 并显示为 `session_info_update`。结束带 `stopReason` 和后端的 `_claude/origin`（如果有）。认领不改变早先输出的归属。无主输出不推进输入消费、不成为任务交付。`acp.pre_unowned_run` 是决策点（默认 `show`，扩展可改为 `stop`，否决或抛错按 fail-closed 请求后端取消）。
 
 ## 5. 输入回执、重启与上下文恢复
+
+一份 ACP 插入回执结算整个 prompt 批次：涉及的台账、用户原文回显、run 认领及已满足条件的交接确认同笔提交，之后才通知、放行等待的输入。`execution` 投影按会话记录未闭合的 turn、run 及待回执输入。启动时先结算再开放连接：即使停止已清空 inbox、任务已取消，已发未确认的输入仍记 `insertion_uncertain`，任务保持取消。未闭合的执行记带原 ID 的 `xsb.turn.interrupted` / `xsb.run.interrupted`，不代表收到了后端 idle，不重建进程或重发输入。
 
 迁移期间，斜杠命令原样发送；交接和待发送的前缀留给下一轮普通请求，命令执行期间的插话不拼作命令参数。若 A 的原生回显出现在前一个 run 的 idle 之后，旧 run 不能确认 A 的交接。Claude 已记录 A 的插入时，停止保留原消息回执；它不等同于交接已完成。未确认时可以再次携带历史，但不能因此重放用户指令。
 
@@ -53,7 +55,7 @@ xSB 以可观察的**插入回执**为边界：ACP `session/prompt` 确认插入
 
 写入后端之前，Hub 先把“已提交给哪个后端会话”持久化到账本（`offered`）。此后只有三种结局：插入回执（inserted）；后端明确答复未插入（-32800，清除 `offered`）；turn 失败、连接断开或断电，记为 `insertion_uncertain`：原文和状态保留，所载任务按“插入未确认”失败，Hub 不自动重发，由用户核对结果。之后若出现真实插入证据，仍可升级为 inserted。
 
-重启时（`Delivery.restart` → `Kernel.restart`，每个会话一次提交），后端已经收进对话的输入（inserted、inserted_unprocessed）原地结算，所载任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不再交给会话：发出过的记 `insertion_uncertain`，其余记丢弃，对话记录写 `dev.xsb/discarded`（原因 `interrupted`）。退出时用户选择不续跑的，结算相同，只是原因记 `abandoned`、未结束的任务记为 `interrupted`（停止方用户）。中枢停止期间不开始任何 turn、不启动任何后端进程。
+重启时（`Delivery.restart` → `Kernel.restart`，每个会话一次提交），后端已经收进对话的输入（inserted、inserted_unprocessed）原地结算，未结束的任务按“执行结果未知”失败，对话记录写一条说明。尚未确认的输入也不再交给会话：已发未确认的记 `insertion_uncertain`，历史原因 `uncertain`；未发的记丢弃，历史原因 `interrupted`。退出时用户选择不续跑的，未发输入的原因改为 `abandoned`，未结束的任务记为 `interrupted`（停止方用户）。中枢停止期间不开始任何 turn、不启动任何后端进程。
 
 turn 因非取消原因失败时，同样不重放：已发出、未回执的输入记为 `insertion_uncertain`，对话记录写 `dev.xsb/discarded`（原因 `uncertain`），所载任务按“插入未确认”失败；没发出的输入记为丢弃。后端可能仍持有那份未回执的输入并在之后执行，而失败的 turn 没有等来对应的 idle，下一 turn 无法把这段执行和自己的区分开。所以此时 Hub 取消旧工作、撤销旧 bridge、关闭旧进程，下一 turn 在新进程用保存的 backendSessionId 恢复后端会话；恢复失败则写上下文未恢复边界，不从旧用户历史重建输入。停止和失败中，只有这种情况和停止超时会替换后端进程（上下文换新、清空上下文本来就开新的后端会话）。Hub 关闭后端进程时（`BackendBinding.retire`，发 `live.backend.detached`），该进程的后台工作随之从列表移除。
 

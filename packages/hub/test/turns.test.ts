@@ -12,7 +12,7 @@ import { Kernel, USER } from "../src/kernel.ts";
 import { Paths } from "../src/paths.ts";
 import { LiveSession } from "../src/session.ts";
 import { State, sessionStream } from "../src/state.ts";
-import { SESSION } from "../src/projectors.ts";
+import { EXECUTION, INBOX, LEDGER, SESSION, TASKS } from "../src/projectors.ts";
 import { bind as bound, records, register, tear } from "./fixtures.ts";
 import type { MailItem } from "../src/state.ts";
 import { deferred, newId } from "../src/util.ts";
@@ -1038,8 +1038,8 @@ test("an exact native echo preceding running keeps that execution's end until it
 test("an insertion receipt claims an unowned run from that point, preserving earlier output attribution", async (t) => {
   const { session, state, hub, B, settle } = setup(t);
   const backend = await session.binding.ensure();
-  const owners: (string | null)[] = [];
-  state.on("xsb.run.started", ({ event }: any) => { owners.push(event.data.run.turnId); });
+  const owners: unknown[] = [];
+  state.on("xsb.run.", ({ event }: any) => { owners.push([event.type, event.data.run.turnId]); });
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
   session.onBackendUpdate({ sessionUpdate: "agent_message_chunk", content: text("before insertion") });
   let receipt!: () => void;
@@ -1057,7 +1057,7 @@ test("an insertion receipt claims an unowned run from that point, preserving ear
   session.onBackendUpdate({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
   await settle();
   const output = metas(state, B).filter(u => u.sessionUpdate === "agent_message_chunk");
-  assert.deepEqual(owners, [null, turn.id]);
+  assert.deepEqual(owners, [["xsb.run.started", null], ["xsb.run.claimed", turn.id], ["xsb.run.ended", turn.id]]);
   assert.equal(output[0]._meta[RunExt.key].id, output[1]._meta[RunExt.key].id);
   assert.deepEqual(output.map(u => u._meta[RunExt.key].turnId), [null, turn.id]);
   assert.equal(session.busy, false);
@@ -1378,7 +1378,7 @@ test("restart withdraws unsent and in-flight old work instead of giving it again
   assert.equal(second.state.tasks.get(root.id)?.status, "failed");
   for (const id of ["restart-first", "restart-second"]) {
     assert.ok(!second.state.mail.has(id));
-    assert.ok(metas(second.state, second.B).some(u => u._meta?.["dev.xsb/discarded"]?.messageId === id && u._meta["dev.xsb/discarded"].reason === "interrupted"));
+    assert.ok(metas(second.state, second.B).some(u => u._meta?.["dev.xsb/discarded"]?.messageId === id && u._meta["dev.xsb/discarded"].reason === (id === "restart-first" ? "uncertain" : "interrupted")));
   }
 });
 
@@ -1393,4 +1393,94 @@ test("disconnect during user stop remains unconfirmed instead of claiming the mo
   await settle(); await waiting;
   assert.equal(state.ledger.get("stop-uncertain")?.state, "insertion_uncertain");
   assert.ok(metas(state, B).some(u => u._meta?.["dev.xsb/discarded"]?.messageId === "stop-uncertain" && u._meta["dev.xsb/discarded"].reason === "uncertain"));
+});
+
+test("restart settles a stopped turn's outstanding batch even without inbox mail or an open task", async t => {
+  const first = setup(t);
+  const backend = await first.session.binding.ensure();
+  (backend as any).prompt = () => new Promise(() => {});
+  const ids = [first.say(first.B, "original"), first.say(first.B, "correction")];
+  await first.settle();
+  first.session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  const stream = first.session.stream, taskId = first.state.ledger.get(ids[0])!.taskId!;
+  const { turnId, run, pending } = first.state.view(stream, EXECUTION);
+  assert.equal(turnId, first.session.current!.id);
+  assert.equal(run?.turnId, turnId);
+  assert.deepEqual(pending.map(entry => [entry.messageId, entry.offered?.key]), ids.map(id => [id, ids[0]]));
+  first.state.close();
+  first.hub.delivery.userStop(first.session);
+  assert.equal(first.state.mail.size, 0);
+  assert.equal(first.kernel.openTask(first.B.sessionId), undefined);
+  const views = (state: State) => [state.view(stream, EXECUTION), state.view(stream, LEDGER), state.view(stream, TASKS), state.view(stream, INBOX)];
+  const online = structuredClone(views(first.state));
+  const second = setup(t, first.dir);
+  assert.deepEqual(views(second.state), online, "snapshot plus stop commit");
+  assert.ok(fs.existsSync(path.join(first.paths.projections, "execution@1", `${encodeURIComponent(stream)}.json`)));
+  fs.rmSync(first.paths.projections, { recursive: true });
+  assert.deepEqual(views(new State(first.paths)), online, "full replay before recovery");
+  second.state.close();
+  second.hub.delivery.restart(false);
+  assert.equal(second.state.tasks.get(taskId)?.status, "cancelled");
+  assert.deepEqual(second.state.view(stream, EXECUTION), { pending: [] });
+  for (const id of ids) {
+    assert.equal(second.state.ledger.get(id)?.state, "insertion_uncertain");
+    await assert.rejects(second.hub.delivery.fromUser(second.session, [text("retry")], { kind: "user", messageId: id }), /could not be confirmed/);
+  }
+  const recovered = structuredClone(views(second.state));
+  const last = [...second.state.streams.readBackward(stream)][0];
+  assert.ok(last.events.some(event => event.type === "xsb.turn.interrupted" && (event.data as any).turnId === turnId));
+  assert.ok(last.events.some(event => event.type === "xsb.run.interrupted" && (event.data as any).run.id === run?.id));
+  assert.deepEqual(views(new State(first.paths)), recovered, "snapshot plus recovery commit");
+  fs.rmSync(first.paths.projections, { recursive: true });
+  const third = setup(t, first.dir);
+  assert.deepEqual(views(third.state), recovered, "full replay after recovery");
+  third.hub.delivery.restart(false);
+  assert.equal(third.state.streams.seq(stream), last.seq);
+  assert.deepEqual([...second.prompts, ...third.prompts], []);
+});
+
+for (const torn of [false, true]) test(`one insertion receipt commits a whole batch: ${torn ? "torn write" : "success"}`, async t => {
+  const { session, state, B, say, settle, paths, dir } = setup(t);
+  const backend = await session.binding.ensure();
+  (backend as any).prompt = () => new Promise(() => {});
+  session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  const ids = [say(B, "first"), say(B, "and its correction")];
+  await settle();
+  const turn = session.current!, batch = turn.first.batch!;
+  assert.deepEqual(batch.inputs.map(input => input.messageId), ids);
+  const accept = () => (session as any).batchInserted(batch, undefined, "native-id");
+  if (torn) {
+    tear(state, "torn batch");
+    assert.throws(accept, /torn batch/);
+    const reopened = setup(t, dir);
+    assert.equal(reopened.state.view(session.stream, EXECUTION).run?.turnId, null);
+    assert.deepEqual(ids.map(id => reopened.state.ledger.get(id)?.state), ["submitted", "submitted"]);
+    reopened.hub.delivery.restart(false);
+    assert.deepEqual(ids.map(id => reopened.state.ledger.get(id)?.state), ["insertion_uncertain", "insertion_uncertain"]);
+    assert.deepEqual(reopened.prompts, []);
+  } else {
+    accept();
+    const commits = [...state.streams.read(session.stream)].filter(commit => commit.events.some(event => event.type === "xsb.input.inserted"));
+    assert.equal(commits.length, 1);
+    assert.deepEqual(commits[0].events.filter(event => event.type === "xsb.input.inserted").map(event => (event.data as any).messageId), ids);
+    assert.ok(commits[0].events.some(event => event.type === "xsb.run.claimed"));
+    const restored = new State(paths);
+    assert.deepEqual(ids.map(id => restored.ledger.get(id)?.state), ["inserted", "inserted"]);
+    assert.deepEqual(restored.view(session.stream, EXECUTION), { turnId: turn.id, run: session.runs.current, pending: [] });
+  }
+});
+
+test("restart closes an unowned run without inventing a turn, task or input", async t => {
+  const first = setup(t);
+  await first.session.binding.ensure();
+  first.session.onBackendUpdate({ sessionUpdate: "state_update", state: "running" });
+  const stream = first.session.stream, run = first.session.runs.current!;
+  const next = setup(t, first.dir);
+  assert.deepEqual(next.state.view(stream, EXECUTION), { run: { id: run.id, turnId: null }, pending: [] });
+  next.hub.delivery.restart(false);
+  const last = [...next.state.streams.readBackward(stream)][0];
+  assert.deepEqual(last.events.map(event => event.type), ["xsb.run.interrupted"]);
+  assert.deepEqual(next.state.view(stream, EXECUTION), { pending: [] });
+  assert.equal(next.state.tasks.size, 0);
+  assert.deepEqual(next.prompts, []);
 });

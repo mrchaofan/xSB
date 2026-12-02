@@ -13,6 +13,7 @@ import type { Hooks, Veto } from "./hooks.ts";
 import { isVeto } from "./hooks.ts";
 import type { MailItem, State } from "./state.ts";
 import { sessionStream } from "./state.ts";
+import { EXECUTION, INBOX, TASKS } from "./projectors.ts";
 import { newId, now } from "./util.ts";
 
 /**
@@ -125,22 +126,27 @@ export class Kernel {
    * the ledger has it (`taken`); offered mail is in doubt, the rest discarded unseen (`dropped`). The inbox empties,
    * and an open task ends: failed, or interrupted if the user chose not to continue (`abandoned`).
    */
-  restart(sessionId: string, abandoned: boolean): { dropped: MailItem[]; taken: MailItem[] } {
-    const dropped: MailItem[] = [], taken: MailItem[] = [];
+  restart(sessionId: string, abandoned: boolean) {
+    const dropped: (Pick<MailItem, "id" | "prompt" | "taskId"> & { reason: DiscardReason })[] = [], taken: MailItem[] = [];
     this.state.atomic(() => {
       const reason: DiscardReason = abandoned ? "abandoned" : "interrupted";
-      const mail = [...this.state.mail.values()].filter((m) => m.to.sessionId === sessionId);
+      const stream = sessionStream(sessionId);
+      const mail = this.state.view(stream, INBOX).items;
+      for (const entry of this.state.view(stream, EXECUTION).pending) {
+        this.mark(entry.messageId, "insertion_uncertain", entry, "uncertain");
+        dropped.push({ id: entry.messageId, taskId: entry.taskId, prompt: mail.find(item => item.id === entry.messageId)?.prompt ?? [], reason: "uncertain" });
+      }
       for (const item of mail) {
         const entry = this.state.ledger.get(item.id);
         if (this.takenIn(item.id)) taken.push(item);
         else if (!entry || !DISCARDED.has(entry.state)) {
-          this.mark(item.id, entry?.offered ? "insertion_uncertain" : "discarded_unseen", aboutOf(item), reason);
-          dropped.push(item);
+          this.mark(item.id, "discarded_unseen", aboutOf(item), reason);
+          dropped.push({ ...item, reason });
         }
       }
       this.ack(mail.map((m) => m.id));
       const inside = new Set(taken.map((m) => m.taskId));
-      for (const task of [...this.state.tasks.values()].filter((t) => t.to.sessionId === sessionId && !isTerminal(t.status))) {
+      for (const task of Object.values(this.state.view(stream, TASKS).tasks).filter(task => !isTerminal(task.status))) {
         if (abandoned) this.end(task, "interrupted", "interrupted", USER, "xsb was quit while this was unfinished, and the user chose not to have it continued. It is interrupted.");
         else this.end(task, "failed", "error", SYSTEM, inside.has(task.id)
           ? "xsb stopped while this was in the conversation, so how far it got is unknown. It was not given again; verify its results before going on."

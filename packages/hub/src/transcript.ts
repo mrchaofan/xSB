@@ -76,6 +76,8 @@ export function updateOf({ type, data }: Event): SessionUpdate | undefined {
     case "xsb.context.boundary": return info({ [Boundaries.key]: d.boundary });
     case "xsb.turn.failed": return info({ [TurnFailure.key]: d });
     case "xsb.run.started":
+    case "xsb.run.claimed":
+    case "xsb.run.interrupted":
     case "xsb.run.ended": return info({ [RunExt.key]: d.run });
     case "xsb.plan.dropped": return { sessionUpdate: "plan_removed", planId: d.planId } as SessionUpdate;
   }

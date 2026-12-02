@@ -252,10 +252,13 @@ turn 与 run：
 | 类型 | data | 含义 |
 |---|---|---|
 | `xsb.turn.started` | `turnId`；可选 `taskId` | 开始一个 turn |
+| `xsb.turn.interrupted` | `turnId`、`reason: "hub_restart"` | 重启结算上次未闭合的 turn，不重新执行 |
 | `xsb.turn.ended` | `turnId`、`stopReason`；可选 `failure` | turn 结束；无失败时清掉 `contextRecovery`。中枢停止中被切断的 turn 不记 |
 | `xsb.turn.failed` | `message`；可选 `turnId`、`data` | 给用户看的失败说明（`dev.xsb/turn_failed`），也用于重启后告知工作被打断 |
 | `xsb.turn.executed` | `messageId` | 这条输入已有执行证据，重启后不再重放（`contextExecution`） |
-| `xsb.run.started` | `run`：`{id, turnId, state: "running"}` | 后端开始一段执行，或被插入的输入认领（`dev.xsb/run`） |
+| `xsb.run.started` | `run`：`{id, turnId, state: "running"}` | 后端开始一段执行；旧日志同一 ID 的再次 started 是认领 |
+| `xsb.run.claimed` | `run`：`{id, turnId, state: "running"}` | 从此处起归指定 turn，历史输出不改 |
+| `xsb.run.interrupted` | `run`：`{id, turnId, state: "idle", stopReason: "error"}`、`reason: "hub_restart"` | Hub 不再跟踪上次的执行，并非后端报告了 idle |
 | `xsb.run.ended` | `run`：`{id, turnId, state: "idle", stopReason, origin?}` | 后端这段执行结束（`dev.xsb/run`） |
 
 后端绑定与上下文：
@@ -296,11 +299,12 @@ turn 与 run：
 | `tasks` | 会话 | 任务，按 id | 一个会话一个任务、任务列表 |
 | `inbox` | 会话 | 未用完的输入，按到达顺序 | 投递、停止、重启结算 |
 | `ledger` | 会话 | 每条消息的最后去向 | 去重、回执、状态查询 |
+| `execution` | 会话 | 未闭合的 turn ID、run 及其归属、按台账 `submitted + offered` 得到的待回执输入（批次由后端会话和 key 标识） | run 认领、重启结算；不持久化 RPC、定时器或进程句柄 |
 | `transcript` | 会话 | 上次清空以来的对话要点（谁说了什么、工具标题、边界、插入痕迹），相邻的同一消息片段合并 | 交接摘要、任务记录、迁移记录 |
 | `files` | 会话 | 每个工具调用的文件元数据 | 桌面的文件列表 |
 | `publications` | 会话 | 插件发布的摘要，按发布 id | 发布的幂等 |
 
-`State.tasks`、`mail`、`ledger` 把各登记会话的投影当一张表读。`atomic` 里，`agents`、`sessions`、`session`、`tasks`、`inbox`、`ledger` 已经反映本事务说过的事件；对话类投影只看已提交的。历史分页不是投影：它从流尾倒着读一页（`readBackward`），不必把整个对话放进快照。
+`State.tasks`、`mail`、`ledger` 把各登记会话的投影当一张表读。`atomic` 里，`agents`、`sessions`、`session`、`tasks`、`inbox`、`ledger`、`execution` 已经反映本事务说过的事件；对话类投影只看已提交的。历史分页不是投影：它从流尾倒着读一页（`readBackward`），不必把整个对话放进快照。
 
 ## 附录 C：写两个流的命令
 

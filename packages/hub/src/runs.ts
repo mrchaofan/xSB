@@ -6,6 +6,7 @@
  */
 import type { BackendRun, RunUpdate } from "@xsb/protocol";
 import type { LiveSession, TurnEnd } from "./session.ts";
+import { EXECUTION } from "./projectors.ts";
 import { newId } from "./util.ts";
 
 /** A native input echo can precede running, and its matching prompt response can follow idle. */
@@ -16,7 +17,6 @@ export class RunTracker {
   last?: RunUpdate;
   /** The windows inputs were shown in while a prompt awaits its receipt, by the backend's message id. */
   readonly windows = new Map<string, InsertionWindow>();
-  private announced?: BackendRun;
   /** The window of the run under way, or of the next one. */
   private window: InsertionWindow = {};
   private echoed?: string;
@@ -38,6 +38,7 @@ export class RunTracker {
 
   /** Input of `turnId` was inserted into the unowned execution under way: it claims it from this point. */
   claim(turnId: string): void {
+    this.announce();
     this.current!.turnId = turnId;
     this.announce();
   }
@@ -45,9 +46,10 @@ export class RunTracker {
   /** Announce the current run, once for each owner it has. */
   announce(): void {
     const run = this.current!;
-    if (this.announced?.id === run.id && this.announced.turnId === run.turnId) return;
-    this.announced = { ...run };
-    this.session.feed.record({ type: "xsb.run.started", data: { run: { ...run, state: "running" } } });
+    const announced = this.session.hub.state.view(this.session.stream, EXECUTION).run;
+    if (announced?.id === run.id && announced.turnId === run.turnId) return;
+    const type = announced?.id === run.id ? "xsb.run.claimed" : "xsb.run.started";
+    this.session.feed.record({ type, data: { run: { ...run, state: "running" } } });
     this.session.toolsChanged();
   }
 

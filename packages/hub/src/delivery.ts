@@ -6,7 +6,7 @@
  *   stops  (`userStop`)  the kernel commits the stop, then the session cancels the backend
  *   quits  (`restart`)   the next start settles what was left, and says so in the conversations
  */
-import { errorMessage, isTerminal, RpcError } from "@xsb/protocol";
+import { errorMessage, RpcError } from "@xsb/protocol";
 import type { ContentBlock, OriginMeta, Task } from "@xsb/protocol";
 import type { Client } from "./acp-server.ts";
 import type { Hub } from "./hub.ts";
@@ -16,6 +16,7 @@ import { TAKEN_IN, USER } from "./kernel.ts";
 import { discardReason } from "./session.ts";
 import type { Input, LiveSession } from "./session.ts";
 import { sessionStream } from "./state.ts";
+import { EXECUTION } from "./projectors.ts";
 import { newId } from "./util.ts";
 
 export class Delivery {
@@ -108,19 +109,20 @@ export class Delivery {
    */
   restart(abandoned: boolean): void {
     const { state } = this.hub;
-    const unfinished = new Set([...state.mail.values()].map((m) => m.to.sessionId));
-    for (const task of state.tasks.values()) if (!isTerminal(task.status)) unfinished.add(task.to.sessionId);
-    for (const sessionId of unfinished) {
-      const { taken } = state.atomic(() => {
+    for (const sessionId of state.sessions.keys()) {
+      const stream = sessionStream(sessionId);
+      state.atomic(() => {
+        const { turnId, run } = state.view(stream, EXECUTION);
         const settled = this.hub.kernel.restart(sessionId, abandoned);
         for (const item of settled.dropped) {
-          state.commit(sessionStream(sessionId), [{ type: "xsb.input.discarded", data: {
+          state.commit(stream, [{ type: "xsb.input.discarded", data: {
             messageId: item.id, origin: { ...USER, messageId: item.id, ...(item.taskId ? { taskId: item.taskId } : {}) }, content: item.prompt,
-            reason: abandoned ? "abandoned" : "interrupted" } }]);
+            reason: item.reason } }]);
         }
-        return settled;
+        if (run) state.commit(stream, [{ type: "xsb.run.interrupted", data: { run: { ...run, state: "idle", stopReason: "error" }, reason: "hub_restart" } }]);
+        if (turnId) state.commit(stream, [{ type: "xsb.turn.interrupted", data: { turnId, reason: "hub_restart" } }]);
+        if (settled.taken.length) this.hub.live.get(sessionId)?.feed.interrupted(settled.taken.length, turnId);
       });
-      if (taken.length) this.hub.live.get(sessionId)?.feed.interrupted(taken.length);
     }
   }
 }

@@ -713,12 +713,14 @@ export class LiveSession {
     const turn = this.current;
     if (!turn || !batch.inputs.every((i) => turn.inputs.includes(i) && unanswered(i))) {
       // In already, or its turn moved on: a late receipt settles only input recorded as of uncertain insertion.
-      for (const input of batch.inputs) if (input.outcome !== "inserted" && batch.backendSessionId === this.rec.backendSessionId &&
-        this.hub.state.ledger.get(input.messageId)?.state === "insertion_uncertain") {
-        batch.backendMessageId = backendMessageId;
-        input.in = true;
-        this.receipt(input, true);
-      }
+      this.hub.state.atomic(() => {
+        for (const input of batch.inputs) if (input.outcome !== "inserted" && batch.backendSessionId === this.rec.backendSessionId &&
+          this.hub.state.ledger.get(input.messageId)?.state === "insertion_uncertain") {
+          batch.backendMessageId = backendMessageId;
+          input.in = true;
+          this.receipt(input, true);
+        }
+      });
       return;
     }
     batch.runId = window ? window.runId : this.runs.current?.id ?? batch.runId;
@@ -732,13 +734,16 @@ export class LiveSession {
     turn.inserted = true;
     this.runs.inserted(turn.id);
     // Input inserted into an autonomous execution claims it from this point; earlier output keeps its null owner.
-    if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
-    if (batch.handoffRef && this.rec.contextHandoffPending === batch.handoffRef) this.note("xsb.context.handoff_given", { ref: batch.handoffRef });
-    for (const input of batch.inputs) {
-      input.in = true;
-      this.receipt(input, true);
-    }
-    this.completeMigration(turn);
+    this.hub.state.atomic(() => {
+      if (this.runs.current?.turnId === null && !turn.runEnd && !turn.stopped) this.runs.claim(turn.id);
+      if (batch.handoffRef && this.rec.contextHandoffPending === batch.handoffRef) this.note("xsb.context.handoff_given", { ref: batch.handoffRef });
+      for (const input of batch.inputs) {
+        input.in = true;
+        this.receipt(input, true);
+      }
+      this.completeMigration(turn);
+    });
+    if (this.current !== turn) return;
     if (this.offered === batch) {
       this.offered = undefined;
       this.runs.windows.clear();
@@ -765,22 +770,26 @@ export class LiveSession {
     if (!turn || !batch.inputs.every((i) => turn.inputs.includes(i) && unanswered(i))) return;
     if (turn.migration?.batch === batch) turn.migration = undefined;
     if (e instanceof RpcError && e.code === RpcError.CANCELLED) {
-      this.kernel.declined(batch.inputs.map((i) => i.messageId));
-      this.context.restore(batch);
-      for (const input of batch.inputs) {
-        input.batch = undefined;
-        if (turn.stopped) { this.removeInput(input); this.discard(input); }
-      }
+      this.hub.state.atomic(() => {
+        this.kernel.declined(batch.inputs.map((i) => i.messageId));
+        this.context.restore(batch);
+        for (const input of batch.inputs) {
+          input.batch = undefined;
+          if (turn.stopped) { this.removeInput(input); this.discard(input); }
+        }
+      });
       return this.endIfOver(turn, true);
     }
     if (e instanceof RpcError && e.code === CONNECTION_CLOSED) return this.end({ stopReason: "error", failure: new RpcError(CONNECTION_CLOSED,
       "The connection ended before insertion could be confirmed. The original input was preserved; verify the outcome before continuing.", { errorKind: "execution_uncertain" }) });
     if (contextOverflow(e) && this.canRecover(turn)) return void this.recover(turn, e);
     this.context.restore(batch);
-    for (const input of batch.inputs) {
-      this.removeInput(input);
-      this.discard(input, e);
-    }
+    this.hub.state.atomic(() => {
+      for (const input of batch.inputs) {
+        this.removeInput(input);
+        this.discard(input, e);
+      }
+    });
     if (!turn.inserted) this.end({ stopReason: "error", failure: e });
   }
 
@@ -849,10 +858,12 @@ export class LiveSession {
     const unsent = out.find((i) => i.batch);
     if (unsent) this.context.restore(unsent.batch!);
     if (!turn.stopped && !end.failure) return out;
-    if (turn.started || !this.hub.stopping) for (const input of out) {
-      if (input.batch) this.discard(input, new RpcError(-32603, "Sending was interrupted before confirmation.", { errorKind: "execution_uncertain" }), "uncertain");
-      else this.discard(input, end.failure);
-    }
+    if (turn.started || !this.hub.stopping) this.hub.state.atomic(() => {
+      for (const input of out) {
+        if (input.batch) this.discard(input, new RpcError(-32603, "Sending was interrupted before confirmation.", { errorKind: "execution_uncertain" }), "uncertain");
+        else this.discard(input, end.failure);
+      }
+    });
     return [];
   }
 

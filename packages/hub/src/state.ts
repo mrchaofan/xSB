@@ -98,7 +98,7 @@ export type Observed = { event: Event; stream: string; seq: number; ts: string }
 export type Observer = (observed: Observed) => void | Promise<void>;
 
 /** Commits made of these alone are not flushed at once: a crash may lose them, the next synced commit keeps them. */
-const LAZY = new Set(["acp.update", "xsb.run.started", "xsb.run.ended", "xsb.input.observed", "xsb.usage.reported"]);
+const LAZY = new Set(["acp.update", "xsb.input.observed", "xsb.usage.reported"]);
 
 type Pending = { events: Map<string, Event[]>; marks: Map<string, Mark[]>; views: Map<string, Map<string, unknown>>; effects: (() => void)[] };
 

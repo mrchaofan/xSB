@@ -35,7 +35,7 @@ session 是持久对话；turn 是 Hub 授权的一段串行执行；run 是后�
 | `session.opened` / `session.closed` | `xsb.session.created` / `xsb.session.deleted`（project 流） | 中枢启动时恢复的会话和关闭中枢不再通知：扩展在中枢构造后注册，直接读 `hub.state.sessions` |
 | `session.bound` | `xsb.backend.bound` | 每次新建或恢复后端会话都写，`resumed` 区分 |
 | `acp.session_update` | `acp.update` | 记录下来的后端更新，`_meta["dev.xsb/run"]` 是中枢归属的 run。中枢自己记的（用户消息回显、`state_update`）对应 `xsb.input.*`、`xsb.run.*` |
-| `acp.run_started` / `acp.run_ended` | `xsb.run.started` / `xsb.run.ended` | 插入回执认领无主 run 时以新的 `turnId` 再写一次 `xsb.run.started` |
+| `acp.run_started` / `acp.run_ended` | `xsb.run.started` / `xsb.run.ended` | 认领另记 `xsb.run.claimed`；启动时结算未闭合的 run 另记 `xsb.run.interrupted`。要观察全部边界，订阅 `xsb.run.` |
 | `acp.session_renewed` | `xsb.context.boundary`（`boundary.kind` 不是 `compacted`） | 模型持有的内容没了 |
 | `step.started` / `step.ended` | `acp.update` 的 `tool_call` / `tool_call_update`，`xsb.run.ended`，`live.backend.detached`，`live.background.changed` | 工具调用的开始与结局本来就在流里，带所属 run 与 turn；随 idle 结束的前台工具调用即 `xsb.run.ended`，随进程结束的即 `live.backend.detached`，离开后台列表即 `live.background.changed` |
 

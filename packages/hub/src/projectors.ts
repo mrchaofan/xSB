@@ -3,7 +3,7 @@
  * tasks, inbox and ledger. The event types and their data are listed in docs/STORAGE.md (appendix); a projector
  * reads what it knows of an event and leaves the rest, so later fields and types pass by.
  */
-import type { AgentSpec, LedgerEntry, Task } from "@xsb/protocol";
+import type { AgentSpec, BackendRun, LedgerEntry, Task } from "@xsb/protocol";
 import { isMarkdownPlan } from "@xsb/protocol";
 import type { At, Projector } from "@xsb/store";
 import type { PathRef } from "./paths.ts";
@@ -218,5 +218,26 @@ export const LEDGER: Projector<{ entries: Record<string, LedgerEntry> }> = {
   },
 };
 
+type Execution = { turnId?: string; run?: BackendRun; pending: LedgerEntry[] };
+
+export const EXECUTION: Projector<Execution> = {
+  name: "execution", version: 1, types: ["xsb.turn.", "xsb.run.", "xsb.ledger.marked"],
+  init: () => ({ pending: [] }),
+  apply(state, { type, data }) {
+    if (!object(data)) return;
+    if (type === "xsb.ledger.marked" && object(data.entry) && text(data.entry.messageId)) {
+      const entry = data.entry as LedgerEntry;
+      state.pending = state.pending.filter(prior => prior.messageId !== entry.messageId);
+      if (entry.state === "submitted" && entry.offered) state.pending.push(entry);
+    }
+    if (type === "xsb.turn.started" && text(data.turnId)) state.turnId = data.turnId;
+    if ((type === "xsb.turn.ended" || type === "xsb.turn.interrupted") && state.turnId === data.turnId) delete state.turnId;
+    const run = data.run;
+    if (!object(run) || !text(run.id) || !(run.turnId === null || text(run.turnId))) return;
+    if (type === "xsb.run.started" || (type === "xsb.run.claimed" && run.id === state.run?.id)) state.run = { id: run.id, turnId: run.turnId };
+    if ((type === "xsb.run.ended" || type === "xsb.run.interrupted") && state.run?.id === run.id) delete state.run;
+  },
+};
+
 /** Inside a transaction these reflect its own events already: the kernel decides on what it has just done. */
-export const BOOKKEEPING: Projector<any>[] = [AGENTS, SESSIONS, SESSION, TASKS, INBOX, LEDGER];
+export const BOOKKEEPING: Projector<any>[] = [AGENTS, SESSIONS, SESSION, TASKS, INBOX, LEDGER, EXECUTION];
