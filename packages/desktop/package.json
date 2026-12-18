@@ -37,6 +37,7 @@
     "test:menus-ui": "npm run build && node test/context-menu-window.cjs",
     "test:archive-ui": "npm run build && node test/archive-window.cjs",
     "test:ask-ui": "npm run build && node test/ask-window.cjs",
+    "test:byok-ui": "npm run build && node test/byok-window.cjs",
     "test:notifications-ui": "npm run build && node test/notifications-window.cjs",
     "test:turn-ui": "npm run build && node test/turn-copy-window.cjs",
     "test:drag-ui": "npm run build && node test/window-drag-window.cjs",

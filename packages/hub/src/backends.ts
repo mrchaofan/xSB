@@ -12,9 +12,9 @@ export class BackendPool {
   private stopping = new Map<string, Promise<void>>();
   private closed = false;
   private log: (line: string) => void;
-  private events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent">;
+  private events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent" | "launchEnv">;
 
-  constructor(log: (line: string) => void, events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent"> = {}) {
+  constructor(log: (line: string) => void, events: Pick<BackendEvents, "url" | "urlComplete" | "requestSent" | "launchEnv"> = {}) {
     this.log = log;
     this.events = events;
   }
@@ -29,6 +29,7 @@ export class BackendPool {
       await this.stopping.get(agent.id);
       return Backend.start(agent.id, agent.backend, backendSpec(agent.backend, agent.id), agent.workspace, {
         ...this.events,
+        canStart: () => !this.closed && this.procs.get(agent.id) === starting,
         onExit: (reason) => {
           this.log(`backend ${agent.id} ${reason}`);
           forget();

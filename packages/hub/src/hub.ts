@@ -75,7 +75,8 @@ export class Hub {
   private failedStorage?: Promise<void>;
 
   /** `extensions` are set up before any stream is read; one whose setup throws is logged, and the hub goes on. */
-  constructor(project: string, options: { siblingRoots?: string[]; extensions?: ExtensionSetup[] } = {}) {
+  constructor(project: string, options: { siblingRoots?: string[]; extensions?: ExtensionSetup[];
+    backendEnv?: (command: string, executable: string) => Promise<NodeJS.ProcessEnv> } = {}) {
     this.paths = new Paths(project);
     this.paths.prepare(options.siblingRoots ?? []);
     this.readOnly = this.paths.readOnly;
@@ -98,6 +99,7 @@ export class Hub {
       }
     }
     this.backends = new BackendPool((line) => this.log(line), {
+      launchEnv: options.backendEnv,
       url: (backend, request, signal) => this.requests.url(backend, request, signal),
       urlComplete: (backend, id) => this.requests.complete(backend, id),
       requestSent: (conn, id) => this.requests.sent(conn, id),

@@ -1,6 +1,6 @@
 /** Per-process configuration for codex-acp. Credentials stay in the provider's environment. */
 export function codexQuestionConfig(raw: string | undefined, provider?: {
-  model: string; model_provider: string; model_providers: Record<string, unknown>;
+  model?: string; model_provider: string; model_providers: Record<string, unknown>;
 }): string {
   let config;
   try { config = JSON.parse(raw || "{}"); }
@@ -10,7 +10,7 @@ export function codexQuestionConfig(raw: string | undefined, provider?: {
   if (config.features !== undefined && !object(config.features)) throw new Error("CODEX_CONFIG.features must be an object");
   if (provider && config.model_providers !== undefined && !object(config.model_providers)) throw new Error("CODEX_CONFIG.model_providers must be an object");
   // codex-acp expands dotted feature overrides after nested values. Do not send
-  // contradictory settings, including stale endpoint overrides for a selected Ark plan.
+  // contradictory settings, including stale endpoint overrides for the selected provider.
   delete config["features.default_mode_request_user_input"];
   if (provider) {
     const selected = `model_providers.${provider.model_provider}`;

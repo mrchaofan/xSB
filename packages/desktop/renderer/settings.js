@@ -305,7 +305,8 @@ export function showSettings(key = "general", refresh = true) {
       if (current !== revision || state.settings !== "backends") return;
       const sameNames = state.backends.map((b) => b.name).join("\0") === backends.map((b) => b.name).join("\0");
       state.backends = backends;
-      if (sameNames) refreshBackendControls(); else backendList.replaceChildren(...backendCards());
+      if (!sameNames) backendList.replaceChildren(...backendCards());
+      refreshBackendControls();
       defaults.paint();
       renderRail();
       if (!backends.length) backendList.replaceChildren(h("p", { class: "hint" }, t("settings.backendsEmpty")));

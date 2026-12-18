@@ -18,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, session, shell, webContents } from "electron";
+import { Menu, app, clipboard, dialog, ipcMain, nativeImage, net, protocol, safeStorage, session, shell, webContents } from "electron";
 import { AppWindow } from "./app-window.ts";
 import { Paths, approvePlugin, atomicWrite, consultationSettings, setConsultation, describeBackends, ensurePluginRoot, limitSettings, listPlugins, projectLanguage, setLimit, setPluginEnabled, setProjectLanguage, stopHub, revokePluginApproval } from "@xsb/hub";
 import { explain, languageOf, reasonOf } from "@xsb/protocol";
@@ -28,6 +28,7 @@ import { AgentClis, agentCli, configPath } from "./agent-cli.ts";
 import { Ark, ROUTED_MODEL, arkLaunch } from "./ark.ts";
 import type { BackendView, Event } from "./bridge.ts";
 import { serveBrowser } from "./browser.ts";
+import { Byok } from "./byok.ts";
 import { imagesFromPaths } from "./clipboard-image.ts";
 import { Clis, wrapped } from "./clis.ts";
 import { notice, setUpNotices } from "./notices.ts";
@@ -45,15 +46,17 @@ const PRELOAD = fileURLToPath(new URL("./preload.cjs", import.meta.url));
 let clis: Clis;
 let agentClis: AgentClis;
 let ark: Ark;
+let byok: Byok;
 
 /** The hub's backends, with which of them lack their program. */
 async function backends(workspace?: Workspace): Promise<BackendView[]> {
   const list = workspace ? await workspace.backends() : describeBackends(clis.path());
   return list.map((b) => {
-    const cli = wrapped(b.command);
-    const via = cli ? ark.bindings()[agentCli(cli)] : undefined;
+    const program = wrapped(b.command);
+    const cli = program ? agentCli(program) : undefined;
+    const via = cli && ark.bindings()[cli];
     return { name: b.name, command: [b.command, ...b.args].join(" "), installed: cli ? !clis.missing(cli) : b.installed, missing: cli && clis.missing(cli) ? cli : undefined,
-      cli: cli ? agentCli(cli) : undefined, configPath: cli ? configPath(agentCli(cli)) : undefined,
+      cli, configPath: cli && configPath(cli), byok: cli && byok.view(cli),
       ark: via && { profile: via.profile, model: via.model } };
   });
 }
@@ -216,13 +219,14 @@ async function bindArk(win: AppWindow, name: "claude" | "codex", profile: string
   const zh = language() === "zh-CN";
   const agent = AGENT_NAMES[name];
   if (profile === null) {
-    const detail = zh
-      ? `xSB 中的 ${agent} 将恢复使用它自己的配置和登录。${effect(true)}`
-      : `${agent} in xSB uses its own configuration and sign-in again. ${effect(false)}`;
+    const detail = byok.enabled(name)
+      ? (zh ? `仅解除火山方舟接入，xSB 中的 ${agent} 将继续使用 BYOK。` : `${agent} in xSB will keep using BYOK after disconnecting Ark.`)
+      : (zh ? `xSB 中的 ${agent} 将恢复使用它自己的配置和登录。${effect(true)}` : `${agent} in xSB uses its own configuration and sign-in again. ${effect(false)}`);
     if (!(await confirmStep(win, zh ? `解除 ${agent} 的火山方舟接入？` : `Stop ${agent} using Volcengine Ark?`, detail, zh ? "解除" : "Stop using"))) return false;
     await ark.bind(name, null);
     return true;
   }
+  if (byok.enabled(name)) throw new Error(zh ? "请先移除该后端的 BYOK 密钥。" : "Remove this backend’s BYOK key first.");
   if (typeof model !== "string") throw new Error("model is required");
   const plan = await ark.profile(profile);
   const models = await ark.models(profile);
@@ -475,6 +479,7 @@ function connect(paths: Paths): Promise<Workspace> {
     const projectId = paths.projectId;
     const siblingRoots = [...new Set([...projects.keys(), ...connecting.keys()])].filter(root => root !== project && new Paths(root).projectId === projectId);
     pending = Workspace.open(paths, clis.env(), language(), say, send, notify, {
+      backendEnv: (command, executable) => byok.environment(command, executable),
       url: async (request, signal) => {
         const win = windowShowing(project);
         if (!win || signal.aborted) return { action: "cancel" };
@@ -668,6 +673,11 @@ async function call(event: Electron.IpcMainInvokeEvent, method: string, args: an
       return agentClis.install(agentCli(args[0]));
     case "checkCli":
       return agentClis.check(agentCli(args[0]));
+    case "setByok":
+      if (!panels.has(event.sender.id) || event.senderFrame !== event.sender.mainFrame) throw new Error("Only the xSB window can change BYOK settings");
+      byok.set(agentCli(args[0]), args[1]);
+      clis.resync();
+      return backends(workspace);
     // Volcengine Ark (ark.ts): every step that changes something is confirmed here, not in the page.
     case "arkStatus":
       return ark.status();
@@ -807,14 +817,14 @@ void app.whenReady().then(() => {
   setUpNotices();
   buildMenu();
   const backendsDir = path.join(app.getPath("userData"), "backends");
-  // Before the launchers are first written: they carry the Ark plan each of xSB's agents uses, and its key comes from
-  // the arkcli shipped with the app (ark.ts), which has also written the program Claude is started through by then.
+  // BYOK takes precedence over an existing Ark plan until the user removes the key.
+  byok = new Byok(backendsDir, safeStorage, language());
   ark = new Ark({ resync: () => clis.resync(), env: () => clis.env() }, backendsDir);
   // Make the built-in arkcli available by name to the programs the app starts.
   clis = new Clis(backendsDir, {
     builtins: { arkcli: ark.program },
-    launchEnv: (program, windows, locate) =>
-      arkLaunch(ark.bindings()[program as "claude" | "codex"], program, windows, ark.program, backendsDir, locate(program)),
+    launchEnv: (program, windows, locate) => byok.launcher(agentCli(program), windows) ??
+      arkLaunch(ark.bindings()[agentCli(program)], program, windows, ark.program, backendsDir, locate(program)),
   });
   agentClis = new AgentClis(clis);
   protocol.handle(APP_SCHEME, (request) => {

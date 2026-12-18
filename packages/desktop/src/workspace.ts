@@ -14,7 +14,7 @@ import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { atomicWrite, hubSocket, initProject } from "@xsb/hub";
-import type { Paths } from "@xsb/hub";
+import type { BackendEnvironment, Paths } from "@xsb/hub";
 import type { ComposerState } from "@xsb/protocol";
 import { BackgroundRequest, Question, RunExt, TurnExt, SessionControls, ToolServers, Agents, ConversationArchive, fileChanges, fileEditPath, Backends, History, Boundaries, Connection, MessageDelivery, Accepted, DeliveredAs, Discarded, Ledger, TurnFailure, LanguageExt, OriginExt, PROTOCOL_VERSION, RpcError, Tasks, failure, isTerminal, elicitationForm, elicitationContent, conversationEntry, historyTurn, isMarkdownPlan, markdownPlanKey, userVisibleUpdate } from "@xsb/protocol";
 import type { RunUpdate, HistoryImage, HistoryPage, AgentInfo, Plan, BackendInfo, Boundary, Language, OriginMeta, PermissionRequest, PermissionResponse, SessionUpdate, Task } from "@xsb/protocol";
@@ -28,6 +28,7 @@ import { TerminalViews } from "./terminal-views.ts";
 export const ARTIFACT_SCHEME = "xsb-artifact";
 
 export type DesktopInteractions = {
+  backendEnv?: BackendEnvironment;
   url?: (request: import("@xsb/protocol").UrlElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
 };
 
@@ -122,7 +123,7 @@ export class Workspace {
     if (!fs.existsSync(paths.dir)) initProject(paths);
     // The app's own hub: started for this process and stopped with it (a hub an earlier app left is replaced), with
     // the environment of the app's child processes (`env`, clis.ts): it finds the agents' programs on its PATH.
-    const socket = await hubSocket(paths, true, env, siblingRoots);
+    const socket = await hubSocket(paths, true, env, siblingRoots, interactions.backendEnv);
     const conn = new Connection(socket, socket, "hub");
     // Requests may arrive in the same stream chunk as initialize's response.
     const workspace = new Workspace(paths, conn, say, emit, notify, interactions);

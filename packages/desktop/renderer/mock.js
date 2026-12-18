@@ -356,6 +356,14 @@
     clear: async (id) =>
       put(id, { id: "m" + ++sequence, kind: "boundary", boundary: { kind: "cleared", handoff: false } }),
     backends: async () => structuredClone(BACKENDS),
+    async setByok(cli, input) {
+      const backend = BACKENDS.find((b) => b.cli === cli);
+      const baseUrl = input?.baseUrl || (cli === "codex" ? "https://api.openai.com/v1" : "https://api.anthropic.com");
+      if (input && !input.apiKey && backend.byok?.baseUrl !== baseUrl)
+        throw new Error(label("请输入密钥。", "Enter a key."));
+      backend.byok = input ? { baseUrl: new URL(baseUrl).href.replace(/\/+$/, ""), model: input.model, auth: input.auth } : undefined;
+      return structuredClone(BACKENDS);
+    },
     revealCliConfig: async () => true,
     async checkCli(name) {
       await new Promise((resolve) => setTimeout(resolve, 350));

@@ -74,7 +74,8 @@ export type Progress = { done: string[]; failed?: string; error?: string };
  * program cannot be found: the program's name, for the user to say where it is (`locateProgram`, clis.ts).
  */
 export type BackendView = { name: string; command: string; installed: boolean; missing?: string; cli?: "codex" | "claude"; configPath?: string;
-  /** The Volcengine Ark plan xSB's agent uses instead of its own configuration (ark.ts). */
+  /** Key-free settings. An existing Ark plan is paused while BYOK is configured. */
+  byok?: import("./byok.ts").ByokView;
   ark?: { profile: string; model: string } };
 
 export type { CliCheck } from "./agent-cli.ts";

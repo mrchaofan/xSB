@@ -20,6 +20,7 @@ let loginUrl = null;
 const views = new Set();
 // 只忘掉插入过、后来被移走的卡片；打开设置只显示已有结果，检测由用户发起。
 const paint = () => { for (const view of views) if (view.isConnected) view.paint(); else if (view.shown) views.delete(view); else view.paint(); };
+export const refreshArkControls = paint;
 
 /** arkcli 打印的登录地址：浏览器没自动打开时，用户可以点它。 */
 export function onArkLoginUrl(url) {
@@ -110,24 +111,29 @@ const planText = (p) => [p.name, p.expiresAt && t(p.expired ? "ark.plan.expired"
 
 /** 一个智能体是否接入、接入了什么，以及接入 / 更换 / 解除。 */
 function agentRow(cli, name) {
+  const byokSettings = () => state.backends.find((b) => b.cli === cli)?.byok;
   const current = h("small", {});
   const bind = h("button", { class: "btn", type: "button", onclick: () => bindDialog(cli, name) });
   const unbind = h("button", { class: "btn backend-quiet", type: "button",
-    onclick: () => act("binding", () => xsb.arkBind(cli, null), "ark.unbind.done") }, t("ark.agent.unbind"));
+    onclick: () => act("binding", () => xsb.arkBind(cli, null), byokSettings() ? "ark.unbind.byok" : "ark.unbind.done") }, t("ark.agent.unbind"));
   const row = h("div", { class: "ark-agent" }, backendIcon(cli),
     h("div", { class: "ark-agent-copy" }, h("strong", {}, name), current), h("div", { class: "ark-agent-actions backend-actions" }, bind, unbind));
   row.paint = () => {
     const binding = status?.bindings[cli];
     const plan = binding && planOf(binding.profile);
-    current.textContent = binding
+    const byok = byokSettings();
+    if (byok?.unavailable) current.textContent = t("byok.unavailable");
+    else if (byok) current.textContent = t(binding ? "ark.agent.paused" : "ark.agent.byok", { plan: plan?.name ?? binding?.profile });
+    else current.textContent = binding
       ? t("ark.agent.bound", { plan: plan?.name ?? binding.profile, model: arkModelLabel(binding.model) }) + (plan?.expired ? t("sentence.gap") + t("ark.agent.expired") : "")
       : t("ark.agent.own");
-    current.dataset.tone = binding ? (plan?.expired || !plan ? "attention" : "success") : "";
+    current.dataset.tone = !byok && binding ? (plan?.expired || !plan ? "attention" : "success") : "";
     bind.textContent = t(binding ? "ark.agent.change" : "ark.agent.bind");
     bind.className = `btn${binding ? "" : " primary"}`;
     bind.hidden = status?.state !== "ready";
     unbind.hidden = !binding;
-    bind.disabled = unbind.disabled = !!busy;
+    bind.disabled = !!busy || !!byok;
+    unbind.disabled = !!busy;
   };
   return row;
 }

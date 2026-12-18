@@ -27,6 +27,8 @@ type BackendCaps = {
 export type BackendEvents = {
   onExit(reason: string): void;
   log(line: string): void;
+  launchEnv?(command: string, executable: string): Promise<NodeJS.ProcessEnv>;
+  canStart?(): boolean;
   url?(backend: Backend, request: UrlElicitationRequest, signal: AbortSignal): Promise<ElicitationResponse>;
   urlComplete?(backend: Backend, elicitationId: string): void;
   requestSent?(conn: Connection, id: number): void;
@@ -75,11 +77,16 @@ export class Backend {
 
   static async start(agentId: string, backendName: string, spec: BackendSpec, cwd: string, events: BackendEvents): Promise<Backend> {
     const about = { agent: agentId, backend: backendName, command: spec.command };
-    if (!findCommand(spec.command)) throw failure("backend_not_installed", { ...about, hint: INSTALL_HINT[spec.command] });
+    const executable = findCommand(spec.command);
+    if (!executable) throw failure("backend_not_installed", { ...about, hint: INSTALL_HINT[spec.command] });
+    const extra = events.launchEnv && await events.launchEnv(spec.command, executable);
+    if (events.canStart && !events.canStart()) throw RpcError.cancelled();
     const codex = backendName === "codex" || /(^|[/\\])codex-acp(?:\.cmd|\.exe)?$/.test(spec.command);
     // Let Codex ask blocking questions outside Plan mode too, in this process only.
-    const env = codex ? { ...process.env, CODEX_CONFIG: codexQuestionConfig(process.env.CODEX_CONFIG) } : process.env;
-    const proc = spawn(spec.command, spec.args ?? [], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    const env = { ...process.env, ...extra };
+    if (codex) env.CODEX_CONFIG = codexQuestionConfig(env.CODEX_CONFIG);
+    // Use the exact launcher checked by the owner when it supplies private settings.
+    const proc = spawn(extra && Object.keys(extra).length ? executable : spec.command, spec.args ?? [], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     const backend = new Backend(agentId, spec.command, proc, events);
     // The hub offers no editor surface: agents use their own file and shell tools.
     const init = await backend.conn
