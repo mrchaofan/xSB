@@ -5,6 +5,8 @@ export function handoffAdapter(name) {
   const helper = JSON.stringify(fileURLToPath(new URL(`../src/${claude ? 'claude' : 'codex'}-handoff.mjs`, import.meta.url)));
   const files = claude ? {
     'v2/agent.js': [
+      ['const routing = this.auth.routing();', 'const routing = { ...this.auth.routing(), ...xsbClaudeByok?.route };'],
+      ['await applyProviderRoute(q, routing.settings);', 'if (xsbClaudeByok) await xsbClaudeByok.apply(q); else await applyProviderRoute(q, routing.settings);'],
       ['                auth,\n                _meta,', '                auth,\n                _meta: { ..._meta, [NativeHandoff]: 1 },'],
       ['hooks: withClientHooks(client?.hooks, {', 'hooks: withClientHooks(client?.hooks, { UserPromptSubmit: [{ hooks: [session.xsbHandoff.hook] }],'],
     ],
@@ -38,7 +40,11 @@ export function handoffAdapter(name) {
       code = code.replace(before, () => after);
     }
     seen.add(file);
-    const imports = `import { NativeHandoff } from '@xsb/protocol';\nimport { ${claude ? 'ClaudeHandoff' : 'codexHandoff, codexSupportsContext'} } from ${helper};\n`;
+    let imports = `import { NativeHandoff } from '@xsb/protocol';\nimport { ${claude ? 'ClaudeHandoff' : 'codexHandoff, codexSupportsContext'} } from ${helper};\n`;
+    if (file === 'v2/agent.js') {
+      const byok = JSON.stringify(fileURLToPath(new URL('../src/claude-byok.ts', import.meta.url)));
+      imports += `import { takeClaudeByok } from ${byok};\nconst xsbClaudeByok = takeClaudeByok(process.env);\n`;
+    }
     return code.replace(/^(#![^\n]*\n)?/, prefix => prefix + imports);
   }, buildEnd(error) {
     if (!error && seen.size !== Object.keys(files).length) throw Error(`Missing native handoff integration in ${name}`);

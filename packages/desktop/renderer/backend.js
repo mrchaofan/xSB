@@ -1,8 +1,9 @@
 // One persistent control per provider: status updates preserve focus, open details and agent drafts.
 import { state } from "./app.js";
 import { CLI_DETAILS, backendPresentation, backendTitle } from "./backend-state.js";
-import { arkModelLabel } from "./ark.js";
+import { arkModelLabel, refreshArkControls } from "./ark.js";
 import { backendIcon } from "./backend-icons.js";
+import { byokDialog } from "./byok.js";
 import { h } from "./dom.js";
 import { t } from "./i18n.js";
 
@@ -13,7 +14,10 @@ const busy = new Map();
 const listeners = new Set();
 let sequence = 0;
 const changed = () => listeners.forEach((refresh) => refresh());
-export const refreshBackendControls = changed;
+export const refreshBackendControls = () => {
+  changed();
+  refreshArkControls();
+};
 
 export function backendControls(backend, onChange = () => {}, { card = false } = {}) {
   const cli = backend.cli;
@@ -81,6 +85,11 @@ export function backendControls(backend, onChange = () => {}, { card = false } =
     if (presentation.primary) work(presentation.primary);
   }, { "data-backend-primary": "" });
   const config = button("backend.config", reveal, { class: "btn backend-config", title: t("backend.config.title") });
+  const byok = card && provider && button("byok.add", () => byokDialog(backend, (backends, text) => {
+    state.backends = backends;
+    notices.set(key, { text, error: false });
+    refreshBackendControls();
+  }), { "data-byok": cli });
   const locate = button("backend.locate", () => work("locate"), { class: "btn backend-quiet" });
   const reinstall = button("backend.reinstall", () => work("install"), { class: "btn backend-quiet" });
   const menuId = `backend-options-${++sequence}`;
@@ -96,7 +105,7 @@ export function backendControls(backend, onChange = () => {}, { card = false } =
       options.hidePopover(); more.focus();
     }
   });
-  const actions = h("div", { class: "backend-actions" }, primary, cli && config, more);
+  const actions = h("div", { class: "backend-actions" }, primary, byok, cli && config, more);
   if (card) root.append(h("div", { class: "backend-card-head" },
     backendIcon(backend.name, "lg"),
     h("div", { class: "backend-identity" }, h("h2", {}, name), h("small", {}, provider?.vendor ?? t("backend.custom"))), status));
@@ -116,18 +125,22 @@ export function backendControls(backend, onChange = () => {}, { card = false } =
     version.textContent = result?.version && backend.installed ? `v${result.version}` : "";
     description.textContent = error ? t(`backend.failure.${error.action}`) : t(`backend.detail.${presentation.state}`, { name });
     if (result?.issue && !pending && !error) description.textContent += t("sentence.gap") + t(`backend.issue.${result.issue}`);
-    if (backend.ark && !pending && !error && ["found", "ready"].includes(presentation.state))
-      description.textContent = t("backend.detail.viaArk", { name, model: arkModelLabel(backend.ark.model) });
     if (!cli && presentation.state === "found") description.textContent = t("backend.detail.custom");
     if (!cli && presentation.state === "missing") description.textContent = t("backend.detail.customMissing");
-    if (card) description.hidden = !error && (["checking", "installing", "locating"].includes(presentation.state) ||
-      (!backend.ark && ["found", "ready"].includes(presentation.state)));
-    if (!card) {
-      const viaArk = backend.ark && ["found", "ready"].includes(presentation.state);
-      description.hidden = ["found", "ready"].includes(presentation.state) && !viaArk;
-      if (!description.hidden) description.textContent = viaArk
-        ? t("backend.compact.viaArk", { model: arkModelLabel(backend.ark.model) })
-        : t(`backend.compact.${presentation.state}`);
+    const available = ["found", "ready"].includes(presentation.state);
+    description.hidden = (card && !!pending) || (available && !backend.byok && !backend.ark);
+    if (available && backend.byok) {
+      description.textContent = backend.byok.unavailable ? t("byok.unavailable")
+        : ["BYOK", new URL(backend.byok.baseUrl).host, backend.byok.model].filter(Boolean).join(" · ");
+    } else if (available && backend.ark) {
+      description.textContent = t(card ? "backend.detail.viaArk" : "backend.compact.viaArk", { name, model: arkModelLabel(backend.ark.model) });
+    } else if (!card && !available) {
+      description.textContent = t(`backend.compact.${presentation.state}`);
+    }
+    if (byok) {
+      byok.disabled = !!pending;
+      byok.textContent = t(backend.byok ? "byok.edit" : "byok.add");
+      byok.setAttribute("aria-label", t("backend.action.label", { name, action: byok.textContent }));
     }
     if (!cli && presentation.state === "found") badge.textContent = t("backend.status.custom");
     primary.hidden = !presentation.primary && !pending;
@@ -140,7 +153,7 @@ export function backendControls(backend, onChange = () => {}, { card = false } =
     reinstall.disabled = !!pending;
     reinstall.hidden = !backend.installed;
     const message = notices.get(key);
-    notice.hidden = !message;
+    notice.hidden = !message || (!!backend.byok?.unavailable && !message.error);
     notice.textContent = message?.text ?? "";
     notice.dataset.error = message?.error ? "true" : "false";
     errorDetails.hidden = !error;

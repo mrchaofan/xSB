@@ -6,10 +6,10 @@ export const VERSION: string = pkg.version;
 /**
  * `env` without what xSB does not hand down, changed in place. `NODE_OPTIONS` would load into every Node program it
  * and its agents start; `ELECTRON_RUN_AS_NODE`, which each xSB start that needs it sets itself, would make any
- * Electron app an agent starts run as Node.
+ * Electron app an agent starts run as Node. BYOK variables are set only for a particular desktop wrapper at launch.
  */
 export function withhold<T extends Record<string, string | undefined>>(env: T): T {
-  for (const name of ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"]) delete env[name];
+  for (const name of ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE", "XSB_CLAUDE_BYOK", "XSB_CODEX_BYOK", "XSB_CODEX_API_KEY"]) delete env[name];
   return env;
 }
 

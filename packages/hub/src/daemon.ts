@@ -11,7 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Hub } from "./hub.ts";
 import { isLocked, lockFile } from "./lock.ts";
 import { Paths, shipped } from "./paths.ts";
-import { errorMessage, failure } from "@xsb/protocol";
+import { Connection, errorMessage, failure } from "@xsb/protocol";
 import { now, withhold } from "./util.ts";
 
 const BIN = path.join(shipped("bin"), "xsb-hub");
@@ -21,6 +21,9 @@ type HubInfo = { pid: number; startedAt: string; owner?: number };
 
 /** Names the owner a hub is started for; the hub watches the pipe it is given on stdin and stops when it closes. */
 const OWNER_ENV = "XSB_HUB_OWNER";
+
+/** Private to the process that started this hub. Never served on the project's ACP socket. */
+export type BackendEnvironment = (command: string, executable: string) => NodeJS.ProcessEnv | undefined;
 
 /** How long a starting hub waits for the lock: long enough for one that was just told to stop to be gone. */
 const CLAIM_WAIT_MS = 3000;
@@ -67,9 +70,11 @@ async function runHub(project: string, siblingRoots: string[]): Promise<void> {
   fs.mkdirSync(paths.run, { recursive: true });
   const release = claim(paths);
 
+  const owner = process.env[OWNER_ENV] ? new Connection(process.stdin, process.stdout, "owner") : undefined;
   let hub: Hub;
   try {
-    hub = new Hub(project, { siblingRoots });
+    hub = new Hub(project, { siblingRoots, backendEnv: owner &&
+      ((command, executable) => owner.request("backend/env", { command, executable })) });
     hub.state.onFailure = error => { void hub.storageFailed(error).finally(() => { release(); process.exit(1); }); };
     await hub.start();
   } catch (e) {
@@ -84,12 +89,8 @@ async function runHub(project: string, siblingRoots: string[]): Promise<void> {
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
-  // Started for an owner: the pipe on stdin closes when the owner's process is gone, however it ends.
-  if (process.env[OWNER_ENV]) {
-    process.stdin.on("end", stop);
-    process.stdin.on("close", stop);
-    process.stdin.resume();
-  }
+  // The owner's stdin pipe still closes when its process is gone, however it ends.
+  if (owner) void owner.closed.then(stop);
   process.on("uncaughtException", (e) => hub.log(`uncaught: ${e.stack ?? e}`));
   process.on("unhandledRejection", (e) => hub.log(`unhandled: ${e instanceof Error ? e.stack : e}`));
 }
@@ -109,7 +110,7 @@ function tryConnect(path: string): Promise<net.Socket | null> {
  * first, so the app talks to a hub of its own code. `env`: what a hub started here and its agents get (its PATH finds
  * the agents' programs), less what xSB withholds. `siblingRoots`: other open folders claiming the same project id.
  */
-export async function hubSocket(paths: Paths, owned = false, env: NodeJS.ProcessEnv = process.env, siblingRoots: string[] = []): Promise<net.Socket> {
+export async function hubSocket(paths: Paths, owned = false, env: NodeJS.ProcessEnv = process.env, siblingRoots: string[] = [], backendEnv?: BackendEnvironment): Promise<net.Socket> {
   if (!fs.existsSync(paths.dir)) throw failure("not_a_project", { project: paths.project });
   const path = paths.socket("acp");
   if (owned) {
@@ -124,7 +125,7 @@ export async function hubSocket(paths: Paths, owned = false, env: NodeJS.Process
   let socket = await tryConnect(path);
   if (socket) return socket;
 
-  spawnHub(paths, owned, env, siblingRoots);
+  spawnHub(paths, owned, env, siblingRoots, backendEnv);
   for (let i = 0; i < 100; i++) {
     await sleep(100);
     if ((socket = await tryConnect(path))) return socket;
@@ -132,15 +133,20 @@ export async function hubSocket(paths: Paths, owned = false, env: NodeJS.Process
   throw failure("hub_not_started", { log: paths.hubLog });
 }
 
-function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv, siblingRoots: string[]): void {
+function spawnHub(paths: Paths, owned: boolean, environment: NodeJS.ProcessEnv, siblingRoots: string[], backendEnv?: BackendEnvironment): void {
   fs.mkdirSync(paths.run, { recursive: true });
   const log = fs.openSync(paths.hubLog, "a");
   // A client that is an Electron app has Electron's binary as its execPath; this makes it run as Node. Node ignores it.
   const env = { ...withhold({ ...environment }), ELECTRON_RUN_AS_NODE: "1", [OWNER_ENV]: owned ? String(process.pid) : undefined };
-  // Owned: its stdin is a pipe this process holds open, and nothing else; it closes when this process ends.
-  const child = spawn(process.execPath, [BIN, paths.project, ...siblingRoots], { detached: true, stdio: [owned ? "pipe" : "ignore", log, log], env });
+  // An owned hub asks for just the selected launcher's environment at spawn time.
+  // Its private stdio pipes stay out of the log, as do the replies (which may include a key).
+  const child = spawn(process.execPath, [BIN, paths.project, ...siblingRoots], { detached: true, stdio: [owned ? "pipe" : "ignore", owned ? "pipe" : log, log], env });
   child.unref();
-  if (owned) (child.stdin as unknown as { unref?: () => void })?.unref?.();
+  if (owned) {
+    new Connection(child.stdout!, child.stdin!, "hub owner")
+      .onRequest("backend/env", ({ command, executable }) => backendEnv?.(command, executable));
+    for (const stream of [child.stdin, child.stdout]) (stream as net.Socket).unref?.();
+  }
   fs.closeSync(log);
 }
 

@@ -32,7 +32,7 @@ export const TASK_LIFECYCLE_RULES = `
 # Questions and approvals
 - The consultation preference governs optional decision questions, never permission approvals or stop authority. An approval applies only to its own live request; a withdrawn or settled request authorizes nothing. A pending question never authorizes work that depends on its answer, and silence is not consent.
 - Ask through the backend's native question tools; the user answers in the chat. Claude AskUserQuestion and Codex request_user_input wait for the reply in the same turn: use them for information you need to proceed. Codex request_user_input_async, when available, lets you continue independent work; its answer may arrive in a later run and cannot reopen a finished turn. A stop or a lost backend connection expires outstanding questions and approvals.
-- Backend sign-in and provider configuration belong to the user: xSB neither starts sign-in nor probes credentials. Opening a URL request's link does not prove authorization succeeded.
+- Backend sign-in and provider configuration belong to the user. Users can set a key for Codex or Claude in xSB's backend settings. Never ask for the key in chat or inspect credentials. Changes apply when xSB next starts that backend process and leave running work alone. Opening a URL request's link does not prove authorization succeeded.
 - Answer status questions and unrelated questions directly.`;
 
 /** Built-in decision consultation skill, resolved from global defaults and workspace overrides. */
